@@ -42,6 +42,7 @@ const createMockEnquiry = (
     status: data.status || "ACTIVE",
     isActive: data.isActive !== undefined ? data.isActive : true,
     assignedTo: data.assignedTo || null,
+    managerId: (data as any).managerId || null,
     createdAt: new Date("2026-01-01T00:00:00.000Z"),
     updatedAt: new Date("2026-01-01T00:00:00.000Z"),
     save: async function () {
@@ -107,6 +108,11 @@ async function runAssignTests() {
     email: "manager@Neuways.com",
     role: "MANAGER",
   });
+  const otherManagerUser = createMockUser({
+    name: "Other Team Lead",
+    email: "other.manager@Neuways.com",
+    role: "MANAGER",
+  });
   const salesAgent1 = createMockUser({
     name: "Sales Agent Alpha",
     email: "alpha.sales@Neuways.com",
@@ -119,6 +125,12 @@ async function runAssignTests() {
     role: "SALES",
     managerId: managerUser._id as any,
   });
+  const outsideSalesAgent = createMockUser({
+    name: "Sales Agent Gamma",
+    email: "gamma.sales@Neuways.com",
+    role: "SALES",
+    managerId: otherManagerUser._id as any,
+  });
   const inactiveSalesAgent = createMockUser({
     name: "Inactive Agent",
     email: "inactive.sales@Neuways.com",
@@ -129,8 +141,10 @@ async function runAssignTests() {
   const usersMap = new Map<string, IUser>([
     [adminUser.id, adminUser],
     [managerUser.id, managerUser],
+    [otherManagerUser.id, otherManagerUser],
     [salesAgent1.id, salesAgent1],
     [salesAgent2.id, salesAgent2],
+    [outsideSalesAgent.id, outsideSalesAgent],
     [inactiveSalesAgent.id, inactiveSalesAgent],
   ]);
 
@@ -158,7 +172,9 @@ async function runAssignTests() {
   const originalEnquiryFindById = Enquiry.findById;
   const originalActivitySave = EnquiryActivity.prototype.save;
 
+  const savedActivities: any[] = [];
   EnquiryActivity.prototype.save = function (this: any) {
+    savedActivities.push(this);
     return Promise.resolve(this);
   };
 
@@ -248,14 +264,15 @@ async function runAssignTests() {
 
     const salesHeldLead = createMockEnquiry(
       {
-        name: "Lead Held by Sales Agent",
+        name: "Lead Held by Team Sales Agent",
         assignedTo: salesAgent1._id as Types.ObjectId,
+        managerId: managerUser._id as Types.ObjectId,
       },
       usersMap,
     );
     enquiriesMap.set(salesHeldLead.id, salesHeldLead);
 
-    const res2Blocked = await fetch(
+    const res2IntraTeam = await fetch(
       `${baseUrl}/api/v1/enquiries/${salesHeldLead.id}/assign`,
       {
         method: "PATCH",
@@ -266,10 +283,56 @@ async function runAssignTests() {
         body: JSON.stringify({ assignedToId: salesAgent2.id }),
       },
     );
-    const body2Blocked = (await res2Blocked.json()) as any;
+    const body2IntraTeam = (await res2IntraTeam.json()) as any;
     assert(
-      res2Blocked.status === 403 && body2Blocked.success === false,
-      "MANAGER attempting to reassign a lead held by a Sales Agent returns HTTP 403 Forbidden",
+      res2IntraTeam.status === 403 &&
+        body2IntraTeam.success === false &&
+        /already assigned and cannot be reassigned/i.test(body2IntraTeam.message || ""),
+      "MANAGER attempting to reassign intra-team Sales-held lead is blocked with HTTP 403 (assignment lock)",
+    );
+
+    const outsideLead = createMockEnquiry(
+      {
+        name: "Lead Held by Outside Team Agent",
+        assignedTo: outsideSalesAgent._id as Types.ObjectId,
+        managerId: otherManagerUser._id as Types.ObjectId,
+      },
+      usersMap,
+    );
+    enquiriesMap.set(outsideLead.id, outsideLead);
+
+    const res2BlockedLead = await fetch(
+      `${baseUrl}/api/v1/enquiries/${outsideLead.id}/assign`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({ assignedToId: salesAgent2.id }),
+      },
+    );
+    const body2BlockedLead = (await res2BlockedLead.json()) as any;
+    assert(
+      res2BlockedLead.status === 403 && body2BlockedLead.success === false,
+      "MANAGER attempting to reassign a lead outside their authorized team returns HTTP 403 Forbidden",
+    );
+
+    const res2BlockedAgent = await fetch(
+      `${baseUrl}/api/v1/enquiries/${salesHeldLead.id}/assign`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({ assignedToId: outsideSalesAgent.id }),
+      },
+    );
+    const body2BlockedAgent = (await res2BlockedAgent.json()) as any;
+    assert(
+      res2BlockedAgent.status === 403 && body2BlockedAgent.success === false,
+      "MANAGER attempting to assign a team lead to an outside-team agent returns HTTP 403 Forbidden",
     );
 
     // -----------------------------------------------------------------
@@ -520,6 +583,37 @@ async function runAssignTests() {
     assert(
       body10.data.enquiry.assignedTo.id === salesAgent2.id,
       "Only assignedTo was updated",
+    );
+
+    const salesBulkRes = await fetch(
+      `${baseUrl}/api/v1/enquiries/bulk-assign`,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${salesToken}`,
+        },
+        body: JSON.stringify({
+          enquiryIds: [enquiry1.id],
+          assignedToId: salesAgent1.id,
+          method: "MANUAL",
+        }),
+      },
+    );
+    assert(
+      salesBulkRes.status === 403,
+      "Rejects SALES bulk-assign attempt with HTTP 403 Forbidden",
+    );
+
+    const mgrAssignmentActivity = savedActivities.find(
+      (a) =>
+        a.type === "ASSIGNMENT_CHANGED" &&
+        a.metadata?.previousAssigneeId === managerUser.id &&
+        a.metadata?.newAssigneeId === salesAgent2.id,
+    );
+    assert(
+      Boolean(mgrAssignmentActivity),
+      "Records immutable ASSIGNMENT_CHANGED activity preserving previousAssigneeId and newAssigneeId",
     );
   } finally {
     User.findById = originalUserFindById;

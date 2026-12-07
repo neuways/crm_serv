@@ -16,7 +16,7 @@ export const bulkImportRouter = Router();
 bulkImportRouter.get(
   '/template',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.downloadTemplate(req, res)
 );
 
@@ -24,7 +24,7 @@ bulkImportRouter.get(
 bulkImportRouter.post(
   '/upload',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   upload.single('file'),
   (req, res) => bulkImportController.uploadFile(req, res)
 );
@@ -33,7 +33,7 @@ bulkImportRouter.post(
 bulkImportRouter.post(
   '/preview',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.previewImport(req, res)
 );
 
@@ -41,7 +41,7 @@ bulkImportRouter.post(
 bulkImportRouter.post(
   '/confirm',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.confirmImport(req, res)
 );
 
@@ -49,7 +49,7 @@ bulkImportRouter.post(
 bulkImportRouter.get(
   '/status/:importId',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.getStatus(req, res)
 );
 
@@ -57,7 +57,7 @@ bulkImportRouter.get(
 bulkImportRouter.get(
   '/report/:importId',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.downloadReport(req, res)
 );
 
@@ -65,7 +65,7 @@ bulkImportRouter.get(
 bulkImportRouter.post(
   '/cancel/:importId',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.cancelImport(req, res)
 );
 
@@ -73,6 +73,6 @@ bulkImportRouter.post(
 bulkImportRouter.get(
   '/history',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   (req, res) => bulkImportController.listHistory(req, res)
 );

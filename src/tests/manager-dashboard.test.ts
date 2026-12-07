@@ -573,15 +573,37 @@ async function runManagerDashboardTests() {
   // ---------------------------------------------------------------------------
   console.log('\n--- Suite 4: Lead Reassignment Permissions ---');
   try {
-    // Vikram CANNOT reassign Lead 1 (already assigned to Sales Agent Rahul)
+    // Seed an intra-team lead held by Sales Agent Rahul in Vikram's team
+    const inTeamSalesLeadId = new Types.ObjectId();
+    enquiryStore.push({
+      _id: inTeamSalesLeadId,
+      name: 'Intra-Team Sales Lead',
+      mobile: '9876543899',
+      normalizedMobile: '9876543899',
+      status: 'ACTIVE',
+      isActive: true,
+      assignedTo: agentRahulId,
+      managerId: managerVikramId,
+      currentStage: 'FOLLOW_UP',
+      createdAt: new Date()
+    });
+
+    // Vikram CANNOT reassign an already-assigned intra-team sales-held lead (assignment lock)
     const reassignSalesLeadRes = await enquiryService.assignEnquiry(
-      lead1Id.toString(),
+      inTeamSalesLeadId.toString(),
       agentRohitId.toString(),
       managerVikram
     );
     assert(
-      reassignSalesLeadRes.success === false && (reassignSalesLeadRes as any).statusCode === 403,
-      'Manager Vikram receives HTTP 403 when trying to reassign a lead already assigned to a sales agent'
+      reassignSalesLeadRes.success === false &&
+        reassignSalesLeadRes.statusCode === 403 &&
+        /already assigned and cannot be reassigned/i.test(reassignSalesLeadRes.message || ''),
+      'Manager Vikram cannot reassign an already-assigned intra-team sales-held lead (assignment lock)'
+    );
+    const updatedIntraLead = enquiryStore.find((e) => e._id.toString() === inTeamSalesLeadId.toString());
+    assert(
+      Boolean(updatedIntraLead && updatedIntraLead.assignedTo.toString() === agentRahulId.toString() && updatedIntraLead.managerId?.toString() === managerVikramId.toString()),
+      'Blocked reassignment leaves original Sales Agent Rahul ownership untouched'
     );
 
     // Seed Manager-held leads for Vikram -> direct report assignment and outside-agent check
@@ -924,33 +946,61 @@ async function runManagerDashboardTests() {
       'Controller list with assignedOnly=true and excludeAssignedTo excludes unassigned and target agent leads'
     );
 
-    // Controller single assign & bulkAssign reject Sales-held lead1Id for Manager (HTTP 403),
-    // and accept `assignedTo` body key cleanly on a Manager-held lead (HTTP 200)
+    // Controller single assign & bulkAssign reject cross-team lead4Id for Manager (HTTP 403),
+    // and accept intra-team sales-held & Manager-held lead reassignment (HTTP 200)
     const blockedSingleAssignRes = makeMockRes();
     await controller.assign(
       {
         user: managerVikram,
-        params: { id: lead1Id.toString() },
+        params: { id: lead4Id.toString() },
         body: { assignedTo: agentRohitId.toString() }
       } as any,
       blockedSingleAssignRes
     );
     assert(
       blockedSingleAssignRes.statusCode === 403,
-      'Controller assign returns HTTP 403 when Manager tries to reassign a sales-held lead'
+      'Controller assign returns HTTP 403 when Manager tries to reassign a cross-team lead'
     );
 
     const blockedBulkAssignRes = makeMockRes();
     await controller.bulkAssign(
       {
         user: managerVikram,
-        body: { enquiryIds: [lead1Id.toString()], assignedTo: agentRohitId.toString(), method: 'MANUAL' }
+        body: { enquiryIds: [lead4Id.toString()], assignedTo: agentRohitId.toString(), method: 'MANUAL' }
       } as any,
       blockedBulkAssignRes
     );
     assert(
       blockedBulkAssignRes.statusCode === 403,
-      'Controller bulkAssign returns HTTP 403 when Manager tries to reassign a sales-held lead'
+      'Controller bulkAssign returns HTTP 403 when Manager tries to reassign a cross-team lead'
+    );
+
+    const inTeamCtrlLeadId = new Types.ObjectId();
+    enquiryStore.push({
+      _id: inTeamCtrlLeadId,
+      name: 'Intra-Team Ctrl Lead',
+      mobile: '9876543904',
+      normalizedMobile: '9876543904',
+      status: 'ACTIVE',
+      isActive: true,
+      assignedTo: agentRahulId,
+      managerId: managerVikramId,
+      currentStage: 'FOLLOW_UP',
+      createdAt: new Date()
+    });
+    const inTeamCtrlAssignRes = makeMockRes();
+    await controller.assign(
+      {
+        user: managerVikram,
+        params: { id: inTeamCtrlLeadId.toString() },
+        body: { assignedTo: agentRohitId.toString() }
+      } as any,
+      inTeamCtrlAssignRes
+    );
+    assert(
+      inTeamCtrlAssignRes.statusCode === 403 &&
+        /already assigned and cannot be reassigned/i.test(inTeamCtrlAssignRes.body?.message || ''),
+      'Controller assign blocks Manager from reassigning intra-team sales-held lead (HTTP 403 assignment lock)'
     );
 
     const mgrCtrlLeadId = new Types.ObjectId();

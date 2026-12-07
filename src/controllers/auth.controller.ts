@@ -210,6 +210,52 @@ export class AuthController {
   };
 
   /**
+   * HTTP POST handler for deferring mandatory password setup for the current session (/auth/skip-password-change).
+   */
+  skipPasswordChange = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user?.id) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Authentication required.'
+        });
+      }
+
+      const result = await this.service.skipPasswordChange(req.user.id);
+
+      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions());
+
+      return res.status(200).json({
+        success: true,
+        message: 'Password setup skipped for now.',
+        data: {
+          token: result.token,
+          user: result.user
+        }
+      });
+    } catch (err: unknown) {
+      const statusCode = (err as any)?.statusCode || 500;
+      const message = (err as Error)?.message || 'An unexpected error occurred while skipping password setup.';
+
+      if (statusCode === 401 || statusCode === 404) {
+        return res.status(statusCode).json({
+          success: false,
+          error: statusCode === 401 ? 'Unauthorized' : 'Not Found',
+          message
+        });
+      }
+
+      console.error('[AuthController] Unexpected skipPasswordChange error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while skipping password setup.'
+      });
+    }
+  };
+
+  /**
    * HTTP GET handler for retrieving and restoring current authenticated user session (/auth/me).
    * Requires valid Bearer token or persistent HttpOnly session cookie.
    */

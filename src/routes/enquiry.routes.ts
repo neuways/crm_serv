@@ -8,15 +8,47 @@ const enquiryRouter = Router();
 enquiryRouter.get(
   '/',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.list
+);
+
+// GET /api/v1/enquiries/follow-ups/schedule - Protected: Retrieve simplified Pending / Today / Future follow-up buckets
+enquiryRouter.get(
+  '/follow-ups/schedule',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.getFollowUpSchedule
+);
+
+// GET /api/v1/enquiries/follow-ups/manager-pending - Protected: Manager & Admin overdue follow-ups and 6-stage agent breakdown
+enquiryRouter.get(
+  '/follow-ups/manager-pending',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
+  enquiryController.getManagerPendingFollowUps
+);
+
+// GET /api/v1/enquiries/follow-ups/pending-overdue - Protected: Role-scoped overdue follow-ups (SALES own, MANAGER team, ADMIN org-wide)
+enquiryRouter.get(
+  '/follow-ups/pending-overdue',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.getPendingOverdueFollowUps
+);
+
+// GET /api/v1/enquiries/qualification/journey-overview - Protected: Role-scoped Lead Qualification backed by follow-up Customer Journey Progress
+enquiryRouter.get(
+  '/qualification/journey-overview',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.getLeadQualificationOverview
 );
 
 // GET /api/v1/enquiries/dashboard-summary - Protected: Retrieve aggregated KPI & stage data for dashboard
 enquiryRouter.get(
   '/dashboard-summary',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getDashboardSummary
 );
 
@@ -24,7 +56,7 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/completed-deals',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.listCompletedDeals
 );
 
@@ -32,7 +64,7 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/duplicates',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getDuplicates
 );
 
@@ -40,7 +72,7 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/duplicates/count',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getDuplicatesCount
 );
 
@@ -48,7 +80,7 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/managers',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getManagers
 );
 
@@ -56,15 +88,31 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/team',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getTeam
+);
+
+// GET /api/v1/enquiries/team/workload-records - Protected: Retrieve team-wide KPI drilldown records across team members
+enquiryRouter.get(
+  '/team/workload-records',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.getTeamWorkloadRecords
+);
+
+// GET /api/v1/enquiries/team/:agentId/workload-records - Protected: Retrieve filtered workload drilldown records for a specific agent
+enquiryRouter.get(
+  '/team/:agentId/workload-records',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.getTeamMemberWorkloadRecords
 );
 
 // GET /api/v1/enquiries/team-activity-report - Protected: Retrieve employee daily work & call accountability metrics
 enquiryRouter.get(
   '/team-activity-report',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getTeamActivityReport
 );
 
@@ -72,7 +120,7 @@ enquiryRouter.get(
 enquiryRouter.get(
   '/activity-feed',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getActivityFeed
 );
 
@@ -80,7 +128,7 @@ enquiryRouter.get(
 enquiryRouter.post(
   '/work-report/submit',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.submitWorkReport
 );
 
@@ -88,7 +136,7 @@ enquiryRouter.post(
 enquiryRouter.get(
   '/team/roster',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
   enquiryController.getTeamRoster
 );
 
@@ -96,7 +144,7 @@ enquiryRouter.get(
 enquiryRouter.post(
   '/team/assign',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
   enquiryController.assignAgentToTeam
 );
 
@@ -104,15 +152,23 @@ enquiryRouter.post(
 enquiryRouter.patch(
   '/team/members/:agentId/status',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
   enquiryController.updateTeamMemberStatus
+);
+
+// POST /api/v1/enquiries/team/members/:agentId/remove - Protected: Safely remove agent from team with active lead transfer (ADMIN & MANAGER)
+enquiryRouter.post(
+  '/team/members/:agentId/remove',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
+  enquiryController.removeTeamMember
 );
 
 // POST /api/v1/enquiries - Protected: Only authenticated ADMIN, MANAGER, or SALES employees can create enquiries
 enquiryRouter.post(
   '/',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.create
 );
 
@@ -120,7 +176,7 @@ enquiryRouter.post(
 enquiryRouter.post(
   '/bulk-assign',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
   enquiryController.bulkAssign
 );
 
@@ -128,7 +184,7 @@ enquiryRouter.post(
 enquiryRouter.patch(
   '/:id/assign',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER'),
   enquiryController.assign
 );
 
@@ -136,7 +192,7 @@ enquiryRouter.patch(
 enquiryRouter.post(
   '/:id/remarks',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.addRemark
 );
 
@@ -144,7 +200,7 @@ enquiryRouter.post(
 enquiryRouter.patch(
   '/:id/status',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.changeStatus
 );
 
@@ -152,7 +208,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/reject',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.rejectLead
 );
 
@@ -160,7 +216,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/deal-lost',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.markDealLost
 );
 
@@ -168,7 +224,7 @@ enquiryRouter.patch(
 enquiryRouter.get(
   '/:id/activities',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getActivities
 );
 
@@ -176,7 +232,7 @@ enquiryRouter.get(
 enquiryRouter.post(
   '/:id/follow-ups',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.createFollowUp
 );
 
@@ -184,7 +240,7 @@ enquiryRouter.post(
 enquiryRouter.post(
   '/:id/quick-activity',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.logQuickActivity
 );
 
@@ -192,7 +248,7 @@ enquiryRouter.post(
 enquiryRouter.get(
   '/:id/follow-ups',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getFollowUps
 );
 
@@ -200,7 +256,7 @@ enquiryRouter.get(
 enquiryRouter.patch(
   '/:id/follow-ups/:taskId/status',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.updateTaskStatus
 );
 
@@ -208,23 +264,39 @@ enquiryRouter.patch(
 enquiryRouter.get(
   '/:id',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getById
+);
+
+// PATCH /api/v1/enquiries/:id - Protected: Update editable lead fields (e.g. remark) within role scope
+enquiryRouter.patch(
+  '/:id',
+  requireAuth,
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
+  enquiryController.update
 );
 
 // PATCH /api/v1/enquiries/:id/workflow - Protected: Record sequential workflow step
 enquiryRouter.patch(
   '/:id/workflow',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.saveWorkflowStep
+);
+
+// PATCH /api/v1/enquiries/:id/journey-progress/correct - Protected: Admin-only audited journey milestone correction
+enquiryRouter.patch(
+  '/:id/journey-progress/correct',
+  requireAuth,
+  requireRole('ADMIN'),
+  enquiryController.correctJourneyProgress
 );
 
 // PATCH /api/v1/enquiries/:id/meeting/cancel - Protected: Cancel scheduled meeting plan
 enquiryRouter.patch(
   '/:id/meeting/cancel',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.cancelMeetingPlan
 );
 
@@ -232,7 +304,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/site-visit/cancel',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.cancelSiteVisitPlan
 );
 
@@ -241,7 +313,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/qualification',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.qualifyLead
 );
 
@@ -249,7 +321,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/do-not-contact/enable',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.enableDoNotContact
 );
 
@@ -257,7 +329,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   '/:id/do-not-contact/revoke',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.revokeDoNotContact
 );
 
@@ -265,7 +337,7 @@ enquiryRouter.patch(
 enquiryRouter.get(
   '/:id/do-not-contact',
   requireAuth,
-  requireRole('ADMIN', 'MANAGER', 'SALES'),
+  requireRole('ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'),
   enquiryController.getDoNotContactStatus
 );
 

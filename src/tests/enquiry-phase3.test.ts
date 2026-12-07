@@ -20,6 +20,7 @@ interface MockEnquiryDoc {
   status: "ACTIVE" | "CLOSED";
   isActive: boolean;
   assignedTo: any;
+  managerId?: Types.ObjectId | string | null;
   createdAt: Date;
   updatedAt: Date;
   save: () => Promise<MockEnquiryDoc>;
@@ -59,6 +60,7 @@ const createMockEnquiry = (
     isActive:
       data.isActive !== undefined ? data.isActive : data.status !== "CLOSED",
     assignedTo: data.assignedTo || null,
+    managerId: (data as any).managerId || null,
     createdAt: data.createdAt || new Date("2026-01-01T10:00:00.000Z"),
     updatedAt: data.updatedAt || new Date("2026-01-01T10:00:00.000Z"),
     save: async function () {
@@ -135,6 +137,11 @@ async function runPhase3Tests() {
     email: "manager@Neuways.com",
     role: "MANAGER",
   });
+  const otherManagerUser = createMockUser({
+    name: "Other Manager Lead",
+    email: "other.manager@Neuways.com",
+    role: "MANAGER",
+  });
   const salesAgent1 = createMockUser({
     name: "Sales Agent Alpha",
     email: "sales.alpha@Neuways.com",
@@ -147,6 +154,12 @@ async function runPhase3Tests() {
     role: "SALES",
     managerId: managerUser._id as any,
   });
+  const outsideSalesAgent = createMockUser({
+    name: "Outside Sales Agent",
+    email: "outside.sales@Neuways.com",
+    role: "SALES",
+    managerId: otherManagerUser._id as any,
+  });
   const deactivatedUser = createMockUser({
     name: "Former Employee",
     email: "deactivated@Neuways.com",
@@ -157,8 +170,10 @@ async function runPhase3Tests() {
   const usersMap = new Map<string, IUser>([
     [adminUser.id, adminUser],
     [managerUser.id, managerUser],
+    [otherManagerUser.id, otherManagerUser],
     [salesAgent1.id, salesAgent1],
     [salesAgent2.id, salesAgent2],
+    [outsideSalesAgent.id, outsideSalesAgent],
     [deactivatedUser.id, deactivatedUser],
   ]);
 
@@ -359,9 +374,20 @@ async function runPhase3Tests() {
       "Activity records performedByName as Admin Director",
     );
 
-    // 1B: MANAGER cannot reassign Sales-held lead (HTTP 403), CAN assign Manager-held lead (HTTP 200)
+    // 1B: MANAGER cannot reassign cross-team or intra-team Sales-held leads (HTTP 403), CAN assign unlocked Manager-held leads (HTTP 200)
+    const crossTeamLead = createMockEnquiry(
+      {
+        name: "Cross-Team Sales Lead",
+        status: "ACTIVE",
+        assignedTo: outsideSalesAgent._id as Types.ObjectId,
+        managerId: otherManagerUser._id as Types.ObjectId,
+      } as any,
+      usersMap,
+    );
+    enquiriesMap.set(crossTeamLead.id, crossTeamLead);
+
     const blockedMgrAssignRes = await fetch(
-      `${baseUrl}/api/v1/enquiries/${unassignedLead.id}/assign`,
+      `${baseUrl}/api/v1/enquiries/${crossTeamLead.id}/assign`,
       {
         method: "PATCH",
         headers: {
@@ -373,7 +399,37 @@ async function runPhase3Tests() {
     );
     assert(
       blockedMgrAssignRes.status === 403,
-      "MANAGER reassignment of a Sales-held lead returns HTTP 403 Forbidden",
+      "MANAGER reassignment of a cross-team Sales-held lead returns HTTP 403 Forbidden",
+    );
+
+    const intraTeamLead = createMockEnquiry(
+      {
+        name: "Intra-Team Sales Lead",
+        status: "ACTIVE",
+        assignedTo: salesAgent1._id as Types.ObjectId,
+        managerId: managerUser._id as Types.ObjectId,
+      } as any,
+      usersMap,
+    );
+    enquiriesMap.set(intraTeamLead.id, intraTeamLead);
+
+    const intraMgrAssignRes = await fetch(
+      `${baseUrl}/api/v1/enquiries/${intraTeamLead.id}/assign`,
+      {
+        method: "PATCH",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${managerToken}`,
+        },
+        body: JSON.stringify({ assignedToId: salesAgent2.id }),
+      },
+    );
+    const intraMgrAssignBody = (await intraMgrAssignRes.json()) as any;
+    assert(
+      intraMgrAssignRes.status === 403 &&
+        intraMgrAssignBody.success === false &&
+        /already assigned and cannot be reassigned/i.test(intraMgrAssignBody.message || ""),
+      "MANAGER attempting to reassign an intra-team Sales-held lead returns HTTP 403 Forbidden (assignment lock)",
     );
 
     const managerHeldLead = createMockEnquiry(

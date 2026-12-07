@@ -4,13 +4,20 @@ export type TaskPurpose = 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISI
 export type TaskStatus = 'PENDING' | 'IN_PROGRESS' | 'COMPLETED' | 'CANCELLED' | 'RESCHEDULED';
 export type TaskOutcome =
   | 'CONNECTED'
+  | 'DETAILS_SHARED'
   | 'NO_ANSWER'
   | 'SWITCHED_OFF'
   | 'CALL_BACK_REQUESTED'
   | 'MEETING_SCHEDULED'
+  | 'SITE_VISIT_PLANNED'
+  | 'MEETING_DONE'
   | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION'
   | 'DEAL_DONE'
   | 'NOT_INTERESTED'
+  | 'JUNK'
+  | 'DEAL_LOST'
+  | 'BOOKED_OUTER_SIDE'
   | 'OTHER';
 
 export const ALLOWED_STATUS_TRANSITIONS: Record<TaskStatus, TaskStatus[]> = {
@@ -40,6 +47,8 @@ export interface IFollowUpTask extends Document {
   previousFollowUpTime?: string;
   statusChangedAt?: Date;
   statusChangedBy?: Types.ObjectId;
+  completedAt?: Date;
+  completedBy?: Types.ObjectId;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -129,18 +138,32 @@ const followUpTaskSchema = new Schema<IFollowUpTask>(
       type: Schema.Types.ObjectId,
       ref: 'User'
     },
+    completedAt: {
+      type: Date
+    },
+    completedBy: {
+      type: Schema.Types.ObjectId,
+      ref: 'User'
+    },
     outcome: {
       type: String,
       enum: {
         values: [
           'CONNECTED',
+          'DETAILS_SHARED',
           'NO_ANSWER',
           'SWITCHED_OFF',
           'CALL_BACK_REQUESTED',
           'MEETING_SCHEDULED',
+          'SITE_VISIT_PLANNED',
+          'MEETING_DONE',
           'SITE_VISIT_COMPLETED',
+          'NEGOTIATION',
           'DEAL_DONE',
           'NOT_INTERESTED',
+          'JUNK',
+          'DEAL_LOST',
+          'BOOKED_OUTER_SIDE',
           'OTHER'
         ],
         message: '{VALUE} is not a valid follow-up outcome'
@@ -188,6 +211,7 @@ followUpTaskSchema.index(
 );
 followUpTaskSchema.index({ assignedTo: 1, status: 1 });
 followUpTaskSchema.index({ followUpDate: 1, status: 1 });
+followUpTaskSchema.index({ enquiryId: 1, status: 1, followUpDate: 1 });
 
 export const FollowUpTask = model<IFollowUpTask>(
   'FollowUpTask',

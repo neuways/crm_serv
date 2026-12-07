@@ -20,6 +20,7 @@ export type ActivityType =
   | 'DEAL_LOST'
   | 'DO_NOT_CONTACT_ENABLED'
   | 'DO_NOT_CONTACT_REVOKED'
+  | 'JOURNEY_MILESTONE_CORRECTED'
   // Backward-compatible types from Step 3:
   | 'REMARK'
   | 'DUPLICATE_ATTEMPT'
@@ -38,7 +39,7 @@ export interface IEnquiryActivity extends Document {
   createdByName?: string;
   performedBy?: Types.ObjectId | null;
   performedByName?: string;
-  actorRole?: 'ADMIN' | 'MANAGER' | 'SALES' | 'SYSTEM';
+  actorRole?: 'ADMIN' | 'MANAGER' | 'TEAM_LEADER' | 'SALES' | 'SYSTEM';
   managerId?: Types.ObjectId | null;
   outcome?: string;
   purpose?: string;
@@ -84,7 +85,7 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
     },
     actorRole: {
       type: String,
-      enum: ['ADMIN', 'MANAGER', 'SALES', 'SYSTEM'],
+      enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES', 'SYSTEM'],
       index: true
     },
     managerId: {
@@ -136,6 +137,7 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
           'DEAL_LOST',
           'DO_NOT_CONTACT_ENABLED',
           'DO_NOT_CONTACT_REVOKED',
+          'JOURNEY_MILESTONE_CORRECTED',
           'REMARK',
           'DUPLICATE_ATTEMPT',
           'STATUS_CHANGE'

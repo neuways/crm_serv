@@ -4,6 +4,10 @@ import { z } from 'zod';
 import { EnquiryService, enquiryService } from '../services/enquiry.service.js';
 import { CreateEnquiryInput } from '../types/enquiry.types.js';
 import { sanitizeErrorMessage } from '../config/db.js';
+import {
+  mapOutcomeToSevenStageKey,
+  normalizeFutureActivityKey
+} from '../utils/followUpSchedule.js';
 
 /**
  * Zod schema for enquiry assignment payload validation.
@@ -12,6 +16,8 @@ export const assignEnquirySchema = z
   .object({
     assignedToId: z.string().trim().optional(),
     assignedTo: z.string().trim().optional(),
+    reason: z.string().trim().max(500).optional(),
+    reassignmentReason: z.string().trim().max(500).optional(),
   })
   .transform((data, ctx) => {
     const resolvedId = (data.assignedToId || data.assignedTo || '').trim();
@@ -29,7 +35,10 @@ export const assignEnquirySchema = z
       });
       return z.NEVER;
     }
-    return { assignedToId: resolvedId };
+    return {
+      assignedToId: resolvedId,
+      reason: (data.reason || data.reassignmentReason || '').trim() || undefined,
+    };
   });
 
 /**
@@ -77,12 +86,31 @@ export const createFollowUpSchema = z
       .max(2000, { message: 'Follow-up notes cannot exceed 2000 characters' }),
     status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'RESCHEDULED']).optional(),
     outcome: z
-      .enum(['CONNECTED', 'NO_ANSWER', 'SWITCHED_OFF', 'CALL_BACK_REQUESTED', 'MEETING_SCHEDULED', 'SITE_VISIT_COMPLETED', 'DEAL_DONE', 'NOT_INTERESTED', 'OTHER'], {
+      .enum([
+        'CONNECTED',
+        'DETAILS_SHARED',
+        'NO_ANSWER',
+        'SWITCHED_OFF',
+        'CALL_BACK_REQUESTED',
+        'MEETING_SCHEDULED',
+        'SITE_VISIT_PLANNED',
+        'MEETING_DONE',
+        'SITE_VISIT_COMPLETED',
+        'NEGOTIATION',
+        'DEAL_DONE',
+        'NOT_INTERESTED',
+        'JUNK',
+        'DEAL_LOST',
+        'BOOKED_OUTER_SIDE',
+        'OTHER'
+      ], {
         errorMap: () => ({ message: 'Invalid follow-up outcome' })
       })
       .optional(),
     nextFollowUpDate: z.string().trim().optional(),
     nextFollowUpTime: z.string().trim().optional(),
+    taskId: z.string().trim().optional(),
+    markCompleted: z.boolean().optional(),
     leadStatus: z.enum(['ACTIVE', 'CLOSED']).optional(),
     closingReason: z.string().trim().optional()
   })
@@ -171,6 +199,7 @@ export const createEnquirySchema = z
     budgetMin: z.number({ invalid_type_error: 'Minimum budget must be a number' }).min(0, { message: 'Minimum budget cannot be negative' }).optional(),
     budgetMax: z.number({ invalid_type_error: 'Maximum budget must be a number' }).min(0, { message: 'Maximum budget cannot be negative' }).optional(),
     description: z.string().trim().optional(),
+    remark: z.string().trim().max(2000, { message: 'Remark cannot exceed 2000 characters' }).optional(),
     source: z.string().trim().optional(),
     preferredContactMethod: z
       .enum(['CALL', 'WHATSAPP', 'EMAIL'], {
@@ -192,6 +221,15 @@ export const createEnquirySchema = z
       path: ['budgetMin']
     }
   );
+
+export const updateEnquirySchema = z.object({
+  remark: z
+    .string()
+    .trim()
+    .max(2000, { message: 'Remark cannot exceed 2000 characters' })
+    .optional()
+    .nullable()
+});
 
 export class EnquiryController {
   constructor(private service: EnquiryService = enquiryService) {}
@@ -286,6 +324,66 @@ export class EnquiryController {
    * HTTP PATCH handler to assign an existing enquiry to an employee.
    * Restricted to ADMIN and MANAGER roles via middleware.
    */
+  /**
+   * HTTP PATCH handler to update editable lead fields (e.g. remark) within role scope.
+   */
+  update = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const { id: enquiryId } = req.params;
+      if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+        });
+      }
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Authentication required'
+        });
+      }
+      const parseResult = updateEnquirySchema.safeParse(req.body);
+      if (!parseResult.success) {
+        const messages = parseResult.error.issues.map((i) => i.message);
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: messages.join('. ')
+        });
+      }
+      const result = await this.service.updateEnquiry(enquiryId, parseResult.data, req.user);
+      if (!result.success) {
+        const errorTitle =
+          result.statusCode === 404
+            ? 'Not Found'
+            : result.statusCode === 403
+            ? 'Forbidden'
+            : 'Validation Error';
+        return res.status(result.statusCode).json({
+          success: false,
+          error: errorTitle,
+          message: result.message
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        message: result.message || 'Enquiry updated successfully.',
+        data: {
+          enquiry: result.enquiry
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] update error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while updating the enquiry.'
+      });
+    }
+  };
+
   assign = async (req: Request, res: Response): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
@@ -311,7 +409,8 @@ export class EnquiryController {
       const result = await this.service.assignEnquiry(
         enquiryId,
         parseResult.data.assignedToId,
-        req.user
+        req.user,
+        parseResult.data.reason ? { reason: parseResult.data.reason } : undefined
       );
 
       if (!result.success) {
@@ -601,13 +700,52 @@ export class EnquiryController {
       const rejected = req.query.rejected as string | undefined;
       const dealLost = req.query.dealLost as string | undefined;
       const closureType = req.query.closureType as string | undefined;
+      const lastFollowUpOutcome = typeof req.query.lastFollowUpOutcome === 'string' && req.query.lastFollowUpOutcome.trim()
+        ? req.query.lastFollowUpOutcome.trim().toUpperCase()
+        : undefined;
       const unassigned = req.query.unassigned === 'true' ? true : req.query.unassigned === 'false' ? false : undefined;
       const assignedOnly = req.query.assignedOnly === 'true' ? true : req.query.assignedOnly === 'false' ? false : undefined;
+      const createdByMe = req.query.createdByMe === 'true' ? true : undefined;
+      const managerLeadsOnly = req.query.managerLeadsOnly === 'true' ? true : undefined;
+      const newLeadsOnly = req.query.newLeadsOnly === 'true' ? true : undefined;
       const unassignedReason = req.query.unassignedReason as string | undefined;
       const assignedTo = req.query.assignedTo as string | undefined;
       const excludeAssignedTo = req.query.excludeAssignedTo as string | undefined;
       const managerId = req.query.managerId as string | undefined;
       const project = req.query.project as string | undefined;
+      const includeProjects = req.query.includeProjects === 'true' ? true : undefined;
+      const rawStage =
+        typeof req.query.currentStage === 'string'
+          ? req.query.currentStage.trim()
+          : typeof req.query.stage === 'string'
+            ? req.query.stage.trim()
+            : undefined;
+      const currentStage =
+        rawStage && rawStage.toUpperCase() !== 'ALL' ? rawStage : undefined;
+      const rawSortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : undefined;
+      const sortBy =
+        rawSortBy === 'updatedAt' ||
+        rawSortBy === 'createdAt' ||
+        rawSortBy === 'lastFollowUpAt' ||
+        rawSortBy === 'importRowNumber'
+          ? rawSortBy
+          : undefined;
+      const rawSortOrder =
+        typeof req.query.sortOrder === 'string' ? req.query.sortOrder.trim().toLowerCase() : undefined;
+      const sortOrder = rawSortOrder === 'asc' || rawSortOrder === 'desc' ? rawSortOrder : undefined;
+      const rawDateField = typeof req.query.dateField === 'string' ? req.query.dateField.trim() : undefined;
+      const dateField =
+        rawDateField === 'createdAt' || rawDateField === 'updatedAt' || rawDateField === 'nextFollowUpDate'
+          ? rawDateField
+          : undefined;
+      const startDate =
+        typeof req.query.startDate === 'string' && req.query.startDate.trim()
+          ? req.query.startDate.trim()
+          : undefined;
+      const endDate =
+        typeof req.query.endDate === 'string' && req.query.endDate.trim()
+          ? req.query.endDate.trim()
+          : undefined;
 
       const result = await this.service.listEnquiries(
         {
@@ -620,13 +758,24 @@ export class EnquiryController {
           rejected,
           dealLost,
           closureType,
+          lastFollowUpOutcome,
           unassigned,
           assignedOnly,
+          createdByMe,
+          managerLeadsOnly,
+          newLeadsOnly,
           unassignedReason,
           assignedTo,
           excludeAssignedTo,
           managerId,
           project,
+          includeProjects,
+          currentStage,
+          sortBy,
+          sortOrder,
+          dateField,
+          startDate,
+          endDate,
         },
         req.user
       );
@@ -636,7 +785,8 @@ export class EnquiryController {
         message: 'Enquiries retrieved successfully.',
         data: {
           enquiries: result.enquiries,
-          pagination: result.pagination
+          pagination: result.pagination,
+          ...(result.availableProjects ? { availableProjects: result.availableProjects } : {})
         }
       });
     } catch (err: unknown) {
@@ -682,6 +832,13 @@ export class EnquiryController {
       }
 
       const result = await this.service.createFollowUp(enquiryId, parseResult.data, req.user);
+      if (!result.success && result.statusCode === 409) {
+        return res.status(409).json({
+          success: false,
+          error: 'Conflict',
+          message: result.message
+        });
+      }
 
       if (!result.success) {
         const errorTitle =
@@ -721,6 +878,227 @@ export class EnquiryController {
    * Scoped by role: SALES agents receive data for their assigned enquiries,
    * while ADMIN and MANAGER receive organization-wide aggregated metrics.
    */
+  getFollowUpSchedule = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+      }
+      const rawBucket = typeof req.query.bucket === 'string' ? req.query.bucket.trim().toUpperCase() : undefined;
+      const bucket = rawBucket === 'PENDING' || rawBucket === 'TODAY' || rawBucket === 'FUTURE' ? rawBucket : undefined;
+      const rawStageCategory = typeof req.query.stageCategory === 'string' ? req.query.stageCategory.trim().toUpperCase() : undefined;
+      const stageCategory =
+        rawStageCategory === 'CONNECTED' ||
+        rawStageCategory === 'DETAILS' ||
+        rawStageCategory === 'MEETING' ||
+        rawStageCategory === 'SITE_VISIT'
+          ? rawStageCategory
+          : undefined;
+      const rawStageKey = typeof req.query.stageKey === 'string' ? req.query.stageKey.trim().toUpperCase() : undefined;
+      const stageKey = mapOutcomeToSevenStageKey(rawStageKey) || undefined;
+      const rawActivityKey = typeof req.query.activityKey === 'string' ? req.query.activityKey : undefined;
+      const activityKey = normalizeFutureActivityKey(rawActivityKey);
+      const countsOnly = req.query.countsOnly === 'true';
+      const includeQualification = req.query.includeQualification === 'true';
+      const rawClassificationMode = typeof req.query.classificationMode === 'string' ? req.query.classificationMode.trim().toLowerCase() : undefined;
+      const classificationMode =
+        rawClassificationMode === 'manager_activity' || rawClassificationMode === 'activity'
+          ? 'manager_activity'
+          : 'default';
+      const result = await this.service.getFollowUpSchedule(req.user, {
+        bucket,
+        stageCategory,
+        stageKey,
+        activityKey,
+        countsOnly,
+        includeQualification,
+        classificationMode
+      });
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({ success: false, error: 'Schedule Error', message: result.message || 'Failed to retrieve follow-up schedule' });
+      }
+      return res.status(200).json({ success: true, message: 'Follow-up schedule retrieved successfully.', data: result.data });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] getFollowUpSchedule error:', sanitizeErrorMessage(err));
+      return res.status(500).json({ success: false, error: 'Internal Server Error', message: 'An unexpected error occurred while retrieving follow-up schedule.' });
+    }
+  };
+
+  private parsePendingOverdueQuery(rawQuery: Request['query']) {
+    const rawStageKey = typeof rawQuery.stageKey === 'string' ? rawQuery.stageKey.trim().toUpperCase() : '';
+    const validStageKeys = new Set([
+      'CONNECTED',
+      'DETAILS_SHARED',
+      'MEETING_SCHEDULED',
+      'MEETING_DONE',
+      'SITE_VISIT_PLANNED',
+      'SITE_VISIT_COMPLETED'
+    ]);
+    const stageKey = validStageKeys.has(rawStageKey) ? (rawStageKey as any) : undefined;
+    const agentId = typeof rawQuery.agentId === 'string' && rawQuery.agentId.trim() ? rawQuery.agentId.trim() : undefined;
+    const search = typeof rawQuery.search === 'string' && rawQuery.search.trim() ? rawQuery.search.trim() : undefined;
+    const page = rawQuery.page ? parseInt(rawQuery.page as string, 10) : 1;
+    const limit = rawQuery.limit ? parseInt(rawQuery.limit as string, 10) : 20;
+    return { stageKey, agentId, search, page, limit };
+  }
+
+  /**
+   * GET /api/v1/enquiries/follow-ups/manager-pending
+   * Returns overdue incomplete follow-ups (oldest missed first) plus 6-stage Sales Agent breakdown.
+   */
+  getManagerPendingFollowUps = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+      }
+      if (req.user.role !== 'MANAGER' && req.user.role !== 'TEAM_LEADER' && req.user.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Access denied: Pending Follow-ups breakdown is restricted to Managers, Team Leaders, and Admins'
+        });
+      }
+
+      const parsedQuery = this.parsePendingOverdueQuery(req.query);
+      const result = await this.service.getManagerPendingFollowUps(req.user, parsedQuery);
+
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: result.statusCode === 403 ? 'Forbidden' : 'Schedule Error',
+          message: result.message || 'Failed to retrieve manager pending follow-ups'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Manager pending follow-ups retrieved successfully.',
+        data: result.data
+      });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] getManagerPendingFollowUps error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while retrieving manager pending follow-ups.'
+      });
+    }
+  };
+
+  /**
+   * GET /api/v1/enquiries/follow-ups/pending-overdue
+   * Shared role-scoped endpoint for SALES, MANAGER, and ADMIN using identical classification rules.
+   */
+  getPendingOverdueFollowUps = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+      }
+      if (
+        req.user.role !== 'ADMIN' &&
+        req.user.role !== 'MANAGER' &&
+        req.user.role !== 'TEAM_LEADER' &&
+        req.user.role !== 'SALES'
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Access denied: Unauthorized role for Pending Follow-ups'
+        });
+      }
+
+      const parsedQuery = this.parsePendingOverdueQuery(req.query);
+      const result = await this.service.getPendingOverdueFollowUps(req.user, parsedQuery);
+
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: result.statusCode === 403 ? 'Forbidden' : 'Schedule Error',
+          message: result.message || 'Failed to retrieve pending follow-ups'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Pending overdue follow-ups retrieved successfully.',
+        data: result.data
+      });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] getPendingOverdueFollowUps error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while retrieving pending follow-ups.'
+      });
+    }
+  };
+
+  /**
+   * GET /api/v1/enquiries/qualification/journey-overview
+   * Returns Customer Journey milestone distribution (10%, 20%, 30%, 40%, 60%, 100%)
+   * by Hot / Possible classification plus role-scoped paginated active qualified prospects.
+   */
+  getLeadQualificationOverview = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+      }
+      if (
+        req.user.role !== 'ADMIN' &&
+        req.user.role !== 'MANAGER' &&
+        req.user.role !== 'TEAM_LEADER' &&
+        req.user.role !== 'SALES'
+      ) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Access denied: Unauthorized role for Lead Qualification'
+        });
+      }
+
+      const rawPriority = typeof req.query.priority === 'string' ? req.query.priority.trim().toUpperCase() : '';
+      const priority = rawPriority === 'HOT' || rawPriority === 'POSSIBLE' ? (rawPriority as 'HOT' | 'POSSIBLE') : undefined;
+      const parsedPct = req.query.journeyProgress ? parseInt(req.query.journeyProgress as string, 10) : NaN;
+      const validPcts = new Set([10, 20, 30, 40, 60, 100]);
+      const journeyProgress = !isNaN(parsedPct) && validPcts.has(parsedPct) ? parsedPct : undefined;
+      const parsedMatrixPct = req.query.matrixProgress ? parseInt(req.query.matrixProgress as string, 10) : NaN;
+      const validMatrixPcts = new Set([10, 20, 30, 40, 50, 60, 80, 100]);
+      const matrixProgress = !isNaN(parsedMatrixPct) && validMatrixPcts.has(parsedMatrixPct) ? parsedMatrixPct : undefined;
+      const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
+      const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
+      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+
+      const result = await this.service.getLeadQualificationOverview(req.user, {
+        priority,
+        journeyProgress,
+        matrixProgress,
+        search,
+        page,
+        limit
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: result.statusCode === 403 ? 'Forbidden' : 'Qualification Error',
+          message: result.message || 'Failed to retrieve Lead Qualification overview'
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: 'Lead Qualification overview retrieved successfully.',
+        data: result.data
+      });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] getLeadQualificationOverview error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while retrieving Lead Qualification overview.'
+      });
+    }
+  };
+
   getDashboardSummary = async (req: Request, res: Response): Promise<Response> => {
     try {
       if (!req.user) {
@@ -1021,6 +1399,177 @@ export class EnquiryController {
   };
 
   /**
+   * HTTP GET handler to retrieve agent-specific filtered drilldown records
+   * for the Manager Dashboard -> Sales Team Workload Snapshot table.
+   * GET /api/v1/enquiries/team/:agentId/workload-records
+   */
+  getTeamMemberWorkloadRecords = async (req: Request, res: Response): Promise<void> => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+
+      const VALID_CATEGORIES = [
+        'ACTIVE_LEADS',
+        'TODAY_LEADS',
+        'FOLLOW_UP_STAGE',
+        'MEETING_STAGE',
+        'SITE_VISIT_STAGE',
+        'PENDING_TASKS',
+        'FUTURE_TASKS',
+        'COMPLETED_DEALS',
+        'REJECTED_LOST'
+      ] as const;
+      const rawCategory = String(req.query.category || '').trim().toUpperCase();
+      if (!VALID_CATEGORIES.includes(rawCategory as (typeof VALID_CATEGORIES)[number])) {
+        res.status(400).json({
+          success: false,
+          message:
+            'Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST'
+        });
+        return;
+      }
+
+      const VALID_SEVEN_STAGES = [
+        'CONNECTED',
+        'DETAILS_SHARED',
+        'MEETING_SCHEDULED',
+        'MEETING_DONE',
+        'SITE_VISIT_PLANNED',
+        'SITE_VISIT_COMPLETED',
+        'DEAL_DONE'
+      ] as const;
+      const rawStageKey = req.query.stageKey
+        ? String(req.query.stageKey).trim().toUpperCase()
+        : undefined;
+      if (
+        rawStageKey &&
+        !VALID_SEVEN_STAGES.includes(rawStageKey as (typeof VALID_SEVEN_STAGES)[number])
+      ) {
+        res.status(400).json({
+          success: false,
+          message: 'Invalid stageKey filter value'
+        });
+        return;
+      }
+
+      const pageNum = req.query.page !== undefined ? Number(req.query.page) : 1;
+      const limitNum = req.query.limit !== undefined ? Number(req.query.limit) : 10;
+
+      const result = await this.service.getTeamMemberWorkloadRecords(
+        req.user,
+        String(req.params.agentId || ''),
+        {
+          category: rawCategory as (typeof VALID_CATEGORIES)[number],
+          search: req.query.search ? String(req.query.search) : undefined,
+          stage: req.query.stage ? String(req.query.stage) : undefined,
+          stageKey: rawStageKey as (typeof VALID_SEVEN_STAGES)[number] | undefined,
+          project: req.query.project ? String(req.query.project) : undefined,
+          purpose: req.query.purpose ? String(req.query.purpose) : undefined,
+          taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
+          outcome: req.query.outcome ? String(req.query.outcome) : undefined,
+          closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+          page: Number.isFinite(pageNum) ? pageNum : 1,
+          limit: Number.isFinite(limitNum) ? limitNum : 10
+        }
+      );
+
+      res.status(result.statusCode || (result.success ? 200 : 400)).json(result);
+    } catch (err) {
+      console.error('[EnquiryController] getTeamMemberWorkloadRecords error:', err);
+      res.status(500).json({
+        success: false,
+        message: 'Internal server error fetching agent workload records'
+      });
+    }
+  };
+
+  /**
+   * HTTP GET handler to retrieve team-wide filtered KPI drilldown records
+   * across all active sales agents in the Manager's team.
+   * GET /api/v1/enquiries/team/workload-records
+   */
+  getTeamWorkloadRecords = async (req: Request, res: Response): Promise<void> => {
+    try {
+      if (!req.user) {
+        res.status(401).json({ success: false, message: 'Authentication required' });
+        return;
+      }
+
+      const VALID_CATEGORIES = [
+        'ACTIVE_LEADS',
+        'TODAY_LEADS',
+        'FOLLOW_UP_STAGE',
+        'MEETING_STAGE',
+        'SITE_VISIT_STAGE',
+        'PENDING_TASKS',
+        'FUTURE_TASKS',
+        'COMPLETED_DEALS',
+        'REJECTED_LOST'
+      ] as const;
+      const rawCategory = String(req.query.category || '').trim().toUpperCase();
+      if (!VALID_CATEGORIES.includes(rawCategory as (typeof VALID_CATEGORIES)[number])) {
+        res.status(400).json({
+          success: false,
+          message:
+            'Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST'
+        });
+        return;
+      }
+
+      const VALID_SEVEN_STAGES = [
+        'CONNECTED',
+        'DETAILS_SHARED',
+        'MEETING_SCHEDULED',
+        'MEETING_DONE',
+        'SITE_VISIT_PLANNED',
+        'SITE_VISIT_COMPLETED',
+        'DEAL_DONE'
+      ] as const;
+      const rawStageKey = req.query.stageKey
+        ? String(req.query.stageKey).trim().toUpperCase()
+        : undefined;
+      if (
+        rawStageKey &&
+        !VALID_SEVEN_STAGES.includes(rawStageKey as (typeof VALID_SEVEN_STAGES)[number])
+      ) {
+        res.status(400).json({
+          success: false,
+          message: 'Invalid stageKey filter value'
+        });
+        return;
+      }
+
+      const pageNum = req.query.page !== undefined ? Number(req.query.page) : 1;
+      const limitNum = req.query.limit !== undefined ? Number(req.query.limit) : 10;
+
+      const result = await this.service.getTeamWorkloadRecords(req.user, {
+        category: rawCategory as (typeof VALID_CATEGORIES)[number],
+        agentId: req.query.agentId ? String(req.query.agentId) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+        stage: req.query.stage ? String(req.query.stage) : undefined,
+        stageKey: rawStageKey as (typeof VALID_SEVEN_STAGES)[number] | undefined,
+        project: req.query.project ? String(req.query.project) : undefined,
+        purpose: req.query.purpose ? String(req.query.purpose) : undefined,
+        taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
+        outcome: req.query.outcome ? String(req.query.outcome) : undefined,
+        closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+        page: Number.isFinite(pageNum) ? pageNum : 1,
+        limit: Number.isFinite(limitNum) ? limitNum : 10
+      });
+
+      res.status(result.statusCode || (result.success ? 200 : 400)).json(result);
+    } catch (err) {
+      console.error('[EnquiryController] getTeamWorkloadRecords error:', err);
+      res.status(500).json({
+        success: false,
+        message: 'Internal server error fetching team workload records'
+      });
+    }
+  };
+
+  /**
    * HTTP GET handler to retrieve team roster with assignment status.
    * Path: GET /api/v1/enquiries/team/roster
    */
@@ -1044,7 +1593,8 @@ export class EnquiryController {
       return res.status(200).json({
         ...result,
         data: {
-          agents: result.agents || []
+          agents: result.agents || [],
+          ...(Array.isArray(result.teamLeaders) ? { teamLeaders: result.teamLeaders } : {})
         }
       });
     } catch (err: unknown) {
@@ -1070,12 +1620,19 @@ export class EnquiryController {
           message: 'Authentication required'
         });
       }
-      const { agentId, initialLeadIds } = req.body;
+      const { agentId, initialLeadIds, supervisorId } = req.body;
       if (!agentId || !Types.ObjectId.isValid(agentId)) {
         return res.status(400).json({
           success: false,
           error: 'Validation Error',
           message: 'Valid agent ID is required'
+        });
+      }
+      if (supervisorId !== undefined && supervisorId !== null && supervisorId !== '' && !Types.ObjectId.isValid(supervisorId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: 'Valid supervisor ID is required'
         });
       }
       if (initialLeadIds !== undefined && !Array.isArray(initialLeadIds)) {
@@ -1085,7 +1642,7 @@ export class EnquiryController {
           message: 'initialLeadIds must be an array of valid lead IDs'
         });
       }
-      const result = await this.service.assignAgentToTeam(req.user, agentId, initialLeadIds);
+      const result = await this.service.assignAgentToTeam(req.user, agentId, initialLeadIds, supervisorId);
       if (!result.success) {
         const errorTitle = result.statusCode === 409 ? 'Conflict' : result.statusCode === 403 ? 'Forbidden' : 'Bad Request';
         return res.status(result.statusCode || 400).json({
@@ -1142,6 +1699,64 @@ export class EnquiryController {
         success: false,
         error: 'Internal Server Error',
         message: 'An unexpected error occurred while updating team member status.'
+      });
+    }
+  };
+
+  /**
+   * HTTP POST handler to safely remove a Sales Agent from the team,
+   * preserving user/lead history and transferring active leads to a selected teammate or Manager pool.
+   * Path: POST /api/v1/enquiries/team/members/:agentId/remove
+   */
+  removeTeamMember = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Authentication required'
+        });
+      }
+      const { agentId } = req.params;
+      if (!agentId || !Types.ObjectId.isValid(agentId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: 'Valid agent ID is required'
+        });
+      }
+
+      const reassignToAgentId =
+        typeof req.body?.reassignToAgentId === 'string'
+          ? req.body.reassignToAgentId
+          : undefined;
+      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+
+      const result = await this.service.removeTeamMember(req.user, agentId, {
+        reassignToAgentId,
+        reason
+      });
+
+      if (!result.success) {
+        return res.status(result.statusCode || 400).json({
+          success: false,
+          error:
+            result.statusCode === 403
+              ? 'Forbidden'
+              : result.statusCode === 404
+                ? 'Not Found'
+                : 'Bad Request',
+          message: result.message
+        });
+      }
+
+      return res.status(200).json(result);
+    } catch (err: unknown) {
+      console.error('[EnquiryController] removeTeamMember error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while removing team member.'
       });
     }
   };
@@ -1847,6 +2462,13 @@ export class EnquiryController {
       }
 
       const result = await this.service.logQuickActivity(enquiryId, req.body || {}, req.user);
+      if (!result.success && result.statusCode === 409) {
+        return res.status(409).json({
+          success: false,
+          error: 'Conflict',
+          message: result.message
+        });
+      }
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
@@ -1867,7 +2489,8 @@ export class EnquiryController {
         data: {
           enquiry: result.enquiry,
           activity: result.activity,
-          followUp: result.followUp
+          followUp: result.followUp,
+          futureFollowUp: result.futureFollowUp ?? null
         }
       });
     } catch (err: unknown) {
@@ -2027,6 +2650,78 @@ export class EnquiryController {
         success: false,
         error: 'Internal Server Error',
         message: 'An unexpected error occurred while submitting daily work report.'
+      });
+    }
+  };
+
+  /**
+   * PATCH /api/v1/enquiries/:id/journey-progress/correct
+   * Admin-only audited milestone correction endpoint.
+   */
+  correctJourneyProgress = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const { id: enquiryId } = req.params;
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Authentication required'
+        });
+      }
+
+      if (req.user.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Only authorized Administrators may correct Customer Journey milestones.'
+        });
+      }
+
+      if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+        });
+      }
+
+      const result = await this.service.correctJourneyProgress(
+        enquiryId,
+        {
+          targetMilestoneKey:
+            req.body?.targetMilestoneKey !== undefined ? req.body.targetMilestoneKey : null,
+          reason: typeof req.body?.reason === 'string' ? req.body.reason : ''
+        },
+        req.user
+      );
+
+      if (!result.success) {
+        return res.status(result.statusCode || 400).json({
+          success: false,
+          error:
+            result.statusCode === 404
+              ? 'Not Found'
+              : result.statusCode === 403
+              ? 'Forbidden'
+              : 'Validation Error',
+          message: result.message
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: result.message || 'Customer Journey milestone corrected successfully.',
+        data: {
+          enquiry: result.enquiry,
+          activity: result.activity
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[EnquiryController] correctJourneyProgress error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while correcting Customer Journey milestone.'
       });
     }
   };

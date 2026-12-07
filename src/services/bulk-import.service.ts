@@ -10,6 +10,7 @@ import { propertyMappingService } from './property-mapping.service.js';
 import { notificationService } from './notification.service.js';
 import { enquiryService, isInitialTaskDuplicateKeyError, buildLeadAssignmentMetadata } from './enquiry.service.js';
 import { normalizeMobile, normalizeEmail } from '../utils/normalization.js';
+import { getDefaultInitialFollowUpTime, zonedDateTimeToUtcDate } from '../utils/followUpSchedule.js';
 import { AuthUser } from '../types/auth.types.js';
 
 export const MAX_FILE_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB
@@ -495,6 +496,8 @@ export class BulkImportService {
               ? 'Admin'
               : matchedEmployee.role === 'MANAGER'
               ? 'Manager'
+              : matchedEmployee.role === 'TEAM_LEADER'
+              ? 'Team Leader'
               : 'Sales Agent';
           reason = `Duplicate: Mobile matches CRM ${roleLabel} (${matchedEmployee.name})`;
         } else {
@@ -633,22 +636,35 @@ export class BulkImportService {
       resolvedMethod = 'SELF';
       resolvedAssignedToId = new Types.ObjectId(actor.id);
       resolvedAssignedToName = actor.name;
-    } else if (actor.role === 'MANAGER') {
-      // Manager can assign imported leads only to eligible active Sales Agents from their own team
+    } else if (actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER') {
+      // Supervisors can assign imported leads only to eligible active members in their permitted hierarchy
       if (!assignmentConfig.assignedToId) {
-        throw new Error('Managers must select an eligible Sales Agent from their team.');
+        throw new Error(
+          actor.role === 'TEAM_LEADER'
+            ? 'Team Leaders must select an eligible Sales Agent from their team.'
+            : 'Managers must select an eligible member from their team.'
+        );
       }
 
       const isAllowed = await enquiryService.isUserInManagerTeam(actor, assignmentConfig.assignedToId);
       if (!isAllowed) {
-        throw new Error('Access denied: Managers may only assign enquiries to active members of their own team.');
+        throw new Error(
+          actor.role === 'TEAM_LEADER'
+            ? 'Access denied: Team Leaders may only assign enquiries to active Sales Agents in their own team.'
+            : 'Access denied: Managers may only assign enquiries to active members of their own team.'
+        );
       }
 
       const assignedToStr = assignmentConfig.assignedToId.toString();
       const assignedUser = await User.findById(assignedToStr).select('name isActive role');
-      const isSelfManager = assignedToStr === actor.id && assignedUser?.role === 'MANAGER';
-      if (!assignedUser || !assignedUser.isActive || (assignedUser.role !== 'SALES' && !isSelfManager)) {
-        throw new Error('Selected team agent is inactive or invalid.');
+      const isSelfSupervisor =
+        assignedToStr === actor.id && (assignedUser?.role === 'MANAGER' || assignedUser?.role === 'TEAM_LEADER');
+      const isValidMemberRole =
+        assignedUser?.role === 'SALES' ||
+        (actor.role === 'MANAGER' && assignedUser?.role === 'TEAM_LEADER') ||
+        isSelfSupervisor;
+      if (!assignedUser || !assignedUser.isActive || !isValidMemberRole) {
+        throw new Error('Selected team member is inactive or invalid.');
       }
 
       resolvedMethod = 'MANUAL';
@@ -950,6 +966,8 @@ export class BulkImportService {
                 ? 'Admin'
                 : matchedEmployee.role === 'MANAGER'
                 ? 'Manager'
+                : matchedEmployee.role === 'TEAM_LEADER'
+                ? 'Team Leader'
                 : 'Sales Agent';
             reason = `Duplicate: Mobile number "${normMobile}" belongs to CRM ${roleLabel} (${matchedEmployee.name}). Employee numbers cannot be imported as leads.`;
           } else if (isIntraFile && !isDbMatch) {
@@ -1088,7 +1106,7 @@ export class BulkImportService {
                 }
               } else if (importDoc.assignmentConfig.assignedToId) {
                 // Manual assignment
-                if (actor.role === 'MANAGER') {
+                if (actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER') {
                   const isTeamMember = await enquiryService.isUserInManagerTeam(actor, importDoc.assignmentConfig.assignedToId.toString());
                   if (isTeamMember) {
                     assignedToId = importDoc.assignmentConfig.assignedToId.toString();
@@ -1118,6 +1136,21 @@ export class BulkImportService {
           // 6. Persist Enquiry Record
           // REQ-38: Inherit Do Not Contact status for customer mobile
           const isDncRestricted = await enquiryService.isMobileDncRestricted(normMobile);
+          const initialFollowUpDate = isAssigned && assignedToId && !isDncRestricted ? new Date() : undefined;
+          const initialFollowUpTime =
+            initialFollowUpDate
+              ? rawTiming || getDefaultInitialFollowUpTime(initialFollowUpDate)
+              : undefined;
+          const initialFollowUpAt =
+            initialFollowUpDate && initialFollowUpTime
+              ? zonedDateTimeToUtcDate(initialFollowUpDate, initialFollowUpTime) || initialFollowUpDate
+              : undefined;
+          const isSelfHeldSupervisorPool =
+            Boolean(isAssigned && assignedToId) &&
+            (actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER') &&
+            assignedToId === actor.id;
+          const shouldLockOnImport = Boolean(isAssigned && assignedToId) && !isSelfHeldSupervisorPool;
+          const importAssignedAt = shouldLockOnImport ? new Date() : null;
 
           const enquiry = new Enquiry({
             name: rawName,
@@ -1139,12 +1172,25 @@ export class BulkImportService {
             isDoNotContact: isDncRestricted,
             currentStage: 'FOLLOW_UP',
             assignedTo: assignedToId ? new Types.ObjectId(assignedToId) : null,
+            isAssignmentLocked: shouldLockOnImport,
+            assignedBy: shouldLockOnImport ? new Types.ObjectId(actor.id) : null,
+            assignedAt: importAssignedAt,
             unassignedReason: isAssigned ? undefined : (unassignedReason || 'Assignment pending manual review'),
-            managerId: actor.role === 'MANAGER' ? new Types.ObjectId(actor.id) : undefined,
+            managerId:
+              actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER'
+                ? new Types.ObjectId(actor.id)
+                : undefined,
             createdById: new Types.ObjectId(actor.id),
             createdByName: actor.name,
             importId: importDoc.importId,
-            importRowNumber: rowNumber
+            importRowNumber: rowNumber,
+            ...(initialFollowUpDate
+              ? {
+                  nextFollowUpDate: initialFollowUpDate,
+                  nextFollowUpTime: initialFollowUpTime,
+                  nextFollowUpAt: initialFollowUpAt
+                }
+              : {})
           });
 
           const assignedUser =
@@ -1163,8 +1209,8 @@ export class BulkImportService {
                   enquiryId: enquiry._id,
                   assignedTo: new Types.ObjectId(assignedToId),
                   purpose: validMethod === 'EMAIL' ? 'EMAIL' : validMethod === 'WHATSAPP' ? 'WHATSAPP' : 'CALL',
-                  followUpDate: new Date(),
-                  followUpTime: rawTiming || '10:00 AM',
+                  followUpDate: initialFollowUpDate || new Date(),
+                  followUpTime: initialFollowUpTime || getDefaultInitialFollowUpTime(),
                   notes: 'System initialized pending follow-up task (Bulk Upload)',
                   status: 'PENDING',
                   isInitialTask: true
@@ -1396,21 +1442,26 @@ export class BulkImportService {
         if (uploader.isActive !== false) {
           recipientIds.push(uploader._id.toString());
         }
-      } else if (uploader.role === 'MANAGER') {
-        // Case B: Manager performs bulk upload -> All active Admins + uploading Manager
-        // Do NOT notify other Managers or Sales Agents
+      } else if (uploader.role === 'MANAGER' || uploader.role === 'TEAM_LEADER') {
+        // Admins + uploader + (if Team Leader, their Manager)
         const activeAdmins = await User.find({ role: 'ADMIN', isActive: true }).select('_id');
         for (const admin of activeAdmins) {
           if (admin?._id) {
             recipientIds.push(admin._id.toString());
           }
         }
+        if (uploader.role === 'TEAM_LEADER' && uploader.managerId) {
+          const parentIdStr = (uploader.managerId?._id || uploader.managerId).toString();
+          const parentMgr = await User.findById(parentIdStr).select('_id role isActive');
+          if (parentMgr && parentMgr.role === 'MANAGER' && parentMgr.isActive) {
+            recipientIds.push(parentMgr._id.toString());
+          }
+        }
         if (uploader.isActive !== false) {
           recipientIds.push(uploader._id.toString());
         }
       } else if (uploader.role === 'SALES') {
-        // Case A: Sales Agent performs bulk upload -> All active Admins + active Manager responsible for team
-        // Do NOT notify other Managers or other Sales Agents
+        // Admins + walk up hierarchy (Team Leader -> Manager)
         const activeAdmins = await User.find({ role: 'ADMIN', isActive: true }).select('_id');
         for (const admin of activeAdmins) {
           if (admin?._id) {
@@ -1419,10 +1470,17 @@ export class BulkImportService {
         }
 
         if (uploader.managerId) {
-          const managerIdStr = (uploader.managerId?._id || uploader.managerId).toString();
-          const manager = await User.findById(managerIdStr).select('_id role isActive');
-          if (manager && manager.role === 'MANAGER' && manager.isActive) {
-            recipientIds.push(manager._id.toString());
+          const parentIdStr = (uploader.managerId?._id || uploader.managerId).toString();
+          const parentSup = await User.findById(parentIdStr).select('_id role isActive managerId');
+          if (parentSup && (parentSup.role === 'MANAGER' || parentSup.role === 'TEAM_LEADER') && parentSup.isActive) {
+            recipientIds.push(parentSup._id.toString());
+            if (parentSup.role === 'TEAM_LEADER' && parentSup.managerId) {
+              const topMgrIdStr = (parentSup.managerId?._id || parentSup.managerId).toString();
+              const topMgr = await User.findById(topMgrIdStr).select('_id role isActive');
+              if (topMgr && topMgr.role === 'MANAGER' && topMgr.isActive) {
+                recipientIds.push(topMgr._id.toString());
+              }
+            }
           }
         }
       }

@@ -1,6 +1,6 @@
 import { Schema, model, Document, Types } from 'mongoose';
 
-export type UserRole = 'ADMIN' | 'MANAGER' | 'SALES';
+export type UserRole = 'ADMIN' | 'MANAGER' | 'TEAM_LEADER' | 'SALES';
 
 export interface IUser extends Document {
   name: string;
@@ -87,8 +87,8 @@ const userSchema = new Schema<IUser>(
     role: {
       type: String,
       enum: {
-        values: ['ADMIN', 'MANAGER', 'SALES'],
-        message: '{VALUE} is not a valid role. Allowed roles are: ADMIN, MANAGER, SALES'
+        values: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'],
+        message: '{VALUE} is not a valid role. Allowed roles are: ADMIN, MANAGER, TEAM_LEADER, SALES'
       },
       required: [true, 'User role must be explicitly specified']
     },

@@ -6,14 +6,32 @@ export type EnquiryStatus = 'ACTIVE' | 'CLOSED';
 export type WorkflowStage = 'FOLLOW_UP' | 'MEETING_PLAN' | 'SITE_VISIT_PLAN' | 'DEAL_DONE';
 export type FollowUpOutcome =
   | 'CONNECTED'
+  | 'DETAILS_SHARED'
   | 'NO_ANSWER'
   | 'SWITCHED_OFF'
   | 'CALL_BACK_REQUESTED'
   | 'MEETING_SCHEDULED'
+  | 'SITE_VISIT_PLANNED'
+  | 'MEETING_DONE'
   | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION'
   | 'DEAL_DONE'
   | 'NOT_INTERESTED'
+  | 'JUNK'
+  | 'DEAL_LOST'
+  | 'BOOKED_OUTER_SIDE'
   | 'OTHER';
+
+export interface INegotiationDetails {
+  quotedPrice?: number;
+  customerOfferedPrice?: number;
+  finalNegotiatedAmount?: number;
+  paymentTerms?: string;
+  remarks?: string;
+  updatedBy?: Types.ObjectId | null;
+  updatedByName?: string;
+  updatedAt?: Date;
+}
 
 export interface ICancellationHistoryItem {
   cancellationReason: string;
@@ -80,6 +98,24 @@ export interface IDealDone {
   confirmedAt?: Date;
 }
 
+export type JourneyMilestoneKey =
+  | 'CONNECTED'
+  | 'DETAILS_SHARED'
+  | 'MEETING_SCHEDULED'
+  | 'SITE_VISIT_PLANNED'
+  | 'MEETING_DONE'
+  | 'SITE_VISIT_COMPLETED'
+  | 'DEAL_DONE';
+
+export interface IJourneyMilestoneRecord {
+  key: JourneyMilestoneKey;
+  label: string;
+  percentage: number;
+  completedAt: Date;
+  completedBy?: Types.ObjectId | null;
+  completedByName?: string;
+}
+
 export type BudgetStatus = 'VERIFIED_BUDGET' | 'LOAN_PRE_APPROVED' | 'STRETCH_BUDGET' | 'UNCONFIRMED';
 export type PurchaseTimeline = 'IMMEDIATE' | 'WITHIN_30_DAYS' | 'WITHIN_90_DAYS' | 'ABOVE_90_DAYS';
 export type DecisionMaker = 'SOLE_DECISION_MAKER' | 'JOINT_DECISION_MAKER' | 'INFLUENCER_ONLY';
@@ -103,7 +139,7 @@ export interface ILeadQualification {
   qualifiedByName?: string;
 }
 
-export type ClosureType = 'REJECTED' | 'DEAL_LOST';
+export type ClosureType = 'REJECTED' | 'DEAL_LOST' | 'JUNK' | 'BOOKED_OUTER_SIDE';
 
 export const PREDEFINED_REJECTION_REASONS = [
   'Budget too high',
@@ -112,6 +148,8 @@ export const PREDEFINED_REJECTION_REASONS = [
   'Payment/loan issue',
   'Chose another property/competitor',
   'Not interested',
+  'Junk',
+  'Booked in Outer Side',
   'Other'
 ] as const;
 
@@ -147,6 +185,28 @@ export const DEAL_LOST_REASONS = [
 
 export type DealLostReason = typeof DEAL_LOST_REASONS[number];
 
+export const JUNK_REASONS = [
+  'Invalid number / unreachable',
+  'Duplicate / spam enquiry',
+  'No genuine buying intent',
+  'Test / accidental enquiry',
+  'Junk',
+  'Other'
+] as const;
+
+export type JunkReason = typeof JUNK_REASONS[number];
+
+export const BOOKED_OUTER_SIDE_REASONS = [
+  'Booked with another builder / developer',
+  'Booked through external broker / channel',
+  'Competitor pricing or inventory preference',
+  'Location / possession timeline matched elsewhere',
+  'Booked in Outer Side',
+  'Other'
+] as const;
+
+export type BookedOuterSideReason = typeof BOOKED_OUTER_SIDE_REASONS[number];
+
 /**
  * Combined list of all permitted closure reasons for Mongoose validation & backward compatibility
  */
@@ -154,7 +214,9 @@ export const ALL_CLOSURE_REASONS = Array.from(
   new Set([
     ...PREDEFINED_REJECTION_REASONS,
     ...REJECTED_REASONS,
-    ...DEAL_LOST_REASONS
+    ...DEAL_LOST_REASONS,
+    ...JUNK_REASONS,
+    ...BOOKED_OUTER_SIDE_REASONS
   ])
 ) as string[];
 
@@ -180,6 +242,7 @@ export interface IEnquiry extends Document {
   budgetMin?: number;
   budgetMax?: number;
   description?: string;
+  remark?: string;
   source?: string;
   preferredContactMethod?: PreferredContactMethod;
   preferredContactTiming?: string;
@@ -187,11 +250,19 @@ export interface IEnquiry extends Document {
   status: EnquiryStatus;
   isActive: boolean;
   assignedTo?: Types.ObjectId | null;
+  isAssignmentLocked?: boolean;
+  assignedBy?: Types.ObjectId | null;
+  assignedAt?: Date | null;
   currentStage: WorkflowStage;
   meetingPlan?: IMeetingPlan;
   siteVisitPlan?: ISiteVisitPlan;
   dealDone?: IDealDone;
+  negotiation?: INegotiationDetails;
   qualification?: ILeadQualification;
+  journeyProgress?: number;
+  journeyProgressStage?: string;
+  journeyProgressUpdatedAt?: Date;
+  journeyMilestones?: IJourneyMilestoneRecord[];
   rejection?: IRejectionDetails;
   previousEnquiryId?: Types.ObjectId | null;
   isReEnquiry?: boolean;
@@ -203,6 +274,9 @@ export interface IEnquiry extends Document {
   createdByName?: string;
   lastFollowUpOutcome?: FollowUpOutcome;
   lastFollowUpAt?: Date;
+  nextFollowUpDate?: Date;
+  nextFollowUpTime?: string;
+  nextFollowUpAt?: Date;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -213,7 +287,7 @@ const rejectionDetailsSchema = new Schema<IRejectionDetails>(
       type: String,
       trim: true,
       enum: {
-        values: ['REJECTED', 'DEAL_LOST'],
+        values: ['REJECTED', 'DEAL_LOST', 'JUNK', 'BOOKED_OUTER_SIDE'],
         message: '{VALUE} is not a valid closure type'
       },
       required: false
@@ -300,6 +374,11 @@ const enquirySchema = new Schema<IEnquiry>(
       type: String,
       trim: true
     },
+    remark: {
+      type: String,
+      trim: true,
+      maxlength: [2000, 'Remark cannot exceed 2000 characters']
+    },
     source: {
       type: String,
       trim: true
@@ -335,6 +414,19 @@ const enquirySchema = new Schema<IEnquiry>(
     assignedTo: {
       type: Schema.Types.ObjectId,
       ref: 'User',
+      default: null
+    },
+    isAssignmentLocked: {
+      type: Boolean,
+      default: false
+    },
+    assignedBy: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
+      default: null
+    },
+    assignedAt: {
+      type: Date,
       default: null
     },
     currentStage: {
@@ -421,6 +513,54 @@ const enquirySchema = new Schema<IEnquiry>(
       remarks: { type: String, trim: true },
       isConfirmed: { type: Boolean, default: false },
       confirmedAt: { type: Date }
+    },
+    negotiation: {
+      quotedPrice: { type: Number, min: 0 },
+      customerOfferedPrice: { type: Number, min: 0 },
+      finalNegotiatedAmount: { type: Number, min: 0 },
+      paymentTerms: { type: String, trim: true },
+      remarks: { type: String, trim: true },
+      updatedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+      updatedByName: { type: String, trim: true },
+      updatedAt: { type: Date }
+    },
+    journeyProgress: {
+      type: Number,
+      min: 0,
+      max: 100
+    },
+    journeyProgressStage: {
+      type: String,
+      trim: true
+    },
+    journeyProgressUpdatedAt: {
+      type: Date
+    },
+    journeyMilestones: {
+      type: [
+        {
+          _id: false,
+          key: {
+            type: String,
+            enum: [
+              'CONNECTED',
+              'DETAILS_SHARED',
+              'MEETING_SCHEDULED',
+              'SITE_VISIT_PLANNED',
+              'MEETING_DONE',
+              'SITE_VISIT_COMPLETED',
+              'DEAL_DONE'
+            ],
+            required: true
+          },
+          label: { type: String, required: true, trim: true },
+          percentage: { type: Number, required: true, min: 0, max: 100 },
+          completedAt: { type: Date, required: true },
+          completedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+          completedByName: { type: String, trim: true }
+        }
+      ],
+      default: []
     },
     qualification: {
       budgetStatus: {
@@ -527,17 +667,34 @@ const enquirySchema = new Schema<IEnquiry>(
       type: String,
       enum: [
         'CONNECTED',
+        'DETAILS_SHARED',
         'NO_ANSWER',
         'SWITCHED_OFF',
         'CALL_BACK_REQUESTED',
         'MEETING_SCHEDULED',
+        'SITE_VISIT_PLANNED',
+        'MEETING_DONE',
         'SITE_VISIT_COMPLETED',
+        'NEGOTIATION',
         'DEAL_DONE',
         'NOT_INTERESTED',
+        'JUNK',
+        'DEAL_LOST',
+        'BOOKED_OUTER_SIDE',
         'OTHER'
       ]
     },
     lastFollowUpAt: {
+      type: Date
+    },
+    nextFollowUpDate: {
+      type: Date
+    },
+    nextFollowUpTime: {
+      type: String,
+      trim: true
+    },
+    nextFollowUpAt: {
       type: Date
     }
   },
@@ -711,9 +868,13 @@ enquirySchema.index(
 
 // 3. Query support indexes
 enquirySchema.index({ assignedTo: 1, status: 1 });
+enquirySchema.index({ assignedTo: 1, status: 1, nextFollowUpAt: 1 });
+enquirySchema.index({ assignedTo: 1, lastFollowUpOutcome: 1, status: 1 });
+enquirySchema.index({ 'rejection.closureType': 1, status: 1 });
 enquirySchema.index({ assignedTo: 1, managerId: 1, status: 1 });
 enquirySchema.index({ unassignedReason: 1 });
 enquirySchema.index({ createdAt: -1 });
+enquirySchema.index({ updatedAt: -1 });
 enquirySchema.index({ importId: 1, importRowNumber: 1 }, { sparse: true });
 
 export const Enquiry = model<IEnquiry>('Enquiry', enquirySchema, 'enquiries');

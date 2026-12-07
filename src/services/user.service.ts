@@ -53,39 +53,104 @@ export class UserService {
     }
   }
 
-  private async findSupervisorById(supervisorId: string): Promise<IUser | null> {
-    let supervisor = await User.findOne({ _id: supervisorId, role: 'MANAGER' });
-    if (!supervisor) {
-      supervisor = await User.findOne({ _id: supervisorId, role: 'ADMIN' });
+  private async findSupervisorById(
+    supervisorId: string,
+    allowedRoles: UserRole[] = ['MANAGER', 'TEAM_LEADER', 'ADMIN']
+  ): Promise<IUser | null> {
+    for (const r of allowedRoles) {
+      const match = await User.findOne({ _id: supervisorId, role: r });
+      if (match) return match;
     }
-    if (!supervisor) {
-      const candidate = await User.findById(supervisorId);
-      if (candidate && (candidate.role === 'MANAGER' || candidate.role === 'ADMIN')) {
-        supervisor = candidate;
-      }
+    const candidate = await User.findById(supervisorId);
+    if (candidate && allowedRoles.includes(candidate.role)) {
+      return candidate;
     }
-    return supervisor;
+    return null;
   }
 
-  private async resolveSalesSupervisor(
+  private async ensureNoHierarchyCycle(
+    targetUserId: string | undefined,
+    proposedParentId: Types.ObjectId
+  ): Promise<void> {
+    if (targetUserId && proposedParentId.toString() === targetUserId) {
+      const err = new Error('A user cannot be assigned to report to themselves.');
+      (err as any).statusCode = 400;
+      throw err;
+    }
+
+    const visited = new Set<string>(targetUserId ? [targetUserId] : []);
+    let cursor: string | null = proposedParentId.toString();
+    let depth = 0;
+
+    while (cursor && depth < 6) {
+      if (visited.has(cursor)) {
+        const err = new Error('Circular hierarchy assignment is not permitted.');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+      visited.add(cursor);
+      const doc: any = await User.findById(cursor);
+      const nextMgr = doc?.managerId
+        ? doc.managerId._id
+          ? doc.managerId._id.toString()
+          : doc.managerId.toString()
+        : null;
+      cursor = nextMgr;
+      depth += 1;
+    }
+  }
+
+  private async resolveSupervisorForRole(
+    targetRole: 'TEAM_LEADER' | 'SALES',
     requestedManagerId: string | null | undefined,
-    actor: AuthUser
+    actor: AuthUser,
+    targetUserId?: string
   ): Promise<{ managerId: Types.ObjectId | null; managerName: string | null; managerRole: UserRole | null }> {
     const trimmedManagerId = typeof requestedManagerId === 'string' ? requestedManagerId.trim() : '';
 
-    if (trimmedManagerId) {
+    if (trimmedManagerId.toUpperCase() === 'UNASSIGNED') {
+      return {
+        managerId: null,
+        managerName: null,
+        managerRole: null
+      };
+    }
+
+    if (targetRole === 'TEAM_LEADER') {
+      if (!trimmedManagerId) {
+        return {
+          managerId: null,
+          managerName: null,
+          managerRole: null
+        };
+      }
+
       if (!Types.ObjectId.isValid(trimmedManagerId)) {
         const err = new Error('Invalid Manager ID format.');
         (err as any).statusCode = 400;
         throw err;
       }
 
-      const supervisor = await this.findSupervisorById(trimmedManagerId);
+      const supervisor = await this.findSupervisorById(trimmedManagerId, ['MANAGER']);
       if (!supervisor) {
-        const err = new Error('Assigned Manager or Admin not found.');
+        const candidate = await User.findById(trimmedManagerId);
+        if (candidate && candidate.role !== 'MANAGER') {
+          const err = new Error('Team Leaders can only be assigned under an active Manager.');
+          (err as any).statusCode = 400;
+          throw err;
+        }
+        const err = new Error('Assigned Manager not found.');
         (err as any).statusCode = 404;
         throw err;
       }
+
+      if (supervisor.isActive === false) {
+        const err = new Error('Cannot assign Team Leader under an inactive Manager.');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+
+      await this.ensureNoHierarchyCycle(targetUserId, supervisor._id as Types.ObjectId);
 
       return {
         managerId: supervisor._id as Types.ObjectId,
@@ -94,7 +159,42 @@ export class UserService {
       };
     }
 
-    // Default to Direct Admin oversight (creating/updating ADMIN's ID) when managerId is empty/null
+    if (trimmedManagerId) {
+      if (!Types.ObjectId.isValid(trimmedManagerId)) {
+        const err = new Error('Invalid Supervisor ID format.');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+
+      const supervisor = await this.findSupervisorById(trimmedManagerId, ['TEAM_LEADER', 'MANAGER', 'ADMIN']);
+      if (!supervisor) {
+        const candidate = await User.findById(trimmedManagerId);
+        if (candidate && candidate.role === 'SALES') {
+          const err = new Error('Sales Agents cannot report to another Sales Agent.');
+          (err as any).statusCode = 400;
+          throw err;
+        }
+        const err = new Error('Assigned Team Leader, Manager, or Admin not found.');
+        (err as any).statusCode = 404;
+        throw err;
+      }
+
+      if (supervisor.isActive === false) {
+        const err = new Error('Cannot assign Sales Agent under an inactive supervisor.');
+        (err as any).statusCode = 400;
+        throw err;
+      }
+
+      await this.ensureNoHierarchyCycle(targetUserId, supervisor._id as Types.ObjectId);
+
+      return {
+        managerId: supervisor._id as Types.ObjectId,
+        managerName: supervisor.name,
+        managerRole: supervisor.role
+      };
+    }
+
+    // Default to Direct Admin oversight when managerId is empty/null
     if (actor.role === 'ADMIN' && actor.id && Types.ObjectId.isValid(actor.id)) {
       const adminDoc = await User.findById(actor.id);
       if (adminDoc) {
@@ -124,7 +224,7 @@ export class UserService {
    */
   async listEmployees(): Promise<SafeEmployeeData[]> {
     const query: any = User.find()
-      .select('name email phone role isActive mustChangePassword googleSub managerId assignedPropertyIds createdAt updatedAt');
+      .select('name email phone role isActive isTeamActive mustChangePassword googleSub managerId assignedPropertyIds createdAt updatedAt');
 
     if (typeof query.populate === 'function') {
       query.populate('managerId', 'name email role');
@@ -164,6 +264,7 @@ export class UserService {
         phone: u.phone || null,
         role: u.role,
         isActive: u.isActive,
+        isTeamActive: u.isTeamActive !== false,
         mustChangePassword: Boolean(u.mustChangePassword),
         hasGoogleLinked: Boolean(u.googleSub),
         managerId: u.managerId?._id ? u.managerId._id.toString() : u.managerId ? u.managerId.toString() : null,
@@ -189,10 +290,10 @@ export class UserService {
       throw err;
     }
 
-    // Role check: Only MANAGER or SALES can be created via this endpoint
-    if (input.role !== 'MANAGER' && input.role !== 'SALES') {
+    // Role check: Only MANAGER, TEAM_LEADER, or SALES can be created via this endpoint
+    if (input.role !== 'MANAGER' && input.role !== 'TEAM_LEADER' && input.role !== 'SALES') {
       const err = new Error(
-        'Invalid role. Only MANAGER and SALES employee accounts can be created through this interface. Initial ADMIN provisioning requires the server bootstrap CLI.'
+        'Invalid role. Only MANAGER, TEAM_LEADER, and SALES employee accounts can be created through this interface. Initial ADMIN provisioning requires the server bootstrap CLI.'
       );
       (err as any).statusCode = 400;
       throw err;
@@ -235,8 +336,8 @@ export class UserService {
     let validatedManagerId: Types.ObjectId | null = null;
     let managerNameStr: string | null = null;
     let managerRole: UserRole | null = null;
-    if (input.role === 'SALES') {
-      const resolvedSupervisor = await this.resolveSalesSupervisor(input.managerId, actor);
+    if (input.role === 'TEAM_LEADER' || input.role === 'SALES') {
+      const resolvedSupervisor = await this.resolveSupervisorForRole(input.role, input.managerId, actor);
       validatedManagerId = resolvedSupervisor.managerId;
       managerNameStr = resolvedSupervisor.managerName;
       managerRole = resolvedSupervisor.managerRole;
@@ -369,10 +470,18 @@ export class UserService {
     }
 
     if (input.role !== undefined && user.role !== 'ADMIN') {
-      if (input.role !== 'MANAGER' && input.role !== 'SALES') {
-        const err = new Error('Role must be MANAGER or SALES.');
+      if (input.role !== 'MANAGER' && input.role !== 'TEAM_LEADER' && input.role !== 'SALES') {
+        const err = new Error('Role must be MANAGER, TEAM_LEADER, or SALES.');
         (err as any).statusCode = 400;
         throw err;
+      }
+      if (input.role === 'SALES' && user.role !== 'SALES') {
+        await User.updateMany({ managerId: user._id }, { $set: { managerId: null } });
+      } else if (input.role === 'TEAM_LEADER' && user.role === 'MANAGER') {
+        await User.updateMany(
+          { managerId: user._id, role: 'TEAM_LEADER' },
+          { $set: { managerId: null } }
+        );
       }
       user.role = input.role;
     }
@@ -381,17 +490,26 @@ export class UserService {
     let managerRole: UserRole | null = null;
     if (user.role === 'MANAGER') {
       user.managerId = null;
-    } else if (user.role === 'SALES') {
+    } else if (user.role === 'TEAM_LEADER' || user.role === 'SALES') {
       if (input.managerId !== undefined) {
-        const resolvedSupervisor = await this.resolveSalesSupervisor(input.managerId, actor);
+        const resolvedSupervisor = await this.resolveSupervisorForRole(
+          user.role,
+          input.managerId,
+          actor,
+          targetUserId
+        );
         user.managerId = resolvedSupervisor.managerId as any;
         managerNameStr = resolvedSupervisor.managerName;
         managerRole = resolvedSupervisor.managerRole;
       } else if (user.managerId) {
         const mgr = await User.findById(user.managerId).select('name role');
         if (mgr) {
-          managerNameStr = mgr.name;
-          managerRole = mgr.role || null;
+          if (user.role === 'TEAM_LEADER' && mgr.role !== 'MANAGER') {
+            user.managerId = null;
+          } else {
+            managerNameStr = mgr.name;
+            managerRole = mgr.role || null;
+          }
         }
       }
     } else if (user.managerId) {
@@ -416,8 +534,8 @@ export class UserService {
     let assignedProperties: { id: string; name: string }[] | undefined = undefined;
     let assignedPropertyIds: string[] | undefined = undefined;
 
-    if (user.role === 'MANAGER') {
-      // Clear properties if user is or became a manager
+    if (user.role === 'MANAGER' || user.role === 'TEAM_LEADER') {
+      // Clear properties if user is or became a supervisor (Manager / Team Leader)
       user.assignedPropertyIds = [];
       if (mongoose.connection.readyState === 1 || (PropertyMapping as any)._isMocked) {
         try {
@@ -786,8 +904,8 @@ export class UserService {
 
     const targetObjId = targetUser._id as Types.ObjectId;
 
-    // 1. If Manager: unassign reporting sales agents so they become unassigned
-    if (targetUser.role === 'MANAGER') {
+    // 1. If Manager or Team Leader: unassign direct reports so they become unassigned
+    if (targetUser.role === 'MANAGER' || targetUser.role === 'TEAM_LEADER') {
       await User.updateMany(
         { managerId: targetObjId },
         { $set: { managerId: null } }

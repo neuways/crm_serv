@@ -85,11 +85,15 @@ export class AuthService {
   /**
    * Signs a stateless JWT access token valid for 8 hours using HS256.
    */
-  generateToken(user: { id: string; email: string; role: UserRole }): string {
+  generateToken(
+    user: { id: string; email: string; role: UserRole },
+    options?: { skipPasswordChange?: boolean }
+  ): string {
     const payload: JWTPayload = {
       sub: user.id,
       email: user.email,
-      role: user.role
+      role: user.role,
+      ...(options?.skipPasswordChange ? { skipPasswordChange: true } : {})
     };
 
     return jwt.sign(payload, env.JWT_SECRET, {
@@ -128,7 +132,11 @@ export class AuthService {
     }
 
     // Explicitly select passwordHash as it is excluded by default in schema (select: false)
-    const user = await User.findOne({ email: input.email }).select('+passwordHash');
+    const user =
+      (await User.findOne({ email: normalizedEmail }).select('+passwordHash')) ||
+      (input.email !== normalizedEmail
+        ? await User.findOne({ email: input.email }).select('+passwordHash')
+        : null);
 
     // Generic error for nonexistent user or missing password hash (prevents account enumeration)
     if (!user || !user.passwordHash) {
@@ -355,6 +363,41 @@ export class AuthService {
     user.passwordHash = await this.hashPassword(input.newPassword);
     user.mustChangePassword = false;
     await user.save();
+  }
+
+  /**
+   * Defers mandatory password setup for the current session without invalidating
+   * the employee's temporary password or clearing the database mustChangePassword flag.
+   */
+  async skipPasswordChange(userId: string): Promise<LoginResult> {
+    const user = await User.findById(userId).select('name email phone role isActive mustChangePassword');
+    if (!user) {
+      const err = new Error('User account not found');
+      (err as any).statusCode = 404;
+      throw err;
+    }
+
+    if (!user.isActive) {
+      const err = new Error('Account is deactivated. Contact an administrator.');
+      (err as any).statusCode = 401;
+      throw err;
+    }
+
+    const authUser: AuthUser = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      phone: user.phone || null,
+      role: user.role,
+      mustChangePassword: false
+    };
+
+    const token = this.generateToken(authUser, { skipPasswordChange: true });
+
+    return {
+      token,
+      user: authUser
+    };
   }
 }
 

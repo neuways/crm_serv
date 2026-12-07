@@ -329,9 +329,48 @@ export class NotificationService {
     return [];
   }
 
+  private formatActorRoleLabel(role?: string): string {
+    if (role === 'SALES') return 'Sales Agent';
+    if (role === 'TEAM_LEADER') return 'Team Leader';
+    if (role === 'MANAGER') return 'Manager';
+    return 'Admin';
+  }
+
+  /**
+   * Walks upward from a starting user/supervisor ID up to 2 levels (Sales -> TL -> Manager)
+   * and returns active supervisor IDs + roles for hierarchical alerting.
+   */
+  private async resolveUpwardSupervisors(
+    startSupervisorId: string | null | undefined,
+    excludeIds: Set<string> = new Set()
+  ): Promise<Array<{ id: string; role: string }>> {
+    const results: Array<{ id: string; role: string }> = [];
+    const seen = new Set<string>(excludeIds);
+    let cursor = startSupervisorId ? startSupervisorId.toString() : null;
+    let hops = 0;
+
+    while (cursor && hops < 2) {
+      if (seen.has(cursor)) break;
+      seen.add(cursor);
+      try {
+        const sup = await User.findById(cursor).select('_id role isActive managerId');
+        if (!sup || sup.isActive === false) break;
+        if (sup.role === 'TEAM_LEADER' || sup.role === 'MANAGER' || sup.role === 'ADMIN') {
+          results.push({ id: sup._id.toString(), role: sup.role });
+        }
+        cursor = sup.managerId ? (sup.managerId._id || sup.managerId).toString() : null;
+      } catch {
+        break;
+      }
+      hops++;
+    }
+    return results;
+  }
+
   /**
    * Resolves supervisor + Admin notification recipients following the reporting hierarchy:
-   * - SALES -> assigned active MANAGER + all active ADMIN users
+   * - SALES -> assigned active TEAM_LEADER/MANAGER -> parent active MANAGER + all active ADMIN users
+   * - TEAM_LEADER -> parent active MANAGER + all active ADMIN users
    * - MANAGER -> all active ADMIN users
    * - ADMIN -> other active ADMIN users (optional)
    */
@@ -345,18 +384,20 @@ export class NotificationService {
       return [];
     }
 
-    if (actor.role === 'SALES') {
+    if (actor.role === 'SALES' || actor.role === 'TEAM_LEADER') {
       try {
         const actorUser = await User.findById(actor.id).select('_id managerId isActive');
-        const mgrIdStr = actorUser?.managerId
+        const supIdStr = actorUser?.managerId
           ? (actorUser.managerId._id || actorUser.managerId).toString()
           : enquiry?.managerId
           ? (enquiry.managerId._id || enquiry.managerId).toString()
           : null;
-        if (mgrIdStr && mgrIdStr !== actor.id) {
-          const mgr = await User.findById(mgrIdStr).select('_id role isActive');
-          if (mgr && mgr.role === 'MANAGER' && mgr.isActive) {
-            recipientIds.add(mgr._id.toString());
+        if (supIdStr && supIdStr !== actor.id) {
+          const supervisors = await this.resolveUpwardSupervisors(supIdStr, new Set([actor.id]));
+          for (const sup of supervisors) {
+            if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+              recipientIds.add(sup.id);
+            }
           }
         }
       } catch {
@@ -429,8 +470,8 @@ export class NotificationService {
             });
           }
 
-          // 2. Manager reassignment -> All active Admins receive LEAD_REASSIGNED
-          if (isReassignment && !isSameAgent && actor?.role === 'MANAGER') {
+          // 2. Manager / Team Leader assignment/reassignment -> Admins receive alert
+          if (isReassignment && !isSameAgent && (actor?.role === 'MANAGER' || actor?.role === 'TEAM_LEADER')) {
             const activeAdminIds = await this.getActiveAdminIds();
             for (const admId of activeAdminIds) {
               notificationsToDispatch.push({
@@ -439,7 +480,7 @@ export class NotificationService {
                 senderName: actor.name,
                 type: 'LEAD_REASSIGNED',
                 title: `Lead Reassigned: ${customerName}`,
-                message: `Manager ${actor.name} reassigned lead "${customerName}" to ${assigneeName || 'Agent'}${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`,
+                message: `${this.formatActorRoleLabel(actor.role)} ${actor.name} reassigned lead "${customerName}" to ${assigneeName || 'Agent'}${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`,
                 relatedEnquiryId: enquiryId,
                 relatedCustomerName: customerName,
                 relatedStage: stage,
@@ -506,8 +547,7 @@ export class NotificationService {
         case 'STAGE_ADVANCED': {
           const stageVersion = (enquiry as any).__v ?? (enquiry.updatedAt ? new Date(enquiry.updatedAt).getTime() : 0);
           const projectName = enquiry.projectName?.trim() || 'N/A';
-          const schedulerRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
 
           const title = 'Stage Advanced';
           const message = `Lead "${customerName}" advanced to stage ${enquiry.currentStage}. Performed by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.`;
@@ -556,22 +596,27 @@ export class NotificationService {
             teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
           }
           if (teamMgrIdStr && teamMgrIdStr !== enquiry.assignedTo?.toString() && teamMgrIdStr !== actor.id) {
-            const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-            if (teamMgr && teamMgr.role === 'MANAGER' && teamMgr.isActive) {
-              notifications.push({
-                recipient: teamMgr._id.toString(),
-                sender: actor.id,
-                senderName: actor.name,
-                type: 'WORKFLOW_UPDATE',
-                title,
-                message,
-                relatedEnquiryId: enquiryId,
-                relatedCustomerName: customerName,
-                relatedStage: enquiry.currentStage || null,
-                link: `/sales/leads/${enquiryId}/workflow`,
-                idempotencyKey: `advance_mgr_${enquiryId}_${teamMgr._id.toString()}_${enquiry.currentStage}_${stageVersion}`,
-                metadata: stageMeta
-              });
+            const supervisors = await this.resolveUpwardSupervisors(
+              teamMgrIdStr,
+              new Set([actor.id, enquiry.assignedTo?.toString() || ''])
+            );
+            for (const sup of supervisors) {
+              if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+                notifications.push({
+                  recipient: sup.id,
+                  sender: actor.id,
+                  senderName: actor.name,
+                  type: 'WORKFLOW_UPDATE',
+                  title,
+                  message,
+                  relatedEnquiryId: enquiryId,
+                  relatedCustomerName: customerName,
+                  relatedStage: enquiry.currentStage || null,
+                  link: `/sales/leads/${enquiryId}/workflow`,
+                  idempotencyKey: `advance_mgr_${enquiryId}_${sup.id}_${enquiry.currentStage}_${stageVersion}`,
+                  metadata: stageMeta
+                });
+              }
             }
           }
 
@@ -714,8 +759,7 @@ export class NotificationService {
           const projectName = project || enquiry.projectName?.trim() || 'N/A';
           const displayDate = formatFollowUpDate(date) || date;
           const displayTime = formatFollowUpTime(time) || time;
-          const schedulerRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
 
           const title = 'Meeting Scheduled';
           const message = `A meeting has been scheduled with ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.`;
@@ -777,7 +821,11 @@ export class NotificationService {
             }
             if (teamMgrIdStr) {
               const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'ADMIN') && teamMgr.isActive) {
+              if (
+                teamMgr &&
+                (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER' || teamMgr.role === 'ADMIN') &&
+                teamMgr.isActive
+              ) {
                 managerIdToNotify = teamMgr._id.toString();
               }
             }
@@ -834,8 +882,7 @@ export class NotificationService {
           const projectName = proj || enquiry.projectName?.trim() || 'Site';
           const displayDate = formatFollowUpDate(date) || date;
           const displayTime = formatFollowUpTime(time) || time;
-          const schedulerRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
 
           const title = 'Site Visit Scheduled';
           const message = `A site visit has been scheduled for ${customerName} at ${projectName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}).`;
@@ -897,7 +944,11 @@ export class NotificationService {
             }
             if (teamMgrIdStr) {
               const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'ADMIN') && teamMgr.isActive) {
+              if (
+                teamMgr &&
+                (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER' || teamMgr.role === 'ADMIN') &&
+                teamMgr.isActive
+              ) {
                 managerIdToNotify = teamMgr._id.toString();
               }
             }
@@ -954,8 +1005,7 @@ export class NotificationService {
           const projectName = project || enquiry.projectName?.trim() || 'N/A';
           const displayDate = formatFollowUpDate(date) || date;
           const displayTime = formatFollowUpTime(time) || time;
-          const cancellerRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const cancellerRoleLabel = this.formatActorRoleLabel(actor.role);
 
           const title = 'Meeting Cancelled';
           const scheduleText = displayDate ? ` on ${displayDate}${displayTime ? ` at ${displayTime}` : ''}` : '';
@@ -1020,7 +1070,7 @@ export class NotificationService {
             }
             if (teamMgrIdStr) {
               const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && teamMgr.role === 'MANAGER' && teamMgr.isActive) {
+              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER') && teamMgr.isActive) {
                 managerIdToNotify = teamMgr._id.toString();
               }
             }
@@ -1071,8 +1121,7 @@ export class NotificationService {
           const projectName = proj || enquiry.projectName?.trim() || 'Site';
           const displayDate = formatFollowUpDate(date) || date;
           const displayTime = formatFollowUpTime(time) || time;
-          const cancellerRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const cancellerRoleLabel = this.formatActorRoleLabel(actor.role);
 
           const title = 'Site Visit Cancelled';
           const scheduleText = displayDate ? ` on ${displayDate}${displayTime ? ` at ${displayTime}` : ''}` : '';
@@ -1137,7 +1186,7 @@ export class NotificationService {
             }
             if (teamMgrIdStr) {
               const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && teamMgr.role === 'MANAGER' && teamMgr.isActive) {
+              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER') && teamMgr.isActive) {
                 managerIdToNotify = teamMgr._id.toString();
               }
             }
@@ -1234,19 +1283,24 @@ export class NotificationService {
             }
 
             if (managerId && managerId.toString() !== actor.id) {
-              notifications.push({
-                recipient: managerId.toString(),
-                sender: actor.id,
-                senderName: actor.name,
-                type: 'WORKFLOW_UPDATE',
-                title: `Team Deal Closed: ${customerName}`,
-                message: `Team member ${assignedUserName || 'Sales Agent'} closed deal for "${customerName}" at ${project}!`,
-                relatedEnquiryId: enquiryId,
-                relatedCustomerName: customerName,
-                relatedStage: 'DEAL_DONE',
-                link: `/manager/completed-deals`,
-                idempotencyKey: `deal_done_mgr_${enquiryId}_${managerId.toString()}`
-              });
+              const dealSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
+              for (const sup of dealSups) {
+                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+                  notifications.push({
+                    recipient: sup.id,
+                    sender: actor.id,
+                    senderName: actor.name,
+                    type: 'WORKFLOW_UPDATE',
+                    title: `Team Deal Closed: ${customerName}`,
+                    message: `Team member ${assignedUserName || 'Sales Agent'} closed deal for "${customerName}" at ${project}!`,
+                    relatedEnquiryId: enquiryId,
+                    relatedCustomerName: customerName,
+                    relatedStage: 'DEAL_DONE',
+                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/completed-deals' : '/manager/completed-deals',
+                    idempotencyKey: `deal_done_mgr_${enquiryId}_${sup.id}`
+                  });
+                }
+              }
             }
           }
 
@@ -1289,19 +1343,24 @@ export class NotificationService {
             }
 
             if (managerId && managerId.toString() !== actor.id) {
-              notifications.push({
-                recipient: managerId.toString(),
-                sender: actor.id,
-                senderName: actor.name,
-                type: 'WORKFLOW_UPDATE',
-                title: `Team Lead Rejected: ${customerName}`,
-                message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked rejected/lost. Reason: ${reason}.`,
-                relatedEnquiryId: enquiryId,
-                relatedCustomerName: customerName,
-                relatedStage: 'CLOSED',
-                link: `/manager/rejected-deals`,
-                idempotencyKey: `lead_rejected_${enquiryId}_${managerId.toString()}`
-              });
+              const rejectSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
+              for (const sup of rejectSups) {
+                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+                  notifications.push({
+                    recipient: sup.id,
+                    sender: actor.id,
+                    senderName: actor.name,
+                    type: 'WORKFLOW_UPDATE',
+                    title: `Team Lead Rejected: ${customerName}`,
+                    message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked rejected/lost. Reason: ${reason}.`,
+                    relatedEnquiryId: enquiryId,
+                    relatedCustomerName: customerName,
+                    relatedStage: 'CLOSED',
+                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/rejected-deals' : '/manager/rejected-deals',
+                    idempotencyKey: `lead_rejected_${enquiryId}_${sup.id}`
+                  });
+                }
+              }
             }
           }
 
@@ -1344,19 +1403,24 @@ export class NotificationService {
             }
 
             if (managerId && managerId.toString() !== actor.id) {
-              notifications.push({
-                recipient: managerId.toString(),
-                sender: actor.id,
-                senderName: actor.name,
-                type: 'WORKFLOW_UPDATE',
-                title: `Team Deal Lost: ${customerName}`,
-                message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked Deal Lost. Reason: ${reason}.`,
-                relatedEnquiryId: enquiryId,
-                relatedCustomerName: customerName,
-                relatedStage: 'CLOSED',
-                link: `/manager/rejected-deals`,
-                idempotencyKey: `deal_lost_${enquiryId}_${managerId.toString()}`
-              });
+              const lostSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
+              for (const sup of lostSups) {
+                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+                  notifications.push({
+                    recipient: sup.id,
+                    sender: actor.id,
+                    senderName: actor.name,
+                    type: 'WORKFLOW_UPDATE',
+                    title: `Team Deal Lost: ${customerName}`,
+                    message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked Deal Lost. Reason: ${reason}.`,
+                    relatedEnquiryId: enquiryId,
+                    relatedCustomerName: customerName,
+                    relatedStage: 'CLOSED',
+                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/rejected-deals' : '/manager/rejected-deals',
+                    idempotencyKey: `deal_lost_${enquiryId}_${sup.id}`
+                  });
+                }
+              }
             }
 
             // REQ-36: Notify assigned Sales Agent when another authorized user marks their lead as Deal Lost
@@ -1436,13 +1500,22 @@ export class NotificationService {
             outcomeLabel = '',
             purpose = 'CALL',
             note = '',
+            previousStage,
+            currentStage,
+            nextFollowUpDate,
+            nextFollowUpTime,
             callDurationSeconds
           } = payload;
-          const actorRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const actorRoleLabel = this.formatActorRoleLabel(actor.role);
           const recipientIds = await this.resolveHierarchicalRecipients(actor, enquiry, true);
 
           const readableOutcome = outcomeLabel || outcome || 'Follow-up Update';
+          const resolvedPrevStage = previousStage || stage;
+          const resolvedCurrStage = currentStage || enquiry.currentStage || stage;
+          const scheduleSnippet =
+            nextFollowUpDate && nextFollowUpTime
+              ? ` Next Follow-up: ${formatFollowUpDate(nextFollowUpDate) || nextFollowUpDate} at ${formatFollowUpTime(nextFollowUpTime)}.`
+              : '';
           const cleanSnippet = note ? ` Note: "${String(note).trim().slice(0, 140)}"` : '';
           const notifications = recipientIds.map((recipientId) => ({
             recipient: recipientId,
@@ -1450,10 +1523,10 @@ export class NotificationService {
             senderName: actor.name,
             type: 'NEW_ACTIVITY' as const,
             title: `${readableOutcome}: ${customerName}`,
-            message: `${actor.name} (${actorRoleLabel}) logged ${readableOutcome} via ${purpose} for "${customerName}".${cleanSnippet}`,
+            message: `${actor.name} (${actorRoleLabel}) logged ${readableOutcome} via ${purpose} for "${customerName}" (Stage: ${resolvedPrevStage} -> ${resolvedCurrStage}).${cleanSnippet}${scheduleSnippet}`,
             relatedEnquiryId: enquiryId,
             relatedCustomerName: customerName,
-            relatedStage: stage,
+            relatedStage: resolvedCurrStage,
             link: `/sales/leads/${enquiryId}/workflow`,
             idempotencyKey: `hier_act_${enquiryId}_${recipientId}_${activityId}`,
             metadata: {
@@ -1463,6 +1536,11 @@ export class NotificationService {
               eventType: 'HIERARCHICAL_ACTIVITY',
               outcome,
               outcomeLabel: readableOutcome,
+              previousStage: resolvedPrevStage,
+              currentStage: resolvedCurrStage,
+              remarks: note || undefined,
+              nextFollowUpDate: nextFollowUpDate || undefined,
+              nextFollowUpTime: nextFollowUpTime || undefined,
               purpose,
               callDurationSeconds,
               actorId: actor.id,
@@ -1483,8 +1561,7 @@ export class NotificationService {
             statsSummary = '',
             period = 'today'
           } = payload;
-          const actorRoleLabel =
-            actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
+          const actorRoleLabel = this.formatActorRoleLabel(actor.role);
           const recipientIds = await this.resolveHierarchicalRecipients(actor, null, false);
 
           const remarksSnippet = summaryNotes ? ` Notes: "${String(summaryNotes).trim().slice(0, 140)}"` : '';
@@ -1532,7 +1609,18 @@ export class NotificationService {
    */
   async notifyNextFollowUpScheduled(input: NextFollowUpNotificationInput): Promise<void> {
     try {
-      const { actor, enquiry, followUpId, purpose = 'CALL', nextFollowUpDate, nextFollowUpTime } = input;
+      const {
+        actor,
+        enquiry,
+        followUpId,
+        purpose = 'CALL',
+        nextFollowUpDate,
+        nextFollowUpTime,
+        outcomeLabel,
+        previousStage,
+        currentStage,
+        notes
+      } = input;
 
       // Strict guard: Next follow-up date and time must both be present and non-empty
       if (!nextFollowUpDate || !String(nextFollowUpDate).trim() || !nextFollowUpTime || !String(nextFollowUpTime).trim()) {
@@ -1550,7 +1638,10 @@ export class NotificationService {
         actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
 
       const title = 'Next Follow-up Scheduled';
-      const message = `A next follow-up has been scheduled for ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.`;
+      const outcomePart = outcomeLabel ? ` Outcome: ${outcomeLabel}.` : '';
+      const stagePart = currentStage || previousStage ? ` Stage: ${currentStage || previousStage}.` : '';
+      const remarkPart = notes ? ` Remark: "${String(notes).trim().slice(0, 120)}".` : '';
+      const message = `A next follow-up has been scheduled for ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.${outcomePart}${stagePart}${remarkPart}`;
       const link = `/sales/leads/${enquiryId}/workflow`;
 
       // Resolve eligible active recipients
@@ -1575,9 +1666,11 @@ export class NotificationService {
       }
 
       if (managerIdStr) {
-        const manager = await User.findById(managerIdStr).select('_id role isActive');
-        if (manager && manager.role === 'MANAGER' && manager.isActive) {
-          recipientIds.add(manager._id.toString());
+        const supervisors = await this.resolveUpwardSupervisors(managerIdStr, new Set([actor.id]));
+        for (const sup of supervisors) {
+          if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
+            recipientIds.add(sup.id);
+          }
         }
       }
 
@@ -1616,9 +1709,13 @@ export class NotificationService {
           nextFollowUpDate: displayDate,
           nextFollowUpTime: displayTime,
           purpose,
+          outcomeLabel: outcomeLabel || undefined,
+          previousStage: previousStage || undefined,
+          currentStage: currentStage || undefined,
+          remarks: notes || undefined,
           scheduledBy: actor.name,
           scheduledByRole: schedulerRoleLabel,
-          stage: 'FOLLOW_UP',
+          stage: currentStage || 'FOLLOW_UP',
           notificationCreatedAt: new Date().toISOString()
         }
       }));
@@ -1649,6 +1746,10 @@ export interface NextFollowUpNotificationInput {
   purpose?: string;
   nextFollowUpDate: string;
   nextFollowUpTime: string;
+  outcomeLabel?: string;
+  previousStage?: string;
+  currentStage?: string;
+  notes?: string;
 }
 
 export function formatFollowUpDate(dateInput: string | Date): string {

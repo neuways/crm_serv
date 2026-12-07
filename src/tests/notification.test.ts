@@ -443,16 +443,38 @@ async function runAllTests() {
   pass('Scenario 2: Admin Round Robin assignment notification created with Round Robin metadata and no Admin alert');
 
   // =============================================================
-  // TEST SCENARIO 3: Manager reassignment blocked on Sales-held lead & allowed on Manager-held lead
+  // TEST SCENARIO 3: Manager reassignment blocked on cross-team lead & allowed on intra-team / Manager-held lead
   // =============================================================
-  console.log('\n--- Scenario 3: Manager assignment notification to Sales Agent (Manager-held only) ---');
+  console.log('\n--- Scenario 3: Manager assignment notification to Sales Agent (team-scoped) ---');
+  const otherMgrId3 = new Types.ObjectId();
+  const outsideAgentId3 = new Types.ObjectId();
+  userStore.push(
+    { _id: otherMgrId3, id: otherMgrId3.toString(), name: 'Other Manager', email: 'other.mgr3@neuways.local', role: 'MANAGER', isActive: true },
+    { _id: outsideAgentId3, id: outsideAgentId3.toString(), name: 'Outside Agent 3', email: 'outside3@neuways.local', role: 'SALES', isActive: true, managerId: otherMgrId3, isTeamActive: true }
+  );
+  const crossTeamEnq3Id = new Types.ObjectId();
+  enquiryStore.push({
+    _id: crossTeamEnq3Id,
+    name: 'Outside Team Prospect 3',
+    mobile: '9876543298',
+    email: 'outside3@example.com',
+    projectName: 'Sobha Dream Acres',
+    status: 'ACTIVE',
+    isActive: true,
+    currentStage: 'FOLLOW_UP',
+    assignedTo: outsideAgentId3,
+    managerId: otherMgrId3,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  });
+
   const blockedReassignRes = await enquiryService.assignEnquiry(
-    enq1Id.toString(),
+    crossTeamEnq3Id.toString(),
     salesAgent2Id.toString(),
     managerActor
   );
-  assert.strictEqual(blockedReassignRes.success, false, 'Manager cannot reassign lead already held by Sales Agent 1');
-  assert.strictEqual(blockedReassignRes.statusCode, 403, 'Returns 403 Forbidden for Sales-held lead reassignment by Manager');
+  assert.strictEqual(blockedReassignRes.success, false, 'Manager cannot reassign lead held by an outside-team agent');
+  assert.strictEqual(blockedReassignRes.statusCode, 403, 'Returns 403 Forbidden for cross-team lead reassignment by Manager');
 
   const enq3MgrId = new Types.ObjectId();
   enquiryStore.push({
@@ -1481,7 +1503,7 @@ async function runAllTests() {
   }
 
   // -------------------------------------------------------------
-  // TEST SCENARIO 42: Manager assignment blocked on Sales-held lead & delegating Manager-held through dispatcher
+  // TEST SCENARIO 42: Manager assignment blocked on cross-team lead & delegating intra-team / Manager-held through dispatcher
   // -------------------------------------------------------------
   console.log('\n--- Scenario 42: Manager assignment delegation through centralized dispatcher ---');
   const reassignEnq42Id = new Types.ObjectId();
@@ -1492,7 +1514,8 @@ async function runAllTests() {
     mobile: '9811223344',
     status: 'ACTIVE',
     isActive: true,
-    assignedTo: salesAgent1Id,
+    assignedTo: outsideAgentId3,
+    managerId: otherMgrId3,
     projectName: 'Emerald Heights',
     currentStage: 'FOLLOW_UP',
     __v: 1
@@ -1524,8 +1547,8 @@ async function runAllTests() {
     salesAgent2Id.toString(),
     managerActor
   );
-  assert.strictEqual(blockedRes42.success, false, 'Manager cannot reassign Sales-held lead in Scenario 42');
-  assert.strictEqual(blockedRes42.statusCode, 403, 'Returns 403 Forbidden for Sales-held lead in Scenario 42');
+  assert.strictEqual(blockedRes42.success, false, 'Manager cannot reassign cross-team lead in Scenario 42');
+  assert.strictEqual(blockedRes42.statusCode, 403, 'Returns 403 Forbidden for cross-team lead in Scenario 42');
 
   const reassignRes42 = await enquiryService.assignEnquiry(
     reassignMgrEnq42Id.toString(),
@@ -1537,7 +1560,28 @@ async function runAllTests() {
   assert.strictEqual(countNotifsFor(salesAgent2Id), agent2Before42 + 1, 'Newly assigned Sales Agent 2 receives assignment notification');
   assert.strictEqual(countNotifsFor(adminId), admin1Before42 + 1, 'Active Admin 1 receives Manager assignment notification');
   assert.strictEqual(countNotifsFor(salesAgent1Id), agent1Before42, 'Sales Agent 1 receives zero notifications');
-  pass('Scenario 42: Manager assignment blocks Sales-held leads (403) and notifies Sales Agent 2 and active Admins for Manager-held leads');
+
+  const enq42IntraId = new Types.ObjectId();
+  enquiryStore.push({
+    _id: enq42IntraId,
+    id: enq42IntraId.toString(),
+    name: 'Intra Team Sales 42',
+    mobile: '9811223346',
+    status: 'ACTIVE',
+    isActive: true,
+    assignedTo: salesAgent1Id,
+    managerId,
+    projectName: 'Emerald Heights',
+    currentStage: 'FOLLOW_UP',
+    __v: 1
+  });
+  const intraRes42 = await enquiryService.assignEnquiry(
+    enq42IntraId.toString(),
+    salesAgent2Id.toString(),
+    managerActor
+  );
+  assert.strictEqual(intraRes42.success, true, 'Manager intra-team reassignment from Sales Agent 1 to Sales Agent 2 succeeds in Scenario 42');
+  pass('Scenario 42: Manager assignment blocks cross-team leads (403) and notifies Sales Agent 2 and active Admins for authorized team leads');
 
   // =============================================================
   // SECTION 9: Next Follow-up Scheduled Notifications

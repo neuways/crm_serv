@@ -228,6 +228,35 @@ async function runAuthTests() {
       "Informs that account is deactivated",
     );
 
+    // Test 2E: Normalized lowercase email lookup even when input has mixed case or spaces
+    const normalizedMockUser = createMockUser({
+      email: "normalized.agent@neuways.com",
+      passwordHash: hash,
+      role: "SALES",
+      isActive: true,
+    });
+    User.findOne = ((query: any) => ({
+      select: () => {
+        if (query.email === "normalized.agent@neuways.com") {
+          return Promise.resolve(normalizedMockUser);
+        }
+        return Promise.resolve(null);
+      },
+    })) as any;
+
+    const mixedCaseRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        email: "  NORMALIZED.AGENT@NEUWAYS.COM  ",
+        password: plainPassword,
+      }),
+    });
+    assert(
+      mixedCaseRes.status === 200,
+      "Normalizes uppercase/padded email before database lookup on login",
+    );
+
     // Restore findOne
     User.findOne = originalFindOne;
 

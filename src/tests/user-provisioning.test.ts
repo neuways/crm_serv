@@ -411,6 +411,67 @@ async function runProvisioningTests() {
     assert(blockedApiRes.status === 403, 'Backend blocks business APIs when mustChangePassword is true (HTTP 403)');
     assert(blockedApiBody.error === 'PasswordChangeRequired', 'Error specifies PasswordChangeRequired');
 
+    // 3B.5 Employee defers setup via POST /api/v1/auth/skip-password-change ("Skip for Now")
+    const unauthSkipRes = await fetch(`${baseUrl}/api/v1/auth/skip-password-change`, {
+      method: 'POST'
+    });
+    assert(unauthSkipRes.status === 401, 'Rejects unauthenticated skip-password-change request (HTTP 401)');
+
+    const skipPassRes = await fetch(`${baseUrl}/api/v1/auth/skip-password-change`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${employeeToken}`
+      }
+    });
+    const skipPassBody = (await skipPassRes.json()) as any;
+    const skipSetCookieHeader = skipPassRes.headers.get('set-cookie') || '';
+    const skippedCookiePair = skipSetCookieHeader.split(';')[0] || '';
+    assert(skipPassRes.status === 200, 'Skip for Now succeeds with HTTP 200');
+    assert(skipPassBody.success === true, 'Skip response specifies success: true');
+    assert(typeof skipPassBody.data?.token === 'string' && skipPassBody.data.token.length > 0, 'Issues refreshed session token');
+    assert(skipPassBody.data?.user?.mustChangePassword === false, 'Session user mustChangePassword is false after skip');
+    assert(skippedCookiePair.startsWith('nueways_session='), 'Updates HttpOnly session cookie on skip');
+    assert(createdSalesDoc.mustChangePassword === true, 'Preserves database mustChangePassword flag until password is changed');
+
+    const skippedToken = skipPassBody.data.token;
+    const allowedAfterSkipRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${skippedToken}`
+      },
+      body: JSON.stringify({ name: 'Skipped Session Lead', mobile: 'invalid-mobile-triggers-400' })
+    });
+    const allowedAfterSkipBody = (await allowedAfterSkipRes.json()) as any;
+    assert(
+      allowedAfterSkipBody.error !== 'PasswordChangeRequired',
+      'Protected business APIs succeed after clicking Skip for Now'
+    );
+
+    const meAfterSkipCookieRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
+      headers: { Cookie: skippedCookiePair }
+    });
+    const meAfterSkipCookieBody = (await meAfterSkipCookieRes.json()) as any;
+    assert(meAfterSkipCookieRes.status === 200, 'Refreshed session cookie restores /auth/me with HTTP 200');
+    assert(meAfterSkipCookieBody.data?.user?.mustChangePassword === false, 'Restored skipped session keeps modal dismissed');
+
+    // Temporary password remains valid on subsequent login and still prompts until changed
+    const reloginAfterSkipRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'jane.sales@gmail.com',
+        password: tempPassword1
+      })
+    });
+    const reloginAfterSkipBody = (await reloginAfterSkipRes.json()) as any;
+    assert(reloginAfterSkipRes.status === 200, 'Temporary password remains valid after Skip for Now (HTTP 200)');
+    assert(
+      reloginAfterSkipBody.data?.user?.mustChangePassword === true,
+      'Subsequent sign-in prompts for permanent password again until changed'
+    );
+
     // 3C. Employee changes password via POST /api/v1/auth/change-password
     const newPermanentPassword = 'MySecretPrivatePassword2026!';
     const changePassRes = await fetch(`${baseUrl}/api/v1/auth/change-password`, {

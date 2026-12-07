@@ -38,6 +38,7 @@ export interface JWTPayload {
   sub: string;
   email: string;
   role: UserRole;
+  skipPasswordChange?: boolean;
   iat?: number;
   exp?: number;
 }

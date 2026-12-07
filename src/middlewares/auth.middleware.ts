@@ -154,11 +154,14 @@ export const requireAuth = async (
     }
 
     // Enforce mandatory password change on backend:
-    // Block all protected business APIs while mustChangePassword is true, permitting only password change
+    // Block all protected business APIs while mustChangePassword is true, permitting only password change or skip endpoints
     const pathWithoutQuery = (req.originalUrl || req.url || '').split('?')[0];
-    const isChangePasswordEndpoint = pathWithoutQuery.endsWith('/auth/change-password');
+    const isPasswordSetupBypassEndpoint =
+      pathWithoutQuery.endsWith('/auth/change-password') ||
+      pathWithoutQuery.endsWith('/auth/skip-password-change');
+    const isPasswordChangeSkippedForSession = Boolean(payload?.skipPasswordChange);
 
-    if (user.mustChangePassword && !isChangePasswordEndpoint) {
+    if (user.mustChangePassword && !isPasswordChangeSkippedForSession && !isPasswordSetupBypassEndpoint) {
       return res.status(403).json({
         success: false,
         error: 'PasswordChangeRequired',
@@ -173,7 +176,7 @@ export const requireAuth = async (
       email: user.email,
       phone: user.phone || null,
       role: user.role,
-      mustChangePassword: Boolean(user.mustChangePassword)
+      mustChangePassword: Boolean(user.mustChangePassword) && !isPasswordChangeSkippedForSession
     };
 
     return next();

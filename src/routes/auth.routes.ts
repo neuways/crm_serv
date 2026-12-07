@@ -19,4 +19,7 @@ authRouter.post('/logout', authController.logout);
 // POST /api/v1/auth/change-password - Change current employee password (requires authentication)
 authRouter.post('/change-password', requireAuth, authController.changePassword);
 
+// POST /api/v1/auth/skip-password-change - Defer temporary password setup for the current session
+authRouter.post('/skip-password-change', requireAuth, authController.skipPasswordChange);
+
 export { authRouter };
