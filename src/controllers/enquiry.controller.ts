@@ -7,6 +7,7 @@ import { sanitizeErrorMessage } from '../config/db.js';
 import {
   mapOutcomeToSevenStageKey,
   mapOutcomeToTenCategoryKey,
+  normalizeDashboardDatePeriod,
   normalizeFutureActivityKey
 } from '../utils/followUpSchedule.js';
 
@@ -706,6 +707,7 @@ export class EnquiryController {
         : undefined;
       const unassigned = req.query.unassigned === 'true' ? true : req.query.unassigned === 'false' ? false : undefined;
       const assignedOnly = req.query.assignedOnly === 'true' ? true : req.query.assignedOnly === 'false' ? false : undefined;
+      const includeSelf = req.query.includeSelf === 'true' ? true : undefined;
       const createdByMe = req.query.createdByMe === 'true' ? true : undefined;
       const managerLeadsOnly = req.query.managerLeadsOnly === 'true' ? true : undefined;
       const newLeadsOnly = req.query.newLeadsOnly === 'true' ? true : undefined;
@@ -749,6 +751,7 @@ export class EnquiryController {
           ? req.query.endDate.trim()
           : undefined;
 
+      const period = normalizeDashboardDatePeriod(req.query.period);
       const result = await this.service.listEnquiries(
         {
           page,
@@ -763,10 +766,12 @@ export class EnquiryController {
           lastFollowUpOutcome,
           unassigned,
           assignedOnly,
+          includeSelf,
           createdByMe,
           managerLeadsOnly,
           newLeadsOnly,
           unassignedReason,
+          ...(period ? { period } : {}),
           assignedTo,
           excludeAssignedTo,
           managerId,
@@ -911,7 +916,9 @@ export class EnquiryController {
         rawClassificationMode === 'manager_activity' || rawClassificationMode === 'activity'
           ? 'manager_activity'
           : 'default';
+      const period = normalizeDashboardDatePeriod(req.query.period);
       const result = await this.service.getFollowUpSchedule(req.user, {
+        ...(period ? { period } : {}),
         bucket,
         stageCategory,
         stageKey,
@@ -1082,6 +1089,7 @@ export class EnquiryController {
       const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+      const period = normalizeDashboardDatePeriod(req.query.period);
 
       const result = await this.service.getLeadQualificationOverview(req.user, {
         category,
@@ -1090,7 +1098,8 @@ export class EnquiryController {
         matrixProgress,
         search,
         page,
-        limit
+        limit,
+        period
       });
 
       if (!result.success) {
@@ -1126,7 +1135,11 @@ export class EnquiryController {
         });
       }
 
-      const result = await this.service.getDashboardSummary(req.user);
+      const period = normalizeDashboardDatePeriod(req.query.period);
+      const result = await this.service.getDashboardSummary(
+        req.user,
+        period ? { period } : undefined
+      );
 
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
@@ -1392,7 +1405,11 @@ export class EnquiryController {
           message: 'Authentication required'
         });
       }
-      const result = await this.service.getTeamPerformance(req.user);
+      const period = normalizeDashboardDatePeriod(req.query.period);
+      const result = await this.service.getTeamPerformance(
+        req.user,
+        period ? { period } : undefined
+      );
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
@@ -1476,6 +1493,7 @@ export class EnquiryController {
           taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
           outcome: req.query.outcome ? String(req.query.outcome) : undefined,
           closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+          period: normalizeDashboardDatePeriod(req.query.period),
           page: Number.isFinite(pageNum) ? pageNum : 1,
           limit: Number.isFinite(limitNum) ? limitNum : 10
         }
@@ -1550,6 +1568,7 @@ export class EnquiryController {
         taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
         outcome: req.query.outcome ? String(req.query.outcome) : undefined,
         closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+        period: normalizeDashboardDatePeriod(req.query.period),
         page: Number.isFinite(pageNum) ? pageNum : 1,
         limit: Number.isFinite(limitNum) ? limitNum : 10
       });

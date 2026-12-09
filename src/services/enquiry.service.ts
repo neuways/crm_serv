@@ -79,7 +79,11 @@ import {
   resolveMatrixCategoryForProgress,
   resolveScheduleOutcomeCategory,
   validateForwardJourneySequenceTransition,
-  zonedDateTimeToUtcDate
+  zonedDateTimeToUtcDate,
+  DashboardDatePeriod,
+  normalizeDashboardDatePeriod,
+  parseCrmDateBoundary,
+  resolveCrmCalendarPeriodBounds
 } from '../utils/followUpSchedule.js';
 import { AuthUser } from '../types/auth.types.js';
 import {
@@ -4306,7 +4310,8 @@ export class EnquiryService {
    */
   private async resolveNewLeadEligibleIds(
     candidateFilter: Record<string, any>,
-    hasRealDb: boolean
+    hasRealDb: boolean,
+    hasExplicitDateWindow = false
   ): Promise<string[]> {
     let candQuery: any = Enquiry.find(candidateFilter);
     if (typeof candQuery?.select === 'function') {
@@ -4395,11 +4400,18 @@ export class EnquiryService {
 
     const now = new Date();
     const timeZone = getBusinessTimezone();
+    const todayDateKey = getZonedDateTimeParts(now, timeZone).dateKey;
     const eligibleIds: string[] = [];
 
     for (const doc of candidateDocs) {
       const eid = (doc._id || doc.id)?.toString();
       if (!eid || interactedEnqIds.has(eid)) continue;
+
+      const createdDateKey = doc.createdAt
+        ? extractScheduleDateKey(doc.createdAt, timeZone)
+        : null;
+      const allowPassedInitialTask =
+        hasExplicitDateWindow || Boolean(createdDateKey && createdDateKey === todayDateKey);
 
       const tasks = tasksByEnquiry.get(eid) || [];
       if (tasks.length > 0) {
@@ -4407,10 +4419,11 @@ export class EnquiryService {
           (t) =>
             !t?.isInitialTask ||
             t?.status !== 'PENDING' ||
-            classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, timeZone) === 'PENDING'
+            (!allowPassedInitialTask &&
+              classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, timeZone) === 'PENDING')
         );
         if (hasWorkflowTask) continue;
-      } else {
+      } else if (!allowPassedInitialTask) {
         const refDate = doc.nextFollowUpDate || doc.createdAt;
         const refTime =
           doc.nextFollowUpTime ||
@@ -4626,9 +4639,11 @@ export class EnquiryService {
         }
       } else {
         // When isAssignedOnly is true ("Assigned Leads" tab), strictly scope to subordinate hierarchy members
-        // (excluding the logged-in TL/Manager so directly assigned own leads never duplicate across Own vs Assigned tabs).
+        // unless includeSelf=true is explicitly requested (e.g. Manager/TL Dashboard New Leads).
+        const includeManagerSelf =
+          query.includeSelf === true || query.includeSelf === 'true' || !isAssignedOnly;
         try {
-          const teamIds = await this.getManagerTeamMemberIds(actor, !isAssignedOnly);
+          const teamIds = await this.getManagerTeamMemberIds(actor, includeManagerSelf);
           if (query.assignedTo) {
             const targetAssignedTo = (query.assignedTo === 'me' ? actor.id : query.assignedTo).trim();
             const inTeam = teamIds.some((id) => id.toString().toLowerCase() === targetAssignedTo.toLowerCase());
@@ -4754,6 +4769,26 @@ export class EnquiryService {
     const shouldIncludeProjects =
       query.includeProjects === true || query.includeProjects === 'true';
     const requestedStage = resolveWorkflowStageFilter(query.currentStage ?? query.stage);
+    const crmDateTz = getBusinessTimezone();
+    let rangeStart = parseCrmDateBoundary(query.startDate, false, crmDateTz);
+    let rangeEnd = parseCrmDateBoundary(query.endDate, true, crmDateTz);
+    const requestedPeriod = normalizeDashboardDatePeriod(query.period);
+    if (!rangeStart && !rangeEnd && requestedPeriod) {
+      const bounds = resolveCrmCalendarPeriodBounds(requestedPeriod, { timeZone: crmDateTz });
+      rangeStart = bounds.rangeStart;
+      rangeEnd = bounds.rangeEnd;
+    }
+    const effectiveDateField =
+      query.dateField === 'updatedAt' || query.dateField === 'nextFollowUpDate' || query.dateField === 'createdAt'
+        ? query.dateField
+        : 'createdAt';
+    const periodDateRange =
+      rangeStart || rangeEnd
+        ? {
+            ...(rangeStart ? { $gte: rangeStart } : {}),
+            ...(rangeEnd ? { $lte: rangeEnd } : {})
+          }
+        : null;
 
     if (isNewLeadsOnly) {
       if (requestedStage && requestedStage.canonical !== 'FOLLOW_UP') {
@@ -4796,11 +4831,23 @@ export class EnquiryService {
         );
       }
 
+      const candidateAndConditions =
+        periodDateRange && effectiveDateField !== 'nextFollowUpDate'
+          ? [...andConditions, { [effectiveDateField]: periodDateRange }]
+          : andConditions;
       const candidateFilter: Record<string, any> = {
         ...filter,
-        ...(andConditions.length > 0 ? { $and: [...andConditions] } : {})
+        ...(candidateAndConditions.length > 0 ? { $and: [...candidateAndConditions] } : {})
       };
-      const eligibleIds = await this.resolveNewLeadEligibleIds(candidateFilter, hasRealDb);
+      const hasExplicitDateWindow = Boolean(
+        requestedPeriod ||
+        (periodDateRange && effectiveDateField !== 'nextFollowUpDate')
+      );
+      const eligibleIds = await this.resolveNewLeadEligibleIds(
+        candidateFilter,
+        hasRealDb,
+        hasExplicitDateWindow
+      );
       if (eligibleIds.length === 0) {
         return {
           success: true,
@@ -4906,39 +4953,13 @@ export class EnquiryService {
       }
     }
 
-    const parseFilterDateBoundary = (raw: string | undefined, endOfDay: boolean): Date | undefined => {
-      if (!raw || typeof raw !== 'string') return undefined;
-      const trimmed = raw.trim();
-      if (!trimmed) return undefined;
-      const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
-      if (dateOnly) {
-        const year = parseInt(dateOnly[1], 10);
-        const month = parseInt(dateOnly[2], 10) - 1;
-        const day = parseInt(dateOnly[3], 10);
-        return endOfDay ? new Date(year, month, day, 23, 59, 59, 999) : new Date(year, month, day, 0, 0, 0, 0);
-      }
-      const parsed = new Date(trimmed);
-      return isNaN(parsed.getTime()) ? undefined : parsed;
-    };
-
-    const rangeStart = parseFilterDateBoundary(query.startDate, false);
-    const rangeEnd = parseFilterDateBoundary(query.endDate, true);
-    if (rangeStart || rangeEnd) {
-      const dateRange: Record<string, Date> = {};
-      if (rangeStart) dateRange.$gte = rangeStart;
-      if (rangeEnd) dateRange.$lte = rangeEnd;
-
-      const effectiveDateField =
-        query.dateField === 'updatedAt' || query.dateField === 'nextFollowUpDate' || query.dateField === 'createdAt'
-          ? query.dateField
-          : 'createdAt';
-
+    if (periodDateRange) {
       if (effectiveDateField === 'nextFollowUpDate') {
         let matchingTaskEnquiryIds: any[] = [];
         try {
           const matchingTasks = await FollowUpTask.find({
             status: 'PENDING',
-            followUpDate: dateRange
+            followUpDate: periodDateRange
           });
           if (Array.isArray(matchingTasks)) {
             matchingTaskEnquiryIds = Array.from(
@@ -4955,7 +4976,7 @@ export class EnquiryService {
         }
         andConditions.push({ _id: { $in: matchingTaskEnquiryIds } });
       } else {
-        andConditions.push({ [effectiveDateField]: dateRange });
+        andConditions.push({ [effectiveDateField]: periodDateRange });
       }
     }
 
@@ -5137,9 +5158,12 @@ export class EnquiryService {
     const hierarchyUserLookup = await this.resolveHierarchyUserLookupBatch(enquiries);
 
     const enquiryIds = enquiries.map((e: any) => e._id);
-    const taskMap = new Map<string, { date: Date; time: string }>();
+    const taskMap = new Map<string, { date: Date | string; time: string; sortMs: number }>();
+    const hasOnlyInitialTask = new Set<string>();
+    const hasExplicitTask = new Set<string>();
     const outcomeMap = new Map<string, { outcome: any; at?: Date }>();
     const latestRemarkMap = new Map<string, { note: string; at?: Date }>();
+    const businessTz = getBusinessTimezone();
 
     if (enquiryIds.length > 0) {
       const missingOutcomeIds = enquiries
@@ -5150,7 +5174,8 @@ export class EnquiryService {
         'ENQUIRY_CREATED',
         'BULK_IMPORTED',
         'DUPLICATE_DETECTED',
-        'WORK_REPORT_SUBMITTED'
+        'WORK_REPORT_SUBMITTED',
+        'ASSIGNMENT_CHANGED'
       ];
       const NON_REMARK_ACTIVITY_TYPE_SET = new Set(NON_REMARK_ACTIVITY_TYPES);
       const canUseActivityAggregate =
@@ -5160,10 +5185,12 @@ export class EnquiryService {
 
       let pendingQ: any = FollowUpTask.find({
         enquiryId: { $in: enquiryIds },
-        status: 'PENDING'
+        status: { $in: ACTIVE_TASK_STATUSES }
       });
-      if (typeof pendingQ?.sort === 'function') pendingQ = pendingQ.sort({ followUpDate: 1 });
-      if (typeof pendingQ?.select === 'function') pendingQ = pendingQ.select('enquiryId followUpDate followUpTime');
+      if (typeof pendingQ?.sort === 'function') pendingQ = pendingQ.sort({ followUpDate: 1, createdAt: 1 });
+      if (typeof pendingQ?.select === 'function') {
+        pendingQ = pendingQ.select('enquiryId followUpDate followUpTime status isInitialTask purpose');
+      }
       if (typeof pendingQ?.lean === 'function') pendingQ = pendingQ.lean();
       const pendingTasksPromise = pendingQ;
 
@@ -5243,9 +5270,21 @@ export class EnquiryService {
       ]);
 
       for (const t of pendingTasks || []) {
-        const eid = t.enquiryId.toString();
-        if (!taskMap.has(eid)) {
-          taskMap.set(eid, { date: t.followUpDate, time: t.followUpTime });
+        const eid = t.enquiryId?.toString?.();
+        if (!eid) continue;
+        if (t.isInitialTask) {
+          if (!hasExplicitTask.has(eid)) {
+            hasOnlyInitialTask.add(eid);
+          }
+          continue;
+        }
+        if (!t.followUpDate) continue;
+        hasExplicitTask.add(eid);
+        hasOnlyInitialTask.delete(eid);
+        const sortMs = computeScheduleSortTimestamp(t.followUpDate, t.followUpTime, businessTz);
+        const existing = taskMap.get(eid);
+        if (!existing || sortMs < existing.sortMs) {
+          taskMap.set(eid, { date: t.followUpDate, time: t.followUpTime, sortMs });
         }
       }
 
@@ -5254,7 +5293,7 @@ export class EnquiryService {
         if (!outcomeMap.has(eid) && ct.outcome) {
           outcomeMap.set(eid, {
             outcome: ct.outcome,
-            at: ct.followUpDate || ct.updatedAt || ct.createdAt
+            at: ct.completedAt || ct.createdAt || ct.updatedAt
           });
         }
       }
@@ -5292,19 +5331,50 @@ export class EnquiryService {
 
     const enhancedEnquiries = enquiries.map((e) => {
       const plain = (e as any).toObject ? (e as any).toObject() : e;
-      const scheduled = taskMap.get(e._id.toString());
+      const eidStr = e._id.toString();
+      const scheduled = taskMap.get(eidStr);
+      const hasMeetingPlan =
+        !isPlanCancelled(plain.meetingPlan) &&
+        !isPlanCompleted(plain.meetingPlan) &&
+        Boolean(plain.meetingPlan?.meetingDate);
+      const hasSiteVisitPlan =
+        !isPlanCancelled(plain.siteVisitPlan) &&
+        !isPlanCompleted(plain.siteVisitPlan) &&
+        Boolean(plain.siteVisitPlan?.siteVisitDate);
+
       if (scheduled) {
         plain.nextFollowUpDate = scheduled.date;
         plain.nextFollowUpTime = scheduled.time;
+      } else if (hasMeetingPlan) {
+        plain.nextFollowUpDate =
+          parseDashboardScheduleDate(plain.meetingPlan.meetingDate) || plain.meetingPlan.meetingDate;
+        plain.nextFollowUpTime = plain.meetingPlan.meetingTime || undefined;
+      } else if (hasSiteVisitPlan) {
+        plain.nextFollowUpDate =
+          parseDashboardScheduleDate(plain.siteVisitPlan.siteVisitDate) || plain.siteVisitPlan.siteVisitDate;
+        plain.nextFollowUpTime = plain.siteVisitPlan.siteVisitTime || undefined;
+      } else if (
+        hasOnlyInitialTask.has(eidStr) ||
+        (!plain.lastFollowUpOutcome && !plain.lastFollowUpAt)
+      ) {
+        // System-created initial tasks use fallback times (e.g. 06:00 PM) only for Today's backlog queue;
+        // do not surface fake follow-up schedules for brand-new or unscheduled enquiries.
+        plain.nextFollowUpDate = undefined;
+        plain.nextFollowUpTime = undefined;
+        plain.nextFollowUpAt = undefined;
       }
+
       if (!plain.lastFollowUpOutcome) {
-        const fallback = outcomeMap.get(e._id.toString());
+        const fallback = outcomeMap.get(eidStr);
         if (fallback) {
           plain.lastFollowUpOutcome = fallback.outcome;
           plain.lastFollowUpAt = fallback.at;
         }
       }
-      const latestAct = latestRemarkMap.get(e._id.toString());
+      const latestAct = latestRemarkMap.get(eidStr);
+      if (plain.lastFollowUpOutcome && !plain.lastFollowUpAt && latestAct?.at) {
+        plain.lastFollowUpAt = latestAct.at;
+      }
       const fallbackPlanRemark =
         (typeof plain.dealDone?.remarks === 'string' && plain.dealDone.remarks.trim()) ||
         (typeof plain.siteVisitPlan?.remarks === 'string' && plain.siteVisitPlan.remarks.trim()) ||
@@ -5558,6 +5628,7 @@ export class EnquiryService {
           completedOrTargetTask.previousFollowUpDate = completedOrTargetTask.followUpDate;
           completedOrTargetTask.previousFollowUpTime = completedOrTargetTask.followUpTime;
           completedOrTargetTask.status = 'RESCHEDULED';
+          completedOrTargetTask.isInitialTask = false;
           completedOrTargetTask.followUpDate = parsedNextDate;
           completedOrTargetTask.followUpTime = trimmedNextTime;
           completedOrTargetTask.nextFollowUpDate = parsedNextDate;
@@ -5845,9 +5916,10 @@ export class EnquiryService {
     }
 
     // Persist latest granular follow-up outcome on the Enquiry document (Stage stays unchanged)
+    const interactionSavedAt = new Date();
     enquiry.lastFollowUpOutcome = outcome;
-    enquiry.lastFollowUpAt = followUp?.followUpDate || reqFollowUpDate || new Date();
-    await this.applyForwardOnlyJourneyProgress(enquiry, outcome, actor, new Date());
+    enquiry.lastFollowUpAt = interactionSavedAt;
+    await this.applyForwardOnlyJourneyProgress(enquiry, outcome, actor, interactionSavedAt);
 
     const actorHierarchy = await this.resolveActorHierarchy(actor, enquiry);
 
@@ -6499,13 +6571,76 @@ export class EnquiryService {
     return this.initialTasksInProgress;
   }
 
+  private isDateInRange(
+    raw: Date | string | null | undefined,
+    rangeStart?: Date,
+    rangeEnd?: Date
+  ): boolean {
+    if (!rangeStart && !rangeEnd) return true;
+    if (!raw) return false;
+    const d = raw instanceof Date ? raw : new Date(raw);
+    const ms = d.getTime();
+    if (isNaN(ms)) return false;
+    if (rangeStart && ms < rangeStart.getTime()) return false;
+    if (rangeEnd && ms > rangeEnd.getTime()) return false;
+    return true;
+  }
+
+  private doesEnquiryActivityMatchPeriod(enq: any, rangeStart?: Date, rangeEnd?: Date): boolean {
+    if (!rangeStart && !rangeEnd) return true;
+    if (!enq) return false;
+    return (
+      this.isDateInRange(enq.createdAt, rangeStart, rangeEnd) ||
+      this.isDateInRange(enq.lastFollowUpAt, rangeStart, rangeEnd) ||
+      this.isDateInRange(enq.updatedAt, rangeStart, rangeEnd)
+    );
+  }
+
+  private doesDealDoneMatchPeriod(enq: any, rangeStart?: Date, rangeEnd?: Date): boolean {
+    if (!rangeStart && !rangeEnd) return true;
+    if (!enq) return false;
+    return this.isDateInRange(
+      enq.dealDone?.confirmedAt || enq.lastFollowUpAt || enq.updatedAt,
+      rangeStart,
+      rangeEnd
+    );
+  }
+
+  private doesClosureMatchPeriod(enq: any, rangeStart?: Date, rangeEnd?: Date): boolean {
+    if (!rangeStart && !rangeEnd) return true;
+    if (!enq) return false;
+    return this.isDateInRange(
+      enq.rejection?.rejectedAt || enq.lastFollowUpAt || enq.updatedAt,
+      rangeStart,
+      rangeEnd
+    );
+  }
+
+  private doesQualificationMatchPeriod(enq: any, rangeStart?: Date, rangeEnd?: Date): boolean {
+    if (!rangeStart && !rangeEnd) return true;
+    if (!enq) return false;
+    const isDeal =
+      Boolean(enq.dealDone?.isConfirmed) ||
+      resolveWorkflowStageFilter(enq.currentStage)?.canonical === 'DEAL_DONE';
+    if (isDeal) {
+      return this.doesDealDoneMatchPeriod(enq, rangeStart, rangeEnd);
+    }
+    return (
+      this.doesEnquiryActivityMatchPeriod(enq, rangeStart, rangeEnd) ||
+      this.isDateInRange(enq.journeyProgressUpdatedAt, rangeStart, rangeEnd)
+    );
+  }
+
   /**
    * Generates dynamic dashboard metrics and aggregated stage breakdowns backed by real database collections.
    * Scoped by role:
    * - SALES agents view metrics strictly for their assigned enquiries.
    * - ADMIN and MANAGER view aggregated organization-wide metrics.
    */
-  async getDashboardSummary(actor: AuthUser): Promise<GetDashboardSummaryResult> {
+  async getDashboardSummary(
+    actor: AuthUser,
+    options?: { period?: DashboardDatePeriod; referenceNow?: Date }
+  ): Promise<GetDashboardSummaryResult> {
     try {
       const isSales = actor.role === 'SALES';
       const actorObjectId = isSales ? new Types.ObjectId(actor.id) : null;
@@ -6550,9 +6685,34 @@ export class EnquiryService {
         taskFilter.assignedTo = { $in: allIds };
       }
 
-      const now = new Date();
-      const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const businessTz = getBusinessTimezone();
+      const now =
+        options?.referenceNow instanceof Date && !isNaN(options.referenceNow.getTime())
+          ? options.referenceNow
+          : new Date();
+      const todayBounds = resolveCrmCalendarPeriodBounds('today', {
+        referenceNow: now,
+        timeZone: businessTz
+      });
+      const startOfDay = todayBounds.rangeStart!;
+      const endOfDay = todayBounds.rangeEnd!;
+
+      const activePeriod = normalizeDashboardDatePeriod(options?.period);
+      const periodBounds = activePeriod
+        ? resolveCrmCalendarPeriodBounds(activePeriod, {
+            referenceNow: now,
+            timeZone: businessTz
+          })
+        : null;
+      const periodStart = periodBounds?.rangeStart;
+      const periodEnd = periodBounds?.rangeEnd;
+      const periodStartKey = periodBounds?.startDateKey;
+      const periodEndKey = periodBounds?.endDateKey;
+      const isSchedDateInSelectedPeriod = (rawDate: Date | string | undefined | null): boolean => {
+        if (!activePeriod || !periodStartKey || !periodEndKey) return true;
+        const dateKey = extractScheduleDateKey(rawDate, businessTz);
+        return Boolean(dateKey && dateKey >= periodStartKey && dateKey <= periodEndKey);
+      };
 
       // In-memory / disconnected fallback
       if (mongoose.connection.readyState !== 1) {
@@ -6662,18 +6822,117 @@ export class EnquiryService {
         }
         if (isNativeTaskFind && isNativeEnquiryFind && typeof taskQuery?.select === 'function') {
           taskQuery = taskQuery.select(
-            'enquiryId assignedTo followUpDate purpose status statusChangedAt updatedAt createdAt'
+            'enquiryId assignedTo followUpDate followUpTime purpose status isInitialTask statusChangedAt updatedAt createdAt'
           );
         } else if (typeof taskQuery?.populate === 'function') {
           taskQuery = taskQuery.populate(
             'enquiryId',
-            'currentStage status meetingPlan siteVisitPlan dealDone assignedTo managerId createdById rejection isDoNotContact'
+            'currentStage status meetingPlan siteVisitPlan dealDone assignedTo managerId createdById rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt qualification'
           );
         }
         const rows =
           typeof taskQuery?.lean === 'function' ? await taskQuery.lean() : await taskQuery;
         return Array.isArray(rows) ? rows : [];
       };
+
+      const createdInPeriodAggCond =
+        periodStart && periodEnd
+          ? { $and: [{ $gte: ['$createdAt', periodStart] }, { $lte: ['$createdAt', periodEnd] }] }
+          : { $gte: ['$createdAt', startOfDay] };
+      const activityInPeriodAggCond =
+        periodStart && periodEnd
+          ? {
+              $or: [
+                { $and: [{ $gte: ['$createdAt', periodStart] }, { $lte: ['$createdAt', periodEnd] }] },
+                { $and: [{ $gte: ['$lastFollowUpAt', periodStart] }, { $lte: ['$lastFollowUpAt', periodEnd] }] },
+                { $and: [{ $gte: ['$updatedAt', periodStart] }, { $lte: ['$updatedAt', periodEnd] }] }
+              ]
+            }
+          : true;
+      const dealInPeriodAggCond =
+        periodStart && periodEnd
+          ? {
+              $let: {
+                vars: {
+                  dealTs: { $ifNull: ['$dealDone.confirmedAt', { $ifNull: ['$lastFollowUpAt', '$updatedAt'] }] }
+                },
+                in: { $and: [{ $gte: ['$$dealTs', periodStart] }, { $lte: ['$$dealTs', periodEnd] }] }
+              }
+            }
+          : true;
+      const closureInPeriodAggCond =
+        periodStart && periodEnd
+          ? {
+              $let: {
+                vars: {
+                  closeTs: { $ifNull: ['$rejection.rejectedAt', { $ifNull: ['$lastFollowUpAt', '$updatedAt'] }] }
+                },
+                in: { $and: [{ $gte: ['$$closeTs', periodStart] }, { $lte: ['$$closeTs', periodEnd] }] }
+              }
+            }
+          : true;
+
+      const withPeriodActivityFilter = (base: Record<string, any>): Record<string, any> =>
+        periodStart && periodEnd
+          ? {
+              $and: [
+                base,
+                {
+                  $or: [
+                    { createdAt: { $gte: periodStart, $lte: periodEnd } },
+                    { lastFollowUpAt: { $gte: periodStart, $lte: periodEnd } },
+                    { updatedAt: { $gte: periodStart, $lte: periodEnd } }
+                  ]
+                }
+              ]
+            }
+          : base;
+
+      const withPeriodDealFilter = (base: Record<string, any>): Record<string, any> =>
+        periodStart && periodEnd
+          ? {
+              $and: [
+                base,
+                {
+                  $or: [
+                    { 'dealDone.confirmedAt': { $gte: periodStart, $lte: periodEnd } },
+                    {
+                      'dealDone.confirmedAt': null,
+                      lastFollowUpAt: { $gte: periodStart, $lte: periodEnd }
+                    },
+                    {
+                      'dealDone.confirmedAt': null,
+                      lastFollowUpAt: null,
+                      updatedAt: { $gte: periodStart, $lte: periodEnd }
+                    }
+                  ]
+                }
+              ]
+            }
+          : base;
+
+      const withPeriodClosureFilter = (base: Record<string, any>): Record<string, any> =>
+        periodStart && periodEnd
+          ? {
+              $and: [
+                base,
+                {
+                  $or: [
+                    { 'rejection.rejectedAt': { $gte: periodStart, $lte: periodEnd } },
+                    {
+                      'rejection.rejectedAt': null,
+                      lastFollowUpAt: { $gte: periodStart, $lte: periodEnd }
+                    },
+                    {
+                      'rejection.rejectedAt': null,
+                      lastFollowUpAt: null,
+                      updatedAt: { $gte: periodStart, $lte: periodEnd }
+                    }
+                  ]
+                }
+              ]
+            }
+          : base;
 
       // 1-4. Execute pipeline counts (single $group aggregation on native MongoDB), active enquiries, and task status counts concurrently
       const countsPromise: Promise<number[]> = isNativeEnquiryCounts
@@ -6683,7 +6942,7 @@ export class EnquiryService {
               $group: {
                 _id: null,
                 todayCount: {
-                  $sum: { $cond: [{ $gte: ['$createdAt', startOfDay] }, 1, 0] }
+                  $sum: { $cond: [createdInPeriodAggCond, 1, 0] }
                 },
                 totalActiveCount: {
                   $sum: {
@@ -6692,7 +6951,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $ne: ['$currentStage', 'DEAL_DONE'] }
+                          { $not: [{ $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] }] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          activityInPeriodAggCond
                         ]
                       },
                       1,
@@ -6707,7 +6969,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] }
+                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          activityInPeriodAggCond
                         ]
                       },
                       1,
@@ -6722,7 +6987,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] }
+                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          activityInPeriodAggCond
                         ]
                       },
                       1,
@@ -6737,7 +7005,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] }
+                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          activityInPeriodAggCond
                         ]
                       },
                       1,
@@ -6753,7 +7024,9 @@ export class EnquiryService {
                           { $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] },
                           { $eq: ['$dealDone.isConfirmed', true] },
                           { $ne: ['$status', 'CLOSED'] },
-                          { $eq: [{ $type: '$rejection.reason' }, 'missing'] }
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          { $eq: [{ $ifNull: ['$rejection.closureType', null] }, null] },
+                          dealInPeriodAggCond
                         ]
                       },
                       1,
@@ -6765,19 +7038,24 @@ export class EnquiryService {
                   $sum: {
                     $cond: [
                       {
-                        $or: [
+                        $and: [
                           {
-                            $and: [
-                              { $ne: [{ $type: '$rejection.reason' }, 'missing'] },
-                              { $ne: ['$rejection.reason', null] }
+                            $or: [
+                              {
+                                $and: [
+                                  { $ne: [{ $type: '$rejection.reason' }, 'missing'] },
+                                  { $ne: ['$rejection.reason', null] }
+                                ]
+                              },
+                              {
+                                $and: [
+                                  { $eq: ['$status', 'CLOSED'] },
+                                  { $ne: ['$dealDone.isConfirmed', true] }
+                                ]
+                              }
                             ]
                           },
-                          {
-                            $and: [
-                              { $eq: ['$status', 'CLOSED'] },
-                              { $ne: ['$dealDone.isConfirmed', true] }
-                            ]
-                          }
+                          closureInPeriodAggCond
                         ]
                       },
                       1,
@@ -6791,7 +7069,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] }
+                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] },
+                          closureInPeriodAggCond
                         ]
                       },
                       1,
@@ -6805,7 +7084,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'REJECTED'] }
+                          { $eq: ['$rejection.closureType', 'REJECTED'] },
+                          closureInPeriodAggCond
                         ]
                       },
                       1,
@@ -6819,7 +7099,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'BOOKED_OUTER_SIDE'] }
+                          { $eq: ['$rejection.closureType', 'BOOKED_OUTER_SIDE'] },
+                          closureInPeriodAggCond
                         ]
                       },
                       1,
@@ -6833,7 +7114,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'JUNK'] }
+                          { $eq: ['$rejection.closureType', 'JUNK'] },
+                          closureInPeriodAggCond
                         ]
                       },
                       1,
@@ -6848,7 +7130,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $eq: ['$lastFollowUpOutcome', 'NEGOTIATION'] }
+                          { $eq: ['$lastFollowUpOutcome', 'NEGOTIATION'] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          activityInPeriodAggCond
                         ]
                       },
                       1,
@@ -6876,71 +7161,98 @@ export class EnquiryService {
             ];
           })
         : Promise.all([
-            Enquiry.countDocuments({ ...enquiryFilter, createdAt: { $gte: startOfDay } }),
             Enquiry.countDocuments({
               ...enquiryFilter,
-              status: 'ACTIVE',
-              'dealDone.isConfirmed': { $ne: true },
-              currentStage: { $ne: 'DEAL_DONE' }
+              createdAt: periodStart && periodEnd ? { $gte: periodStart, $lte: periodEnd } : { $gte: startOfDay }
             }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'ACTIVE',
-              'dealDone.isConfirmed': { $ne: true },
-              currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] }
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'ACTIVE',
-              'dealDone.isConfirmed': { $ne: true },
-              currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] }
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'ACTIVE',
-              'dealDone.isConfirmed': { $ne: true },
-              currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] }
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] },
-              'dealDone.isConfirmed': true,
-              status: { $ne: 'CLOSED' },
-              'rejection.reason': { $exists: false }
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              $or: [
-                { 'rejection.reason': { $exists: true, $ne: null } },
-                { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }
-              ]
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'CLOSED',
-              'rejection.closureType': 'DEAL_LOST'
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'CLOSED',
-              'rejection.closureType': 'REJECTED'
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'CLOSED',
-              'rejection.closureType': 'BOOKED_OUTER_SIDE'
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'CLOSED',
-              'rejection.closureType': 'JUNK'
-            }),
-            Enquiry.countDocuments({
-              ...enquiryFilter,
-              status: 'ACTIVE',
-              'dealDone.isConfirmed': { $ne: true },
-              lastFollowUpOutcome: 'NEGOTIATION'
-            })
+            Enquiry.countDocuments(
+              withPeriodActivityFilter({
+                ...enquiryFilter,
+                status: 'ACTIVE',
+                'dealDone.isConfirmed': { $ne: true },
+                currentStage: { $ne: 'DEAL_DONE' }
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodActivityFilter({
+                ...enquiryFilter,
+                status: 'ACTIVE',
+                'dealDone.isConfirmed': { $ne: true },
+                currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] }
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodActivityFilter({
+                ...enquiryFilter,
+                status: 'ACTIVE',
+                'dealDone.isConfirmed': { $ne: true },
+                currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] }
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodActivityFilter({
+                ...enquiryFilter,
+                status: 'ACTIVE',
+                'dealDone.isConfirmed': { $ne: true },
+                currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] }
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodDealFilter({
+                ...enquiryFilter,
+                currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] },
+                'dealDone.isConfirmed': true,
+                status: { $ne: 'CLOSED' },
+                ...(this.hasRealDbConnection()
+                  ? { $or: [{ 'rejection.reason': { $exists: false } }, { 'rejection.reason': null }] }
+                  : { 'rejection.reason': { $exists: false } })
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodClosureFilter({
+                ...enquiryFilter,
+                $or: [
+                  { 'rejection.reason': { $exists: true, $ne: null } },
+                  { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }
+                ]
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodClosureFilter({
+                ...enquiryFilter,
+                status: 'CLOSED',
+                'rejection.closureType': 'DEAL_LOST'
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodClosureFilter({
+                ...enquiryFilter,
+                status: 'CLOSED',
+                'rejection.closureType': 'REJECTED'
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodClosureFilter({
+                ...enquiryFilter,
+                status: 'CLOSED',
+                'rejection.closureType': 'BOOKED_OUTER_SIDE'
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodClosureFilter({
+                ...enquiryFilter,
+                status: 'CLOSED',
+                'rejection.closureType': 'JUNK'
+              })
+            ),
+            Enquiry.countDocuments(
+              withPeriodActivityFilter({
+                ...enquiryFilter,
+                status: 'ACTIVE',
+                'dealDone.isConfirmed': { $ne: true },
+                lastFollowUpOutcome: 'NEGOTIATION'
+              })
+            )
           ]);
 
       const activeEnquiriesPromise: Promise<any[]> = (async () => {
@@ -6954,7 +7266,7 @@ export class EnquiryService {
 
           const queryWithSelect = typeof (enqQuery as any)?.select === 'function'
             ? (enqQuery as any).select(
-                'name qualification currentStage status assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact'
+                'name qualification currentStage status assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt createdAt updatedAt'
               )
             : enqQuery;
 
@@ -6982,19 +7294,54 @@ export class EnquiryService {
           if (isNativeTaskCounts) {
             const grouped = await FollowUpTask.aggregate([
               { $match: taskFilter },
-              { $group: { _id: '$status', count: { $sum: 1 } } }
+              {
+                $addFields: {
+                  taskPeriodTs: { $ifNull: ['$statusChangedAt', '$updatedAt'] }
+                }
+              },
+              {
+                $group: {
+                  _id: '$status',
+                  count: { $sum: 1 },
+                  periodCount: {
+                    $sum: {
+                      $cond: [
+                        periodStart && periodEnd
+                          ? {
+                              $and: [
+                                { $gte: ['$taskPeriodTs', periodStart] },
+                                { $lte: ['$taskPeriodTs', periodEnd] }
+                              ]
+                            }
+                          : true,
+                        1,
+                        0
+                      ]
+                    }
+                  }
+                }
+              }
             ]);
             const counts = { ...defaults };
             for (const g of grouped || []) {
               if (g?._id === 'PENDING') counts.pending = g.count || 0;
               else if (g?._id === 'IN_PROGRESS') counts.inProgress = g.count || 0;
-              else if (g?._id === 'COMPLETED') counts.completed = g.count || 0;
-              else if (g?._id === 'CANCELLED') counts.cancelled = g.count || 0;
-              else if (g?._id === 'RESCHEDULED') counts.rescheduled = g.count || 0;
+              else if (g?._id === 'COMPLETED') counts.completed = periodStart ? g.periodCount || 0 : g.count || 0;
+              else if (g?._id === 'CANCELLED') counts.cancelled = periodStart ? g.periodCount || 0 : g.count || 0;
+              else if (g?._id === 'RESCHEDULED') counts.rescheduled = periodStart ? g.periodCount || 0 : g.count || 0;
             }
             return counts;
           }
 
+          const taskStatusPeriodFilter =
+            periodStart && periodEnd
+              ? {
+                  $or: [
+                    { statusChangedAt: { $gte: periodStart, $lte: periodEnd } },
+                    { statusChangedAt: null, updatedAt: { $gte: periodStart, $lte: periodEnd } }
+                  ]
+                }
+              : {};
           const [
             taskPendingCount,
             taskInProgressCount,
@@ -7004,9 +7351,9 @@ export class EnquiryService {
           ] = await Promise.all([
             FollowUpTask.countDocuments({ ...taskFilter, status: 'PENDING' }),
             FollowUpTask.countDocuments({ ...taskFilter, status: 'IN_PROGRESS' }),
-            FollowUpTask.countDocuments({ ...taskFilter, status: 'COMPLETED' }),
-            FollowUpTask.countDocuments({ ...taskFilter, status: 'CANCELLED' }),
-            FollowUpTask.countDocuments({ ...taskFilter, status: 'RESCHEDULED' })
+            FollowUpTask.countDocuments({ ...taskFilter, ...taskStatusPeriodFilter, status: 'COMPLETED' }),
+            FollowUpTask.countDocuments({ ...taskFilter, ...taskStatusPeriodFilter, status: 'CANCELLED' }),
+            FollowUpTask.countDocuments({ ...taskFilter, ...taskStatusPeriodFilter, status: 'RESCHEDULED' })
           ]);
           return {
             pending: typeof taskPendingCount === 'number' ? taskPendingCount : 0,
@@ -7156,9 +7503,16 @@ export class EnquiryService {
 
       // Track authoritative latest active task per (entityKey, milestoneBucket)
       // so rescheduled or duplicate tasks for the same Meeting/Site Visit never double-count.
-      const activeTaskMeetings = new Map<string, { task: any; enq: any; date: Date; rankTs: number }>();
-      const activeTaskSiteVisits = new Map<string, { task: any; enq: any; date: Date; rankTs: number }>();
-      const activeCallbackItems: Array<{ entityKey: string; purpose: string; date: Date }> = [];
+      const activeTaskMeetings = new Map<string, { task: any; enq: any; date: Date; time?: string; rankTs: number }>();
+      const activeTaskSiteVisits = new Map<string, { task: any; enq: any; date: Date; time?: string; rankTs: number }>();
+      const activeCallbackItems: Array<{
+        entityKey: string;
+        purpose: string;
+        date: Date;
+        time?: string;
+        isInitialTask?: boolean;
+        enq?: any;
+      }> = [];
 
       const taskRankTs = (t: any): number => {
         const candidates = [t?.statusChangedAt, t?.updatedAt, t?.createdAt, t?.followUpDate];
@@ -7212,6 +7566,10 @@ export class EnquiryService {
           }
           // Reconcile schedule date if enquiry.meetingPlan was updated after task or task was rescheduled after plan
           let effectiveDate = taskDate;
+          let effectiveTime: string | undefined =
+            typeof task?.followUpTime === 'string' && task.followUpTime.trim()
+              ? task.followUpTime.trim()
+              : enq.meetingPlan?.meetingTime;
           const planDate = parseDashboardScheduleDate(enq.meetingPlan?.meetingDate);
           if (planDate) {
             const planUpdatedMs = enq.meetingPlan?.updatedAt ? new Date(enq.meetingPlan.updatedAt).getTime() : 0;
@@ -7219,12 +7577,13 @@ export class EnquiryService {
             const taskCreatedMs = task?.createdAt ? new Date(task.createdAt).getTime() : 0;
             if (planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
               effectiveDate = planDate;
+              if (enq.meetingPlan?.meetingTime) effectiveTime = enq.meetingPlan.meetingTime;
             }
           }
           const rank = taskRankTs(task);
           const existing = activeTaskMeetings.get(entityKey);
           if (!existing || rank >= existing.rankTs) {
-            activeTaskMeetings.set(entityKey, { task, enq, date: effectiveDate, rankTs: rank });
+            activeTaskMeetings.set(entityKey, { task, enq, date: effectiveDate, time: effectiveTime, rankTs: rank });
           }
         } else if (isSiteVisitByPurpose || (isMilestoneByStageOnly && (rawStage === 'SITE_VISIT_PLAN' || rawStage.includes('03')))) {
           if (enqIdStr) activeSiteVisitCoveredEnqIds.add(enqIdStr);
@@ -7232,6 +7591,10 @@ export class EnquiryService {
             continue;
           }
           let effectiveDate = taskDate;
+          let effectiveTime: string | undefined =
+            typeof task?.followUpTime === 'string' && task.followUpTime.trim()
+              ? task.followUpTime.trim()
+              : enq.siteVisitPlan?.siteVisitTime;
           const planDate = parseDashboardScheduleDate(enq.siteVisitPlan?.siteVisitDate);
           if (planDate) {
             const planUpdatedMs = enq.siteVisitPlan?.updatedAt ? new Date(enq.siteVisitPlan.updatedAt).getTime() : 0;
@@ -7239,16 +7602,24 @@ export class EnquiryService {
             const taskCreatedMs = task?.createdAt ? new Date(task.createdAt).getTime() : 0;
             if (planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
               effectiveDate = planDate;
+              if (enq.siteVisitPlan?.siteVisitTime) effectiveTime = enq.siteVisitPlan.siteVisitTime;
             }
           }
           const rank = taskRankTs(task);
           const existing = activeTaskSiteVisits.get(entityKey);
           if (!existing || rank >= existing.rankTs) {
-            activeTaskSiteVisits.set(entityKey, { task, enq, date: effectiveDate, rankTs: rank });
+            activeTaskSiteVisits.set(entityKey, { task, enq, date: effectiveDate, time: effectiveTime, rankTs: rank });
           }
         } else {
           // CALL / WHATSAPP / EMAIL / OTHER follow-ups & callbacks belong strictly to Stage 1
-          activeCallbackItems.push({ entityKey, purpose: purpose || 'CALL', date: taskDate });
+          activeCallbackItems.push({
+            entityKey,
+            purpose: purpose || 'CALL',
+            date: taskDate,
+            time: typeof task?.followUpTime === 'string' && task.followUpTime.trim() ? task.followUpTime.trim() : undefined,
+            isInitialTask: Boolean(task?.isInitialTask),
+            enq
+          });
         }
       }
 
@@ -7308,7 +7679,13 @@ export class EnquiryService {
             const termMs = terminalMeetingLatestAt.get(enqId) || 0;
             const planMs = enq.meetingPlan?.updatedAt ? new Date(enq.meetingPlan.updatedAt).getTime() : 0;
             if (termMs === 0 || planMs > termMs) {
-              activeTaskMeetings.set(enqId, { task: null, enq, date: planDate, rankTs: planMs });
+              activeTaskMeetings.set(enqId, {
+                task: null,
+                enq,
+                date: planDate,
+                time: enq.meetingPlan?.meetingTime || '11:00 AM',
+                rankTs: planMs
+              });
             }
           }
         }
@@ -7318,7 +7695,13 @@ export class EnquiryService {
             const termMs = terminalSiteVisitLatestAt.get(enqId) || 0;
             const planMs = enq.siteVisitPlan?.updatedAt ? new Date(enq.siteVisitPlan.updatedAt).getTime() : 0;
             if (termMs === 0 || planMs > termMs) {
-              activeTaskSiteVisits.set(enqId, { task: null, enq, date: planDate, rankTs: planMs });
+              activeTaskSiteVisits.set(enqId, {
+                task: null,
+                enq,
+                date: planDate,
+                time: enq.siteVisitPlan?.siteVisitTime || '11:00 AM',
+                rankTs: planMs
+              });
             }
           }
         }
@@ -7327,9 +7710,32 @@ export class EnquiryService {
       const countedPendingCallbacks = new Set<string>();
       const countedFutureCallbacks = new Set<string>();
 
+      const classifySummaryTaskBucket = (
+        date: Date,
+        time?: string
+      ): 'PENDING' | 'TODAY' | 'FUTURE' | null => {
+        if (activePeriod) {
+          return classifyFollowUpBucket(date, time, now, businessTz);
+        }
+        return date <= endOfDay ? 'PENDING' : 'FUTURE';
+      };
+
       for (const cb of activeCallbackItems) {
-        const isPending = cb.date <= endOfDay;
-        if (isPending) {
+        const bucket = classifySummaryTaskBucket(cb.date, cb.time);
+        if (!bucket || bucket === 'TODAY') continue;
+        if (activePeriod && !isSchedDateInSelectedPeriod(cb.date)) continue;
+        if (
+          activePeriod &&
+          bucket === 'FUTURE' &&
+          cb.isInitialTask &&
+          !cb.enq?.lastFollowUpOutcome &&
+          !cb.enq?.lastFollowUpAt &&
+          !cb.enq?.qualification?.isQualified
+        ) {
+          continue;
+        }
+
+        if (bucket === 'PENDING') {
           if (!countedPendingCallbacks.has(cb.entityKey)) {
             countedPendingCallbacks.add(cb.entityKey);
             if (cb.purpose === 'EMAIL') {
@@ -7353,7 +7759,10 @@ export class EnquiryService {
       }
 
       for (const item of activeTaskMeetings.values()) {
-        if (item.date <= endOfDay) {
+        const bucket = classifySummaryTaskBucket(item.date, item.time);
+        if (!bucket || bucket === 'TODAY') continue;
+        if (activePeriod && !isSchedDateInSelectedPeriod(item.date)) continue;
+        if (bucket === 'PENDING') {
           (pendingMatrix['Stage 2'].meeting as number)++;
           pendingFollowUpsCount++;
         } else {
@@ -7363,7 +7772,10 @@ export class EnquiryService {
       }
 
       for (const item of activeTaskSiteVisits.values()) {
-        if (item.date <= endOfDay) {
+        const bucket = classifySummaryTaskBucket(item.date, item.time);
+        if (!bucket || bucket === 'TODAY') continue;
+        if (activePeriod && !isSchedDateInSelectedPeriod(item.date)) continue;
+        if (bucket === 'PENDING') {
           (pendingMatrix['Stage 3'].siteVisit as number)++;
           pendingFollowUpsCount++;
         } else {
@@ -7399,8 +7811,14 @@ export class EnquiryService {
       };
 
       // 4. Lead Qualification Matrix computation
+      const qualificationScopeEnquiries =
+        periodStart && periodEnd
+          ? activeEnquiriesForQualification.filter((e) =>
+              this.doesEnquiryActivityMatchPeriod(e, periodStart, periodEnd)
+            )
+          : activeEnquiriesForQualification;
       const qualificationMatrix = buildQualificationMatrix(
-        activeEnquiriesForQualification,
+        qualificationScopeEnquiries,
         totalActiveCount
       );
 
@@ -7462,6 +7880,7 @@ export class EnquiryService {
       countsOnly?: boolean;
       includeQualification?: boolean;
       classificationMode?: 'default' | 'manager_activity' | 'activity';
+      period?: DashboardDatePeriod;
       referenceNow?: Date;
     }
   ): Promise<GetSalesFollowUpScheduleResult> {
@@ -7835,7 +8254,16 @@ export class EnquiryService {
         }
       }
 
-      const todayKey = getZonedDateTimeParts(now, timeZone).dateKey;
+      const activePeriod = normalizeDashboardDatePeriod(options?.period);
+      const periodBounds = resolveCrmCalendarPeriodBounds(activePeriod || 'today', {
+        referenceNow: now,
+        timeZone
+      });
+      const todayKey = periodBounds.todayKey;
+      const periodStartKey = periodBounds.startDateKey || todayKey;
+      const periodEndKey = periodBounds.endDateKey || todayKey;
+      const isDateKeyInPeriod = (dateKey: string | null | undefined): boolean =>
+        Boolean(dateKey && dateKey >= periodStartKey && dateKey <= periodEndKey);
       const MANAGER_INTERACTION_TYPES = [
         'CALL_ATTEMPT',
         'REMARK_ADDED',
@@ -7922,7 +8350,7 @@ export class EnquiryService {
                   }
                 }
               },
-              { $project: { docs: { $slice: ['$docs', 20] } } }
+              { $project: { docs: { $slice: ['$docs', 100] } } }
             ]);
             prefetchedActivityRows = [];
             for (const g of groupedActs || []) {
@@ -7967,7 +8395,7 @@ export class EnquiryService {
               const actDateForOutcome = act?.createdAt ? new Date(act.createdAt) : null;
               if (actDateForOutcome && !isNaN(actDateForOutcome.getTime())) {
                 const actDateKeyOut = getZonedDateTimeParts(actDateForOutcome, timeZone).dateKey;
-                if (actDateKeyOut === todayKey && !todayLatestOutcomeWorkByEnq.has(eid)) {
+                if (isDateKeyInPeriod(actDateKeyOut) && !todayLatestOutcomeWorkByEnq.has(eid)) {
                   todayLatestOutcomeWorkByEnq.set(eid, {
                     act,
                     outcome: outcomeRel.outcome,
@@ -7989,7 +8417,7 @@ export class EnquiryService {
             const actDate = act?.createdAt ? new Date(act.createdAt) : null;
             if (actDate && !isNaN(actDate.getTime())) {
               const actDateKey = getZonedDateTimeParts(actDate, timeZone).dateKey;
-              if (actDateKey === todayKey && !todayLatestWorkByEnq.has(eid)) {
+              if (isDateKeyInPeriod(actDateKey) && !todayLatestWorkByEnq.has(eid)) {
                 todayLatestWorkByEnq.set(eid, {
                   act,
                   outcome: relevant.outcome,
@@ -8014,7 +8442,7 @@ export class EnquiryService {
               ? enq.lastFollowUpAt
               : null);
           const confirmedDateKey = extractScheduleDateKey(confirmedRaw, timeZone);
-          if (confirmedDateKey === todayKey) {
+          if (isDateKeyInPeriod(confirmedDateKey)) {
             const dt = confirmedRaw ? new Date(confirmedRaw) : now;
             const safeDt = !isNaN(dt.getTime()) ? dt : now;
             const dealSyntheticAct = {
@@ -8198,17 +8626,36 @@ export class EnquiryService {
 
       for (const candidates of candidatesByEnquiry.values()) {
         if (candidates.length === 0) continue;
-        candidates.sort((a, b) => {
+        const periodCandidates = activePeriod
+          ? candidates.filter((cand) => {
+              const candBucket = classifyFollowUpBucket(
+                cand.followUpDate,
+                cand.followUpTime,
+                now,
+                timeZone
+              );
+              if (!candBucket) return false;
+              if (candBucket === 'PENDING' || candBucket === 'FUTURE') {
+                return isDateKeyInPeriod(cand.dateKey);
+              }
+              return true;
+            })
+          : candidates;
+        if (periodCandidates.length === 0) continue;
+        periodCandidates.sort((a, b) => {
           if (a.sortMs !== b.sortMs) return a.sortMs - b.sortMs;
           if (Boolean(a.isInitialTask) !== Boolean(b.isInitialTask)) {
             return a.isInitialTask ? 1 : -1;
           }
           return 0;
         });
-        const chosen = candidates[0];
+        const chosen = periodCandidates[0];
         firstCandidateByEnquiry.set(chosen.enquiryId, chosen);
         const bucket = classifyFollowUpBucket(chosen.followUpDate, chosen.followUpTime, now, timeZone);
         if (!bucket) continue;
+        if (activePeriod && (bucket === 'PENDING' || bucket === 'FUTURE') && !isDateKeyInPeriod(chosen.dateKey)) {
+          continue;
+        }
 
         const canonicalStage: WorkflowStage =
           resolveWorkflowStageFilter(chosen.enq.currentStage)?.canonical || 'FOLLOW_UP';
@@ -8373,7 +8820,7 @@ export class EnquiryService {
               enq,
               purpose: actPurpose,
               followUpDate: work.createdAt,
-              dateKey: todayKey,
+              dateKey: getZonedDateTimeParts(work.createdAt, timeZone).dateKey,
               followUpTime: formatZonedTime12Hour(work.createdAt, timeZone),
               taskStatus: linkedTask?.taskStatus || 'COMPLETED',
               taskNotes: typeof work.act?.note === 'string' ? work.act.note.trim() : undefined,
@@ -8413,7 +8860,7 @@ export class EnquiryService {
               enq,
               purpose: actPurpose,
               followUpDate: work.createdAt,
-              dateKey: todayKey,
+              dateKey: getZonedDateTimeParts(work.createdAt, timeZone).dateKey,
               followUpTime: formatZonedTime12Hour(work.createdAt, timeZone),
               taskStatus: linkedTask?.taskStatus || 'COMPLETED',
               taskNotes: typeof work.act?.note === 'string' ? work.act.note.trim() : undefined,
@@ -8434,9 +8881,14 @@ export class EnquiryService {
         bucketCounts.today = outcomeStageCounts.totals.today;
       }
 
+      const periodRangeStart = activePeriod ? periodBounds.rangeStart : undefined;
+      const periodRangeEnd = activePeriod ? periodBounds.rangeEnd : undefined;
+
       const outcomesSummary = createEmptyOutcomesSummary();
       outcomesSummary.negotiation = nonDealActiveEnquiries.filter(
-        (e) => e?.lastFollowUpOutcome === 'NEGOTIATION'
+        (e) =>
+          e?.lastFollowUpOutcome === 'NEGOTIATION' &&
+          (!activePeriod || this.doesEnquiryActivityMatchPeriod(e, periodRangeStart, periodRangeEnd))
       ).length;
 
       const hasRealDbForOutcomeCounts =
@@ -8450,9 +8902,33 @@ export class EnquiryService {
 
       if (hasRealDbForOutcomeCounts && typeof (Enquiry as any).countDocuments === 'function') {
         try {
+          const closureMatchBase: Record<string, any> =
+            periodRangeStart && periodRangeEnd
+              ? {
+                  $and: [
+                    enquiryFilter,
+                    { status: 'CLOSED' },
+                    {
+                      $or: [
+                        { 'rejection.rejectedAt': { $gte: periodRangeStart, $lte: periodRangeEnd } },
+                        {
+                          'rejection.rejectedAt': null,
+                          lastFollowUpAt: { $gte: periodRangeStart, $lte: periodRangeEnd }
+                        },
+                        {
+                          'rejection.rejectedAt': null,
+                          lastFollowUpAt: null,
+                          updatedAt: { $gte: periodRangeStart, $lte: periodRangeEnd }
+                        }
+                      ]
+                    }
+                  ]
+                }
+              : { ...enquiryFilter, status: 'CLOSED' };
+
           if (isNativeOutcomeAgg) {
             const closedGroups = await Enquiry.aggregate([
-              { $match: { ...enquiryFilter, status: 'CLOSED' } },
+              { $match: closureMatchBase },
               { $group: { _id: '$rejection.closureType', count: { $sum: 1 } } }
             ]);
             for (const cg of closedGroups || []) {
@@ -8463,14 +8939,13 @@ export class EnquiryService {
           } else {
             const [dealLostCountVal, bookedOuterCountVal, junkCountVal, totalClosedCheck] =
               await Promise.all([
-                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'DEAL_LOST' }),
+                Enquiry.countDocuments({ ...closureMatchBase, 'rejection.closureType': 'DEAL_LOST' }),
                 Enquiry.countDocuments({
-                  ...enquiryFilter,
-                  status: 'CLOSED',
+                  ...closureMatchBase,
                   'rejection.closureType': 'BOOKED_OUTER_SIDE'
                 }),
-                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'JUNK' }),
-                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED' })
+                Enquiry.countDocuments({ ...closureMatchBase, 'rejection.closureType': 'JUNK' }),
+                Enquiry.countDocuments(closureMatchBase)
               ]);
             const isStubConstant =
               totalClosedCheck > 0 &&
@@ -8487,6 +8962,13 @@ export class EnquiryService {
           // Optional closed outcome counters
         }
       }
+
+      const qualEnquiries =
+        activePeriod && periodRangeStart && periodRangeEnd
+          ? nonDealActiveEnquiries.filter((e) =>
+              this.doesEnquiryActivityMatchPeriod(e, periodRangeStart, periodRangeEnd)
+            )
+          : nonDealActiveEnquiries;
 
       if (options?.countsOnly) {
         return {
@@ -8507,7 +8989,7 @@ export class EnquiryService {
             ...(options?.includeQualification
               ? {
                   qualificationMatrix: buildQualificationMatrix(
-                    nonDealActiveEnquiries,
+                    qualEnquiries,
                     undefined,
                     isManagerActivityMode
                   )
@@ -9818,6 +10300,14 @@ export class EnquiryService {
       }
       const rawEnquiries: any[] = (await enqQuery) || [];
 
+      const activeQualificationPeriod = normalizeDashboardDatePeriod(query?.period);
+      const qualificationPeriodBounds = activeQualificationPeriod
+        ? resolveCrmCalendarPeriodBounds(activeQualificationPeriod, {
+            referenceNow: now,
+            timeZone
+          })
+        : null;
+
       const CLOSED_OUTCOMES = new Set(['NOT_INTERESTED', 'JUNK', 'DEAL_LOST', 'BOOKED_OUTER_SIDE']);
       const eligibleEnquiries = rawEnquiries.filter((e) => {
         if (!e || e.status === 'CLOSED' || e.isActive === false) return false;
@@ -9825,6 +10315,16 @@ export class EnquiryService {
         if (e.rejection?.closureType) return false;
         if (e.isDoNotContact === true) return false;
         if (e.lastFollowUpOutcome && CLOSED_OUTCOMES.has(String(e.lastFollowUpOutcome).toUpperCase())) {
+          return false;
+        }
+        if (
+          qualificationPeriodBounds &&
+          !this.doesQualificationMatchPeriod(
+            e,
+            qualificationPeriodBounds.rangeStart,
+            qualificationPeriodBounds.rangeEnd
+          )
+        ) {
           return false;
         }
         return isEnqInScope(e);
@@ -10284,10 +10784,10 @@ export class EnquiryService {
           status: 'COMPLETED'
         });
         if (typeof taskLookupQuery?.sort === 'function') {
-          taskLookupQuery = taskLookupQuery.sort({ followUpDate: -1, createdAt: -1 });
+          taskLookupQuery = taskLookupQuery.sort({ completedAt: -1, createdAt: -1 });
         }
         if (typeof taskLookupQuery?.select === 'function') {
-          taskLookupQuery = taskLookupQuery.select('outcome followUpDate updatedAt createdAt');
+          taskLookupQuery = taskLookupQuery.select('outcome completedAt followUpDate updatedAt createdAt');
         }
         if (typeof taskLookupQuery?.lean === 'function') {
           taskLookupQuery = taskLookupQuery.lean();
@@ -10295,7 +10795,7 @@ export class EnquiryService {
         const latestCompleted = await taskLookupQuery;
         if (latestCompleted?.outcome) {
           enquiry.lastFollowUpOutcome = latestCompleted.outcome;
-          enquiry.lastFollowUpAt = latestCompleted.followUpDate || latestCompleted.updatedAt || latestCompleted.createdAt;
+          enquiry.lastFollowUpAt = latestCompleted.completedAt || latestCompleted.createdAt || latestCompleted.updatedAt;
         }
       } catch {
         // Ignore if test stub does not implement findOne/sort
@@ -10698,7 +11198,7 @@ export class EnquiryService {
 
       // Persist latest granular follow-up outcome on the Enquiry document for Admin/Manager/Sales visibility
       enquiry.lastFollowUpOutcome = outcome;
-      enquiry.lastFollowUpAt = createdFollowUp?.followUpDate || stepFollowUpDate || new Date();
+      enquiry.lastFollowUpAt = new Date();
 
       activityType = 'REMARK_ADDED';
       activityNote = `[Follow-up: ${purpose} | ${outcome}] ${notes}`;
@@ -11762,7 +12262,7 @@ export class EnquiryService {
    */
   async getTeamPerformance(
     actor: AuthUser,
-    options?: { referenceNow?: Date }
+    options?: { period?: DashboardDatePeriod; referenceNow?: Date }
   ): Promise<GetTeamPerformanceResult> {
     try {
       const cachedDir = await getCachedUserDirectory();
@@ -11886,9 +12386,31 @@ export class EnquiryService {
         }
       }
 
+      const businessTz = getBusinessTimezone();
       const now = options?.referenceNow ? new Date(options.referenceNow) : new Date();
-      const endOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-      const todayLocalStr = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+      const todayBounds = resolveCrmCalendarPeriodBounds('today', {
+        referenceNow: now,
+        timeZone: businessTz
+      });
+      const endOfDay = todayBounds.rangeEnd!;
+      const todayLocalStr = todayBounds.todayKey;
+
+      const activePeriod = normalizeDashboardDatePeriod(options?.period);
+      const periodBounds = activePeriod
+        ? resolveCrmCalendarPeriodBounds(activePeriod, {
+            referenceNow: now,
+            timeZone: businessTz
+          })
+        : null;
+      const periodStart = periodBounds?.rangeStart;
+      const periodEnd = periodBounds?.rangeEnd;
+      const periodStartKey = periodBounds?.startDateKey;
+      const periodEndKey = periodBounds?.endDateKey;
+      const isSchedDateInSelectedPeriod = (rawDate: Date | string | undefined | null): boolean => {
+        if (!activePeriod || !periodStartKey || !periodEndKey) return true;
+        const dateKey = extractScheduleDateKey(rawDate, businessTz);
+        return Boolean(dateKey && dateKey >= periodStartKey && dateKey <= periodEndKey);
+      };
 
       const agentObjectIds = agents.map((a) => (a._id instanceof Types.ObjectId ? a._id : new Types.ObjectId(a._id)));
 
@@ -11907,11 +12429,48 @@ export class EnquiryService {
 
       const todayLeadsCountMap = new Map<string, number>();
       if (canQueryTodayActivities && agentObjectIds.length > 0) {
-        const todayEntriesByAgent = await this.resolveAgentTodayLeadEntries(agentObjectIds, now);
+        const todayEntriesByAgent = await this.resolveAgentTodayLeadEntries(
+          agentObjectIds,
+          now,
+          activePeriod
+        );
         for (const [aid, entryMap] of todayEntriesByAgent.entries()) {
           todayLeadsCountMap.set(aid, entryMap.size);
         }
       }
+
+      const teamActivityInPeriodCond =
+        periodStart && periodEnd
+          ? {
+              $or: [
+                { $and: [{ $gte: ['$createdAt', periodStart] }, { $lte: ['$createdAt', periodEnd] }] },
+                { $and: [{ $gte: ['$lastFollowUpAt', periodStart] }, { $lte: ['$lastFollowUpAt', periodEnd] }] },
+                { $and: [{ $gte: ['$updatedAt', periodStart] }, { $lte: ['$updatedAt', periodEnd] }] }
+              ]
+            }
+          : true;
+      const teamDealInPeriodCond =
+        periodStart && periodEnd
+          ? {
+              $let: {
+                vars: {
+                  dealTs: { $ifNull: ['$dealDone.confirmedAt', { $ifNull: ['$lastFollowUpAt', '$updatedAt'] }] }
+                },
+                in: { $and: [{ $gte: ['$$dealTs', periodStart] }, { $lte: ['$$dealTs', periodEnd] }] }
+              }
+            }
+          : true;
+      const teamClosureInPeriodCond =
+        periodStart && periodEnd
+          ? {
+              $let: {
+                vars: {
+                  closeTs: { $ifNull: ['$rejection.rejectedAt', { $ifNull: ['$lastFollowUpAt', '$updatedAt'] }] }
+                },
+                in: { $and: [{ $gte: ['$$closeTs', periodStart] }, { $lte: ['$$closeTs', periodEnd] }] }
+              }
+            }
+          : true;
 
       if (hasRealDb) {
         // High-performance batched MongoDB aggregation synchronized with getDashboardSummary rules:
@@ -12000,7 +12559,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $not: [{ $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] }] }
+                          { $not: [{ $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] }] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12014,7 +12576,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12028,7 +12594,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12042,7 +12612,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12058,7 +12632,8 @@ export class EnquiryService {
                           { $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] },
                           { $eq: ['$dealDone.isConfirmed', true] },
                           { $ne: ['$status', 'CLOSED'] },
-                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] }
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamDealInPeriodCond
                         ]
                       },
                       1,
@@ -12070,20 +12645,25 @@ export class EnquiryService {
                   $sum: {
                     $cond: [
                       {
-                        $or: [
+                        $and: [
                           {
-                            $and: [
-                              { $eq: ['$status', 'CLOSED'] },
-                              { $eq: ['$rejection.closureType', 'REJECTED'] }
+                            $or: [
+                              {
+                                $and: [
+                                  { $eq: ['$status', 'CLOSED'] },
+                                  { $eq: ['$rejection.closureType', 'REJECTED'] }
+                                ]
+                              },
+                              {
+                                $and: [
+                                  { $eq: ['$status', 'CLOSED'] },
+                                  { $not: [{ $in: ['$rejection.closureType', ['DEAL_LOST']] }] },
+                                  { $ne: [{ $ifNull: ['$rejection.reason', null] }, null] }
+                                ]
+                              }
                             ]
                           },
-                          {
-                            $and: [
-                              { $eq: ['$status', 'CLOSED'] },
-                              { $not: [{ $in: ['$rejection.closureType', ['DEAL_LOST']] }] },
-                              { $ne: [{ $ifNull: ['$rejection.reason', null] }, null] }
-                            ]
-                          }
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12097,7 +12677,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] }
+                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] },
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12112,7 +12693,8 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
                           { $not: [{ $in: ['$rejection.closureType', ['REJECTED', 'DEAL_LOST']] }] },
-                          { $ne: ['$dealDone.isConfirmed', true] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12187,11 +12769,147 @@ export class EnquiryService {
                       }
                     ]
                   }
+                },
+                untrackedMilestones: {
+                  $push: {
+                    $cond: [
+                      {
+                        $and: [
+                          '$isPipelineActive',
+                          {
+                            $or: [
+                              { $and: ['$hasActiveMeetingPlan', { $not: ['$hasMeetingTask'] }] },
+                              { $and: ['$hasActiveSiteVisitPlan', { $not: ['$hasSiteVisitTask'] }] }
+                            ]
+                          }
+                        ]
+                      },
+                      {
+                        meetingDate: {
+                          $cond: [
+                            { $and: ['$hasActiveMeetingPlan', { $not: ['$hasMeetingTask'] }] },
+                            '$meetingPlan.meetingDate',
+                            null
+                          ]
+                        },
+                        meetingTime: '$meetingPlan.meetingTime',
+                        siteVisitDate: {
+                          $cond: [
+                            { $and: ['$hasActiveSiteVisitPlan', { $not: ['$hasSiteVisitTask'] }] },
+                            '$siteVisitPlan.siteVisitDate',
+                            null
+                          ]
+                        },
+                        siteVisitTime: '$siteVisitPlan.siteVisitTime'
+                      },
+                      '$$REMOVE'
+                    ]
+                  }
                 }
               }
             }
           ]),
-          FollowUpTask.aggregate([
+          FollowUpTask.aggregate(
+            activePeriod
+              ? [
+                  {
+                    $match: {
+                      status: { $in: ACTIVE_TASK_STATUSES }
+                    }
+                  },
+                  {
+                    $lookup: {
+                      from: Enquiry.collection.collectionName,
+                      localField: 'enquiryId',
+                      foreignField: '_id',
+                      as: 'enq'
+                    }
+                  },
+                  { $unwind: '$enq' },
+                  {
+                    $match: {
+                      'enq.status': 'ACTIVE',
+                      'enq.dealDone.isConfirmed': { $ne: true },
+                      'enq.currentStage': { $nin: ['DEAL_DONE', '04. Deal Done'] },
+                      $or: [
+                        { 'enq.rejection.reason': { $exists: false } },
+                        { 'enq.rejection.reason': null }
+                      ],
+                      'enq.isDoNotContact': { $ne: true },
+                      'enq.assignedTo': { $in: agentObjectIds },
+                      $nor: [
+                        {
+                          $and: [
+                            { purpose: 'MEETING' },
+                            {
+                              $or: [
+                                { 'enq.meetingPlan.isCancelled': true },
+                                { 'enq.meetingPlan.status': 'CANCELLED' },
+                                { 'enq.meetingPlan.isCompleted': true },
+                                { 'enq.meetingPlan.status': 'COMPLETED' }
+                              ]
+                            }
+                          ]
+                        },
+                        {
+                          $and: [
+                            { purpose: 'SITE_VISIT' },
+                            {
+                              $or: [
+                                { 'enq.siteVisitPlan.isCancelled': true },
+                                { 'enq.siteVisitPlan.status': 'CANCELLED' },
+                                { 'enq.siteVisitPlan.isCompleted': true },
+                                { 'enq.siteVisitPlan.status': 'COMPLETED' }
+                              ]
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  },
+                  {
+                    $addFields: {
+                      milestoneBucket: {
+                        $cond: [
+                          { $eq: ['$purpose', 'MEETING'] },
+                          'MEETING',
+                          {
+                            $cond: [{ $eq: ['$purpose', 'SITE_VISIT'] }, 'SITE_VISIT', 'CALLBACK']
+                          }
+                        ]
+                      },
+                      sortRank: {
+                        $ifNull: [
+                          '$statusChangedAt',
+                          { $ifNull: ['$updatedAt', { $ifNull: ['$createdAt', '$followUpDate'] }] }
+                        ]
+                      }
+                    }
+                  },
+                  { $sort: { sortRank: -1 } },
+                  {
+                    $project: {
+                      assignee: '$enq.assignedTo',
+                      enquiryId: '$enquiryId',
+                      milestoneBucket: '$milestoneBucket',
+                      followUpDate: '$followUpDate',
+                      followUpTime: '$followUpTime',
+                      isInitialTask: '$isInitialTask',
+                      lastFollowUpOutcome: '$enq.lastFollowUpOutcome',
+                      lastFollowUpAt: '$enq.lastFollowUpAt',
+                      qualIsQualified: '$enq.qualification.isQualified',
+                      meetingDate: '$enq.meetingPlan.meetingDate',
+                      meetingTime: '$enq.meetingPlan.meetingTime',
+                      meetingUpdatedAt: '$enq.meetingPlan.updatedAt',
+                      siteVisitDate: '$enq.siteVisitPlan.siteVisitDate',
+                      siteVisitTime: '$enq.siteVisitPlan.siteVisitTime',
+                      siteVisitUpdatedAt: '$enq.siteVisitPlan.updatedAt',
+                      statusChangedAt: '$statusChangedAt',
+                      createdAt: '$createdAt'
+                    }
+                  }
+                ]
+              : [
             {
               $match: {
                 status: { $in: ACTIVE_TASK_STATUSES }
@@ -12328,7 +13046,65 @@ export class EnquiryService {
         }
 
         const taskStatsMap = new Map<string, any>();
-        if (Array.isArray(taskAggResults)) {
+        if (activePeriod && Array.isArray(taskAggResults)) {
+          const seenTaskSlots = new Set<string>();
+          for (const row of taskAggResults) {
+            const aid = extractRefId(row?.assignee);
+            const eid = extractRefId(row?.enquiryId);
+            if (!aid || !eid) continue;
+            const milestoneBucket = String(row?.milestoneBucket || 'CALLBACK');
+            let effDate: Date | string | null = row?.followUpDate;
+            let effTime: string | undefined =
+              typeof row?.followUpTime === 'string' && row.followUpTime.trim()
+                ? row.followUpTime.trim()
+                : undefined;
+
+            if (milestoneBucket === 'MEETING' && row?.meetingDate) {
+              const planUpdatedMs = row?.meetingUpdatedAt ? new Date(row.meetingUpdatedAt).getTime() : 0;
+              const taskChangedMs = row?.statusChangedAt ? new Date(row.statusChangedAt).getTime() : 0;
+              const taskCreatedMs = row?.createdAt ? new Date(row.createdAt).getTime() : 0;
+              if (planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
+                effDate = row.meetingDate;
+                if (row.meetingTime) effTime = row.meetingTime;
+              }
+            } else if (milestoneBucket === 'SITE_VISIT' && row?.siteVisitDate) {
+              const planUpdatedMs = row?.siteVisitUpdatedAt ? new Date(row.siteVisitUpdatedAt).getTime() : 0;
+              const taskChangedMs = row?.statusChangedAt ? new Date(row.statusChangedAt).getTime() : 0;
+              const taskCreatedMs = row?.createdAt ? new Date(row.createdAt).getTime() : 0;
+              if (planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
+                effDate = row.siteVisitDate;
+                if (row.siteVisitTime) effTime = row.siteVisitTime;
+              }
+            }
+
+            const bucket = classifyFollowUpBucket(effDate, effTime, now, businessTz);
+            if (!bucket || bucket === 'TODAY') continue;
+            if (!isSchedDateInSelectedPeriod(effDate)) continue;
+            if (
+              bucket === 'FUTURE' &&
+              milestoneBucket === 'CALLBACK' &&
+              row?.isInitialTask &&
+              !row?.lastFollowUpOutcome &&
+              !row?.lastFollowUpAt &&
+              !row?.qualIsQualified
+            ) {
+              continue;
+            }
+
+            const periodSlot = milestoneBucket === 'CALLBACK' ? bucket : 'MILESTONE';
+            const dedupKey = `${aid}:${eid}:${milestoneBucket}:${periodSlot}`;
+            if (seenTaskSlots.has(dedupKey)) continue;
+            seenTaskSlots.add(dedupKey);
+
+            const entry = taskStatsMap.get(aid) || {
+              pendingFollowUpsCount: 0,
+              futureFollowUpsCount: 0
+            };
+            if (bucket === 'FUTURE') entry.futureFollowUpsCount++;
+            else entry.pendingFollowUpsCount++;
+            taskStatsMap.set(aid, entry);
+          }
+        } else if (Array.isArray(taskAggResults)) {
           for (const item of taskAggResults) {
             if (item && item._id) {
               taskStatsMap.set(item._id.toString(), item);
@@ -12353,6 +13129,32 @@ export class EnquiryService {
             futureFollowUpsCount: 0
           };
 
+          let untrackedPending = enqData.untrackedPendingMilestones || 0;
+          let untrackedFuture = enqData.untrackedFutureMilestones || 0;
+          if (activePeriod) {
+            untrackedPending = 0;
+            untrackedFuture = 0;
+            const plans: any[] = Array.isArray(enqData.untrackedMilestones)
+              ? enqData.untrackedMilestones
+              : [];
+            for (const p of plans) {
+              if (p?.meetingDate) {
+                const b = classifyFollowUpBucket(p.meetingDate, p.meetingTime || '11:00 AM', now, businessTz);
+                if ((b === 'PENDING' || b === 'FUTURE') && isSchedDateInSelectedPeriod(p.meetingDate)) {
+                  if (b === 'FUTURE') untrackedFuture++;
+                  else untrackedPending++;
+                }
+              }
+              if (p?.siteVisitDate) {
+                const b = classifyFollowUpBucket(p.siteVisitDate, p.siteVisitTime || '11:00 AM', now, businessTz);
+                if ((b === 'PENDING' || b === 'FUTURE') && isSchedDateInSelectedPeriod(p.siteVisitDate)) {
+                  if (b === 'FUTURE') untrackedFuture++;
+                  else untrackedPending++;
+                }
+              }
+            }
+          }
+
           const supRefId = extractRefId((agent as any).managerId);
           const supMeta = supRefId ? teamSupervisorInfoMap.get(supRefId) : undefined;
           return {
@@ -12372,8 +13174,8 @@ export class EnquiryService {
               meetingPlan: enqData.meetingCount || 0,
               siteVisitPlan: enqData.siteVisitCount || 0
             },
-            pendingFollowUpsCount: (taskData.pendingFollowUpsCount || 0) + (enqData.untrackedPendingMilestones || 0),
-            futureFollowUpsCount: (taskData.futureFollowUpsCount || 0) + (enqData.untrackedFutureMilestones || 0),
+            pendingFollowUpsCount: (taskData.pendingFollowUpsCount || 0) + untrackedPending,
+            futureFollowUpsCount: (taskData.futureFollowUpsCount || 0) + untrackedFuture,
             completedDealsCount: enqData.completedDealsCount || 0,
             rejectedCount: enqData.rejectedCount || 0,
             dealLostCount: enqData.dealLostCount || 0,
@@ -12404,7 +13206,10 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
                           { $ne: ['$dealDone.isConfirmed', true] },
-                          { $not: [{ $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] }] }
+                          { $not: [{ $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] }] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12418,7 +13223,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12432,7 +13241,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12446,7 +13259,11 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'ACTIVE'] },
-                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] },
+                          { $ne: ['$isDoNotContact', true] },
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamActivityInPeriodCond
                         ]
                       },
                       1,
@@ -12462,7 +13279,8 @@ export class EnquiryService {
                           { $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] },
                           { $eq: ['$dealDone.isConfirmed', true] },
                           { $ne: ['$status', 'CLOSED'] },
-                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] }
+                          { $eq: [{ $ifNull: ['$rejection.reason', null] }, null] },
+                          teamDealInPeriodCond
                         ]
                       },
                       1,
@@ -12474,20 +13292,25 @@ export class EnquiryService {
                   $sum: {
                     $cond: [
                       {
-                        $or: [
+                        $and: [
                           {
-                            $and: [
-                              { $eq: ['$status', 'CLOSED'] },
-                              { $eq: ['$rejection.closureType', 'REJECTED'] }
+                            $or: [
+                              {
+                                $and: [
+                                  { $eq: ['$status', 'CLOSED'] },
+                                  { $eq: ['$rejection.closureType', 'REJECTED'] }
+                                ]
+                              },
+                              {
+                                $and: [
+                                  { $eq: ['$status', 'CLOSED'] },
+                                  { $not: [{ $in: ['$rejection.closureType', ['DEAL_LOST']] }] },
+                                  { $ne: [{ $ifNull: ['$rejection.reason', null] }, null] }
+                                ]
+                              }
                             ]
                           },
-                          {
-                            $and: [
-                              { $eq: ['$status', 'CLOSED'] },
-                              { $not: [{ $in: ['$rejection.closureType', ['DEAL_LOST']] }] },
-                              { $ne: [{ $ifNull: ['$rejection.reason', null] }, null] }
-                            ]
-                          }
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12501,7 +13324,8 @@ export class EnquiryService {
                       {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
-                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] }
+                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] },
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12516,7 +13340,8 @@ export class EnquiryService {
                         $and: [
                           { $eq: ['$status', 'CLOSED'] },
                           { $not: [{ $in: ['$rejection.closureType', ['REJECTED', 'DEAL_LOST']] }] },
-                          { $ne: ['$dealDone.isConfirmed', true] }
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          teamClosureInPeriodCond
                         ]
                       },
                       1,
@@ -12620,6 +13445,36 @@ export class EnquiryService {
       }
 
       // Fallback for mock unit test harnesses where aggregate is stubbed/unsupported
+      const fallbackActFilter =
+        periodStart && periodEnd
+          ? {
+              $or: [
+                { createdAt: { $gte: periodStart, $lte: periodEnd } },
+                { lastFollowUpAt: { $gte: periodStart, $lte: periodEnd } },
+                { updatedAt: { $gte: periodStart, $lte: periodEnd } }
+              ]
+            }
+          : {};
+      const fallbackDealFilter =
+        periodStart && periodEnd
+          ? {
+              $or: [
+                { 'dealDone.confirmedAt': { $gte: periodStart, $lte: periodEnd } },
+                { 'dealDone.confirmedAt': null, lastFollowUpAt: { $gte: periodStart, $lte: periodEnd } },
+                { 'dealDone.confirmedAt': null, lastFollowUpAt: null, updatedAt: { $gte: periodStart, $lte: periodEnd } }
+              ]
+            }
+          : {};
+      const fallbackClosureFilter =
+        periodStart && periodEnd
+          ? {
+              $or: [
+                { 'rejection.rejectedAt': { $gte: periodStart, $lte: periodEnd } },
+                { 'rejection.rejectedAt': null, updatedAt: { $gte: periodStart, $lte: periodEnd } }
+              ]
+            }
+          : {};
+
       const teamPerformance: TeamMemberPerformance[] = await Promise.all(
         agents.map(async (agent) => {
           const agentId = agent._id;
@@ -12629,20 +13484,46 @@ export class EnquiryService {
             followUpCount,
             meetingCount,
             siteVisitCount,
-            pendingFollowUpsCount,
-            futureFollowUpsCount,
             completedDealsCount,
             rejectedCount
           ] = await Promise.all([
-            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', 'dealDone.isConfirmed': { $ne: true }, currentStage: { $nin: ['DEAL_DONE', '04. Deal Done'] } }),
-            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] } }),
-            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] } }),
-            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] } }),
-            FollowUpTask.countDocuments({ assignedTo: agentId, status: { $in: ACTIVE_TASK_STATUSES }, followUpDate: { $lte: endOfDay } }),
-            FollowUpTask.countDocuments({ assignedTo: agentId, status: { $in: ACTIVE_TASK_STATUSES }, followUpDate: { $gt: endOfDay } }),
-            Enquiry.countDocuments({ assignedTo: agentId, currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] }, 'dealDone.isConfirmed': true, status: { $ne: 'CLOSED' }, 'rejection.reason': { $exists: false } }),
-            Enquiry.countDocuments({ assignedTo: agentId, $or: [{ 'rejection.reason': { $exists: true, $ne: null } }, { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }] })
+            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', 'dealDone.isConfirmed': { $ne: true }, currentStage: { $nin: ['DEAL_DONE', '04. Deal Done'] }, ...fallbackActFilter }),
+            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] }, ...fallbackActFilter }),
+            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] }, ...fallbackActFilter }),
+            Enquiry.countDocuments({ assignedTo: agentId, status: 'ACTIVE', currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] }, ...fallbackActFilter }),
+            Enquiry.countDocuments({
+              assignedTo: agentId,
+              currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] },
+              'dealDone.isConfirmed': true,
+              status: { $ne: 'CLOSED' },
+              ...(this.hasRealDbConnection()
+                ? { $or: [{ 'rejection.reason': { $exists: false } }, { 'rejection.reason': null }] }
+                : { 'rejection.reason': { $exists: false } }),
+              ...fallbackDealFilter
+            }),
+            Enquiry.countDocuments({ assignedTo: agentId, $and: [{ $or: [{ 'rejection.reason': { $exists: true, $ne: null } }, { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }] }, ...(periodStart && periodEnd ? [fallbackClosureFilter] : [])] })
           ]);
+
+          let pendingFollowUpsCount = 0;
+          let futureFollowUpsCount = 0;
+          if (activePeriod && typeof (FollowUpTask as any).find === 'function') {
+            const taskRes = await this.resolveAgentWorkloadTasksAndMilestones(
+              agentId instanceof Types.ObjectId ? agentId : new Types.ObjectId(agentId),
+              agent.name,
+              now,
+              businessTz,
+              activePeriod
+            );
+            pendingFollowUpsCount = taskRes.pendingItems.length;
+            futureFollowUpsCount = taskRes.futureItems.length;
+          } else {
+            const [pCnt, fCnt] = await Promise.all([
+              FollowUpTask.countDocuments({ assignedTo: agentId, status: { $in: ACTIVE_TASK_STATUSES }, followUpDate: { $lte: endOfDay } }),
+              FollowUpTask.countDocuments({ assignedTo: agentId, status: { $in: ACTIVE_TASK_STATUSES }, followUpDate: { $gt: endOfDay } })
+            ]);
+            pendingFollowUpsCount = pCnt;
+            futureFollowUpsCount = fCnt;
+          }
 
           const supRefId = extractRefId((agent as any).managerId);
           const supMeta = supRefId ? teamSupervisorInfoMap.get(supRefId) : undefined;
@@ -12733,7 +13614,8 @@ export class EnquiryService {
    */
   private async resolveAgentTodayLeadEntries(
     agentObjectIds: Types.ObjectId[],
-    referenceNow: Date
+    referenceNow: Date,
+    period?: DashboardDatePeriod
   ): Promise<
     Map<
       string,
@@ -12769,9 +13651,22 @@ export class EnquiryService {
     if (agentObjectIds.length === 0) return resultByAgent;
 
     const businessTz = getBusinessTimezone();
-    const todayKey = getZonedDateTimeParts(referenceNow, businessTz).dateKey;
-    const windowStart = new Date(referenceNow.getTime() - 36 * 60 * 60 * 1000);
-    const windowEnd = new Date(referenceNow.getTime() + 36 * 60 * 60 * 1000);
+    const activePeriod = normalizeDashboardDatePeriod(period);
+    const periodBounds = resolveCrmCalendarPeriodBounds(activePeriod || 'today', {
+      referenceNow,
+      timeZone: businessTz
+    });
+    const periodStartKey = periodBounds.startDateKey || periodBounds.todayKey;
+    const periodEndKey = periodBounds.endDateKey || periodBounds.todayKey;
+    const isDateKeyInPeriod = (dateKey: string | null | undefined): boolean =>
+      Boolean(dateKey && dateKey >= periodStartKey && dateKey <= periodEndKey);
+    const windowStart = new Date(
+      (periodBounds.rangeStart?.getTime() ?? referenceNow.getTime()) - 36 * 60 * 60 * 1000
+    );
+    const windowEnd = new Date(
+      Math.max(periodBounds.rangeEnd?.getTime() ?? referenceNow.getTime(), referenceNow.getTime()) +
+        36 * 60 * 60 * 1000
+    );
 
     const CLOSED_TODAY_OUTCOMES = new Set([
       'NOT_INTERESTED',
@@ -12860,7 +13755,7 @@ export class EnquiryService {
 
       const actDate = act?.createdAt ? new Date(act.createdAt) : null;
       if (!actDate || Number.isNaN(actDate.getTime())) continue;
-      if (getZonedDateTimeParts(actDate, businessTz).dateKey !== todayKey) continue;
+      if (!isDateKeyInPeriod(getZonedDateTimeParts(actDate, businessTz).dateKey)) continue;
 
       const resolved = resolveActivityOutcomeTenInteraction(act);
       if (!resolved) continue;
@@ -12892,7 +13787,7 @@ export class EnquiryService {
           const confirmedDate = new Date(rawConfirmedAt);
           if (
             !Number.isNaN(confirmedDate.getTime()) &&
-            getZonedDateTimeParts(confirmedDate, businessTz).dateKey === todayKey
+            isDateKeyInPeriod(getZonedDateTimeParts(confirmedDate, businessTz).dateKey)
           ) {
             confirmedTodayMs = confirmedDate.getTime();
             confirmedTodayIso = confirmedDate.toISOString();
@@ -12942,21 +13837,31 @@ export class EnquiryService {
     agentObjectId: Types.ObjectId,
     agentName: string,
     referenceNow: Date,
-    businessTz: string
+    businessTz: string,
+    period?: DashboardDatePeriod
   ): Promise<{
     pendingItems: AgentWorkloadRecordItem[];
     futureItems: AgentWorkloadRecordItem[];
   }> {
-    const endOfDay = new Date(
-      referenceNow.getFullYear(),
-      referenceNow.getMonth(),
-      referenceNow.getDate(),
-      23,
-      59,
-      59,
-      999
-    );
-    const todayLocalStr = `${referenceNow.getFullYear()}-${String(referenceNow.getMonth() + 1).padStart(2, '0')}-${String(referenceNow.getDate()).padStart(2, '0')}`;
+    const todayBounds = resolveCrmCalendarPeriodBounds('today', {
+      referenceNow,
+      timeZone: businessTz
+    });
+    const endOfDay = todayBounds.rangeEnd!;
+    const todayLocalStr = todayBounds.todayKey;
+    const activePeriod = normalizeDashboardDatePeriod(period);
+    const periodBounds = activePeriod
+      ? resolveCrmCalendarPeriodBounds(activePeriod, {
+          referenceNow,
+          timeZone: businessTz
+        })
+      : null;
+    const periodStartKey = periodBounds?.startDateKey;
+    const periodEndKey = periodBounds?.endDateKey;
+    const isSchedKeyInSelectedPeriod = (dateKey: string | null | undefined): boolean => {
+      if (!activePeriod || !periodStartKey || !periodEndKey) return true;
+      return Boolean(dateKey && dateKey >= periodStartKey && dateKey <= periodEndKey);
+    };
     const agentIdStr = agentObjectId.toString();
 
     const agentEnquiriesRaw = await this.resolveQueryDocs(
@@ -13050,30 +13955,77 @@ export class EnquiryService {
       const followUpDateObj = task.followUpDate ? new Date(task.followUpDate) : null;
       if (!followUpDateObj || Number.isNaN(followUpDateObj.getTime())) continue;
 
+      let effDateObj = followUpDateObj;
+      let effTime: string | undefined =
+        typeof task.followUpTime === 'string' && task.followUpTime.trim()
+          ? task.followUpTime.trim()
+          : undefined;
+      if (purpose === 'MEETING' && enq.meetingPlan?.meetingDate) {
+        const planUpdatedMs = enq.meetingPlan?.updatedAt ? new Date(enq.meetingPlan.updatedAt).getTime() : 0;
+        const taskChangedMs = task.statusChangedAt ? new Date(task.statusChangedAt).getTime() : 0;
+        const taskCreatedMs = task.createdAt ? new Date(task.createdAt).getTime() : 0;
+        const parsedPlanDate = parseDashboardScheduleDate(enq.meetingPlan.meetingDate);
+        if (parsedPlanDate && planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
+          effDateObj = parsedPlanDate;
+          if (enq.meetingPlan.meetingTime) effTime = enq.meetingPlan.meetingTime;
+        }
+      } else if (purpose === 'SITE_VISIT' && enq.siteVisitPlan?.siteVisitDate) {
+        const planUpdatedMs = enq.siteVisitPlan?.updatedAt ? new Date(enq.siteVisitPlan.updatedAt).getTime() : 0;
+        const taskChangedMs = task.statusChangedAt ? new Date(task.statusChangedAt).getTime() : 0;
+        const taskCreatedMs = task.createdAt ? new Date(task.createdAt).getTime() : 0;
+        const parsedPlanDate = parseDashboardScheduleDate(enq.siteVisitPlan.siteVisitDate);
+        if (parsedPlanDate && planUpdatedMs >= Math.max(taskChangedMs, taskCreatedMs)) {
+          effDateObj = parsedPlanDate;
+          if (enq.siteVisitPlan.siteVisitTime) effTime = enq.siteVisitPlan.siteVisitTime;
+        }
+      }
+
       const isUtcMidnightDate =
-        followUpDateObj.getUTCHours() === 0 &&
-        followUpDateObj.getUTCMinutes() === 0 &&
-        followUpDateObj.getUTCSeconds() === 0;
-      const isFutureTask = isUtcMidnightDate
-        ? followUpDateObj.toISOString().slice(0, 10) > todayLocalStr
-        : followUpDateObj.getTime() > endOfDay.getTime();
+        effDateObj.getUTCHours() === 0 &&
+        effDateObj.getUTCMinutes() === 0 &&
+        effDateObj.getUTCSeconds() === 0;
+      const effDateKey = isUtcMidnightDate
+        ? effDateObj.toISOString().slice(0, 10)
+        : getZonedDateTimeParts(effDateObj, businessTz).dateKey;
 
-      const sortRankDate =
-        task.statusChangedAt || task.updatedAt || task.createdAt || followUpDateObj;
-      const sortRank = new Date(sortRankDate).getTime();
-
+      let isFutureTask: boolean;
       const milestoneBucket: 'MEETING' | 'SITE_VISIT' | 'CALLBACK' =
         purpose === 'MEETING' ? 'MEETING' : purpose === 'SITE_VISIT' ? 'SITE_VISIT' : 'CALLBACK';
+
+      if (activePeriod) {
+        const bucket = classifyFollowUpBucket(effDateObj, effTime, referenceNow, businessTz);
+        if (!bucket || bucket === 'TODAY') continue;
+        if (!isSchedKeyInSelectedPeriod(effDateKey)) continue;
+        if (
+          bucket === 'FUTURE' &&
+          milestoneBucket === 'CALLBACK' &&
+          task.isInitialTask &&
+          !enq.lastFollowUpOutcome &&
+          !enq.lastFollowUpAt &&
+          !enq.qualification?.isQualified
+        ) {
+          continue;
+        }
+        isFutureTask = bucket === 'FUTURE';
+      } else {
+        isFutureTask = isUtcMidnightDate
+          ? effDateObj.toISOString().slice(0, 10) > todayLocalStr
+          : effDateObj.getTime() > endOfDay.getTime();
+      }
+
+      const sortRankDate =
+        task.statusChangedAt || task.updatedAt || task.createdAt || effDateObj;
+      const sortRank = new Date(sortRankDate).getTime();
 
       candidateTasks.push({
         task,
         enq,
         eid,
         milestoneBucket,
-        sortRank: Number.isFinite(sortRank) ? sortRank : followUpDateObj.getTime(),
+        sortRank: Number.isFinite(sortRank) ? sortRank : effDateObj.getTime(),
         isFutureTask,
         isUtcMidnightDate,
-        followUpDateObj
+        followUpDateObj: effDateObj
       });
     }
 
@@ -13157,41 +14109,52 @@ export class EnquiryService {
         isoDateRegex.test(mp.meetingDate);
 
       if (hasActiveMeetingPlan && !hasMeetingTaskSet.has(eid)) {
-        const isFuture = mp.meetingDate > todayLocalStr;
-        const scheduledAtDate =
-          parseDashboardScheduleDate(mp.meetingDate) || referenceNow;
-        const item: AgentWorkloadRecordItem = {
-          id: `milestone-meeting-${eid}`,
-          enquiryId: eid,
-          customerName: String(enq.name || 'Unnamed Lead'),
-          mobile: String(enq.mobile || ''),
-          projectName: String(mp.projectDetails || enq.projectName || '').trim() || undefined,
-          currentStage: enq.currentStage || 'MEETING_PLAN',
-          currentStageLabel: this.formatWorkloadWorkflowStageLabel(enq.currentStage),
-          status: 'ACTIVE',
-          isDoNotContact: false,
-          assignedAgentId: agentIdStr,
-          assignedAgentName: agentName,
-          lastFollowUpOutcome: enq.lastFollowUpOutcome || undefined,
-          lastFollowUpOutcomeLabel: enq.lastFollowUpOutcome
-            ? this.formatWorkloadEnumLabel(enq.lastFollowUpOutcome)
-            : undefined,
-          journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
-          journeyProgressStage: enq.journeyProgressStage || undefined,
-          remark: String(mp.remarks || enq.remark || '').trim() || undefined,
-          updatedAt: enq.updatedAt ? new Date(enq.updatedAt).toISOString() : undefined,
-          taskPurpose: 'MEETING',
-          taskStatus: 'PENDING',
-          scheduledDate: mp.meetingDate,
-          scheduledTime: mp.meetingTime || undefined,
-          scheduledAt: scheduledAtDate.toISOString(),
-          isOverdue: !isFuture && scheduledAtDate.getTime() < referenceNow.getTime(),
-          isUntrackedMilestone: true
-        };
-        if (isFuture) {
-          futureItems.push(item);
-        } else {
-          pendingItems.push(item);
+        const meetingBucket = activePeriod
+          ? classifyFollowUpBucket(mp.meetingDate, mp.meetingTime || '11:00 AM', referenceNow, businessTz)
+          : mp.meetingDate > todayLocalStr
+          ? 'FUTURE'
+          : 'PENDING';
+        if (
+          meetingBucket &&
+          meetingBucket !== 'TODAY' &&
+          (!activePeriod || isSchedKeyInSelectedPeriod(mp.meetingDate))
+        ) {
+          const isFuture = meetingBucket === 'FUTURE';
+          const scheduledAtDate =
+            parseDashboardScheduleDate(mp.meetingDate) || referenceNow;
+          const item: AgentWorkloadRecordItem = {
+            id: `milestone-meeting-${eid}`,
+            enquiryId: eid,
+            customerName: String(enq.name || 'Unnamed Lead'),
+            mobile: String(enq.mobile || ''),
+            projectName: String(mp.projectDetails || enq.projectName || '').trim() || undefined,
+            currentStage: enq.currentStage || 'MEETING_PLAN',
+            currentStageLabel: this.formatWorkloadWorkflowStageLabel(enq.currentStage),
+            status: 'ACTIVE',
+            isDoNotContact: false,
+            assignedAgentId: agentIdStr,
+            assignedAgentName: agentName,
+            lastFollowUpOutcome: enq.lastFollowUpOutcome || undefined,
+            lastFollowUpOutcomeLabel: enq.lastFollowUpOutcome
+              ? this.formatWorkloadEnumLabel(enq.lastFollowUpOutcome)
+              : undefined,
+            journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
+            journeyProgressStage: enq.journeyProgressStage || undefined,
+            remark: String(mp.remarks || enq.remark || '').trim() || undefined,
+            updatedAt: enq.updatedAt ? new Date(enq.updatedAt).toISOString() : undefined,
+            taskPurpose: 'MEETING',
+            taskStatus: 'PENDING',
+            scheduledDate: mp.meetingDate,
+            scheduledTime: mp.meetingTime || undefined,
+            scheduledAt: scheduledAtDate.toISOString(),
+            isOverdue: !isFuture && scheduledAtDate.getTime() < referenceNow.getTime(),
+            isUntrackedMilestone: true
+          };
+          if (isFuture) {
+            futureItems.push(item);
+          } else {
+            pendingItems.push(item);
+          }
         }
       }
 
@@ -13206,41 +14169,52 @@ export class EnquiryService {
         isoDateRegex.test(sp.siteVisitDate);
 
       if (hasActiveSiteVisitPlan && !hasSiteVisitTaskSet.has(eid)) {
-        const isFuture = sp.siteVisitDate > todayLocalStr;
-        const scheduledAtDate =
-          parseDashboardScheduleDate(sp.siteVisitDate) || referenceNow;
-        const item: AgentWorkloadRecordItem = {
-          id: `milestone-site-visit-${eid}`,
-          enquiryId: eid,
-          customerName: String(enq.name || 'Unnamed Lead'),
-          mobile: String(enq.mobile || ''),
-          projectName: String(sp.projectName || enq.projectName || '').trim() || undefined,
-          currentStage: enq.currentStage || 'SITE_VISIT_PLAN',
-          currentStageLabel: this.formatWorkloadWorkflowStageLabel(enq.currentStage),
-          status: 'ACTIVE',
-          isDoNotContact: false,
-          assignedAgentId: agentIdStr,
-          assignedAgentName: agentName,
-          lastFollowUpOutcome: enq.lastFollowUpOutcome || undefined,
-          lastFollowUpOutcomeLabel: enq.lastFollowUpOutcome
-            ? this.formatWorkloadEnumLabel(enq.lastFollowUpOutcome)
-            : undefined,
-          journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
-          journeyProgressStage: enq.journeyProgressStage || undefined,
-          remark: String(sp.remarks || enq.remark || '').trim() || undefined,
-          updatedAt: enq.updatedAt ? new Date(enq.updatedAt).toISOString() : undefined,
-          taskPurpose: 'SITE_VISIT',
-          taskStatus: 'PENDING',
-          scheduledDate: sp.siteVisitDate,
-          scheduledTime: sp.siteVisitTime || undefined,
-          scheduledAt: scheduledAtDate.toISOString(),
-          isOverdue: !isFuture && scheduledAtDate.getTime() < referenceNow.getTime(),
-          isUntrackedMilestone: true
-        };
-        if (isFuture) {
-          futureItems.push(item);
-        } else {
-          pendingItems.push(item);
+        const svBucket = activePeriod
+          ? classifyFollowUpBucket(sp.siteVisitDate, sp.siteVisitTime || '11:00 AM', referenceNow, businessTz)
+          : sp.siteVisitDate > todayLocalStr
+          ? 'FUTURE'
+          : 'PENDING';
+        if (
+          svBucket &&
+          svBucket !== 'TODAY' &&
+          (!activePeriod || isSchedKeyInSelectedPeriod(sp.siteVisitDate))
+        ) {
+          const isFuture = svBucket === 'FUTURE';
+          const scheduledAtDate =
+            parseDashboardScheduleDate(sp.siteVisitDate) || referenceNow;
+          const item: AgentWorkloadRecordItem = {
+            id: `milestone-site-visit-${eid}`,
+            enquiryId: eid,
+            customerName: String(enq.name || 'Unnamed Lead'),
+            mobile: String(enq.mobile || ''),
+            projectName: String(sp.projectName || enq.projectName || '').trim() || undefined,
+            currentStage: enq.currentStage || 'SITE_VISIT_PLAN',
+            currentStageLabel: this.formatWorkloadWorkflowStageLabel(enq.currentStage),
+            status: 'ACTIVE',
+            isDoNotContact: false,
+            assignedAgentId: agentIdStr,
+            assignedAgentName: agentName,
+            lastFollowUpOutcome: enq.lastFollowUpOutcome || undefined,
+            lastFollowUpOutcomeLabel: enq.lastFollowUpOutcome
+              ? this.formatWorkloadEnumLabel(enq.lastFollowUpOutcome)
+              : undefined,
+            journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
+            journeyProgressStage: enq.journeyProgressStage || undefined,
+            remark: String(sp.remarks || enq.remark || '').trim() || undefined,
+            updatedAt: enq.updatedAt ? new Date(enq.updatedAt).toISOString() : undefined,
+            taskPurpose: 'SITE_VISIT',
+            taskStatus: 'PENDING',
+            scheduledDate: sp.siteVisitDate,
+            scheduledTime: sp.siteVisitTime || undefined,
+            scheduledAt: scheduledAtDate.toISOString(),
+            isOverdue: !isFuture && scheduledAtDate.getTime() < referenceNow.getTime(),
+            isUntrackedMilestone: true
+          };
+          if (isFuture) {
+            futureItems.push(item);
+          } else {
+            pendingItems.push(item);
+          }
         }
       }
     }
@@ -13275,6 +14249,15 @@ export class EnquiryService {
 
     const businessTz = getBusinessTimezone();
     const referenceNow = query.referenceNow ? new Date(query.referenceNow) : new Date();
+    const activePeriod = normalizeDashboardDatePeriod(query.period);
+    const periodBounds = activePeriod
+      ? resolveCrmCalendarPeriodBounds(activePeriod, {
+          referenceNow,
+          timeZone: businessTz
+        })
+      : null;
+    const periodStart = periodBounds?.rangeStart;
+    const periodEnd = periodBounds?.rangeEnd;
 
     const agentMap = new Map<string, { id: string; name: string; email: string; isActive: boolean }>();
     const agentObjectIds: Types.ObjectId[] = [];
@@ -13352,6 +14335,9 @@ export class EnquiryService {
             if (enq.dealDone?.isConfirmed === true) continue;
             if (normStage === 'DEAL_DONE') continue;
           }
+          if (periodStart && periodEnd && !this.doesEnquiryActivityMatchPeriod(enq, periodStart, periodEnd)) {
+            continue;
+          }
 
           const eid = enq._id ? String(enq._id) : '';
           if (!eid) continue;
@@ -13392,7 +14378,11 @@ export class EnquiryService {
           return tB - tA;
         });
       } else if (query.category === 'TODAY_LEADS') {
-        const byAgent = await this.resolveAgentTodayLeadEntries(agentObjectIds, referenceNow);
+        const byAgent = await this.resolveAgentTodayLeadEntries(
+          agentObjectIds,
+          referenceNow,
+          activePeriod
+        );
         for (const [aid, entryMap] of byAgent.entries()) {
           const agentMeta = agentMap.get(aid);
           if (!agentMeta) continue;
@@ -13441,7 +14431,8 @@ export class EnquiryService {
               oid,
               meta.name,
               referenceNow,
-              businessTz
+              businessTz,
+              activePeriod
             );
           })
         );
@@ -13471,6 +14462,9 @@ export class EnquiryService {
           if (enq.dealDone?.isConfirmed !== true) continue;
           if (enq.status === 'CLOSED') continue;
           if (enq.rejection?.reason) continue;
+          if (periodStart && periodEnd && !this.doesDealDoneMatchPeriod(enq, periodStart, periodEnd)) {
+            continue;
+          }
 
           const eid = enq._id ? String(enq._id) : '';
           if (!eid) continue;
@@ -13541,6 +14535,9 @@ export class EnquiryService {
             enq.rejection?.reason && String(enq.rejection.reason).trim()
           );
           if (rawClosureType !== 'REJECTED' && rawClosureType !== 'DEAL_LOST' && !hasRejectionReason) {
+            continue;
+          }
+          if (periodStart && periodEnd && !this.doesClosureMatchPeriod(enq, periodStart, periodEnd)) {
             continue;
           }
 
@@ -16065,48 +17062,12 @@ export class EnquiryService {
     startDateStr?: string,
     endDateStr?: string
   ): { rangeStart?: Date; rangeEnd?: Date } {
-    if (period === 'all') {
-      return {};
-    }
-
-    const now = new Date();
-    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
-
-    if (period === 'yesterday') {
-      const start = new Date(startOfToday);
-      start.setDate(start.getDate() - 1);
-      const end = new Date(endOfToday);
-      end.setDate(end.getDate() - 1);
-      return { rangeStart: start, rangeEnd: end };
-    }
-
-    if (period === '7d') {
-      const start = new Date(startOfToday);
-      start.setDate(start.getDate() - 6);
-      return { rangeStart: start, rangeEnd: endOfToday };
-    }
-
-    if (period === 'month') {
-      const start = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-      return { rangeStart: start, rangeEnd: endOfToday };
-    }
-
-    if (period === 'custom') {
-      const parsedStart = startDateStr ? new Date(startDateStr) : undefined;
-      const parsedEnd = endDateStr ? new Date(endDateStr) : undefined;
-      const rangeStart =
-        parsedStart && !isNaN(parsedStart.getTime())
-          ? new Date(parsedStart.getFullYear(), parsedStart.getMonth(), parsedStart.getDate(), 0, 0, 0, 0)
-          : startOfToday;
-      const rangeEnd =
-        parsedEnd && !isNaN(parsedEnd.getTime())
-          ? new Date(parsedEnd.getFullYear(), parsedEnd.getMonth(), parsedEnd.getDate(), 23, 59, 59, 999)
-          : endOfToday;
-      return { rangeStart, rangeEnd };
-    }
-
-    return { rangeStart: startOfToday, rangeEnd: endOfToday };
+    const resolved = resolveCrmCalendarPeriodBounds(period, {
+      timeZone: getBusinessTimezone(),
+      startDateStr,
+      endDateStr
+    });
+    return { rangeStart: resolved.rangeStart, rangeEnd: resolved.rangeEnd };
   }
 
   /**
@@ -16943,8 +17904,15 @@ export class EnquiryService {
 
       const dateFilter = rangeStart && rangeEnd ? { $gte: rangeStart, $lte: rangeEnd } : undefined;
       const now = new Date();
-      const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-      const endOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+      const { rangeStart: resolvedStartOfToday, rangeEnd: resolvedEndOfToday } =
+        resolveCrmCalendarPeriodBounds('today', {
+          referenceNow: now,
+          timeZone: getBusinessTimezone()
+        });
+      const startOfToday =
+        resolvedStartOfToday || new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+      const endOfToday =
+        resolvedEndOfToday || new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
 
       const actFilter: Record<string, any> = {
         performedBy: { $in: empObjIds }

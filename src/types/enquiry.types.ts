@@ -398,6 +398,7 @@ export interface ListEnquiriesQuery {
   lastFollowUpOutcome?: FollowUpOutcome | string;
   unassigned?: boolean | string;
   assignedOnly?: boolean | string;
+  includeSelf?: boolean | string;
   createdByMe?: boolean | string;
   managerLeadsOnly?: boolean | string;
   newLeadsOnly?: boolean | string;
@@ -408,6 +409,10 @@ export interface ListEnquiriesQuery {
   project?: string;
   includeProjects?: boolean | string;
   compact?: 'dropdown' | string;
+  period?: DashboardDatePeriod;
+  dateField?: 'createdAt' | 'updatedAt' | 'nextFollowUpDate';
+  startDate?: string;
+  endDate?: string;
 }
 
 export interface ListEnquiriesResult {
@@ -778,7 +783,8 @@ export interface DeleteEnquiryResult {
   message: string;
 }
 
-export type ReportPeriod = 'today' | 'yesterday' | '7d' | 'month' | 'custom' | 'all';
+export type DashboardDatePeriod = 'today' | 'week' | 'month';
+export type ReportPeriod = 'today' | 'yesterday' | 'week' | '7d' | 'month' | 'custom' | 'all';
 
 export interface NegotiationInput {
   quotedPrice?: number;
@@ -1229,6 +1235,7 @@ export interface ManagerPendingFollowUpsQuery {
   search?: string;
   page?: number;
   limit?: number;
+  period?: DashboardDatePeriod;
   referenceNow?: Date;
 }
 
@@ -1305,6 +1312,7 @@ export interface LeadQualificationOverviewQuery {
   search?: string;
   page?: number;
   limit?: number;
+  period?: DashboardDatePeriod;
 }
 
 export interface QualificationJourneyStageRow {
@@ -1439,6 +1447,7 @@ export interface GetAgentWorkloadRecordsQuery {
   closureType?: string;
   page?: number;
   limit?: number;
+  period?: DashboardDatePeriod;
   referenceNow?: Date;
 }
 

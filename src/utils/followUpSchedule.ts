@@ -249,6 +249,129 @@ export function classifyFollowUpBucket(
   return 'TODAY';
 }
 
+export type DashboardDatePeriod = 'today' | 'week' | 'month';
+export type CrmPeriodPreset = DashboardDatePeriod | 'yesterday' | '7d' | 'custom' | 'all';
+
+export interface CrmPeriodBounds {
+  period: CrmPeriodPreset;
+  timeZone: string;
+  todayKey: string;
+  startDateKey?: string;
+  endDateKey?: string;
+  rangeStart?: Date;
+  rangeEnd?: Date;
+}
+
+/**
+ * Normalizes a raw query period string to supported DashboardDatePeriod ('today' | 'week' | 'month').
+ */
+export function normalizeDashboardDatePeriod(raw?: unknown): DashboardDatePeriod | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (trimmed === 'today' || trimmed === 'week' || trimmed === 'month') {
+    return trimmed;
+  }
+  return undefined;
+}
+
+/**
+ * Shifts a YYYY-MM-DD calendar date key by deltaDays in UTC calendar arithmetic.
+ */
+export function shiftCalendarDateKey(dateKey: string, deltaDays: number): string {
+  const [yStr, mStr, dStr] = dateKey.split('-');
+  const dt = new Date(
+    Date.UTC(parseInt(yStr, 10), parseInt(mStr, 10) - 1, parseInt(dStr, 10) + deltaDays)
+  );
+  return `${dt.getUTCFullYear()}-${pad2(dt.getUTCMonth() + 1)}-${pad2(dt.getUTCDate())}`;
+}
+
+/**
+ * Converts a YYYY-MM-DD date key (or raw date string) into start/end Date bounds in the CRM timezone.
+ */
+export function parseCrmDateBoundary(
+  rawDate: string | Date | undefined | null,
+  endOfDay: boolean,
+  timeZone: string = getBusinessTimezone()
+): Date | undefined {
+  if (!rawDate) return undefined;
+  if (typeof rawDate === 'string') {
+    const trimmed = rawDate.trim();
+    if (!trimmed) return undefined;
+    const dateOnly = /^(\d{4}-\d{2}-\d{2})$/.exec(trimmed);
+    if (dateOnly) {
+      const startMinute = zonedDateTimeToUtcDate(dateOnly[1], endOfDay ? '23:59' : '00:00', timeZone);
+      if (!startMinute) return undefined;
+      return endOfDay ? new Date(startMinute.getTime() + 59_999) : startMinute;
+    }
+    const parsed = new Date(trimmed);
+    return isNaN(parsed.getTime()) ? undefined : parsed;
+  }
+  return isNaN(rawDate.getTime()) ? undefined : rawDate;
+}
+
+/**
+ * Resolves exact CRM business-timezone (Asia/Kolkata) calendar bounds for Today, This Week, This Month, and reporting presets.
+ */
+export function resolveCrmCalendarPeriodBounds(
+  period: CrmPeriodPreset = 'today',
+  options?: {
+    referenceNow?: Date;
+    timeZone?: string;
+    startDateStr?: string;
+    endDateStr?: string;
+  }
+): CrmPeriodBounds {
+  const timeZone = options?.timeZone || getBusinessTimezone();
+  const now =
+    options?.referenceNow instanceof Date && !isNaN(options.referenceNow.getTime())
+      ? options.referenceNow
+      : new Date();
+  const todayParts = getZonedDateTimeParts(now, timeZone);
+  const todayKey = todayParts.dateKey;
+
+  if (period === 'all') {
+    return { period, timeZone, todayKey };
+  }
+
+  let startDateKey = todayKey;
+  let endDateKey = todayKey;
+
+  if (period === 'yesterday') {
+    startDateKey = shiftCalendarDateKey(todayKey, -1);
+    endDateKey = startDateKey;
+  } else if (period === 'week') {
+    const utcDay = new Date(Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day)).getUTCDay();
+    const diffToMonday = (utcDay + 6) % 7;
+    startDateKey = shiftCalendarDateKey(todayKey, -diffToMonday);
+    endDateKey = shiftCalendarDateKey(startDateKey, 6);
+  } else if (period === '7d') {
+    startDateKey = shiftCalendarDateKey(todayKey, -6);
+    endDateKey = todayKey;
+  } else if (period === 'month') {
+    const lastDay = new Date(Date.UTC(todayParts.year, todayParts.month, 0)).getUTCDate();
+    startDateKey = `${todayParts.year}-${pad2(todayParts.month)}-01`;
+    endDateKey = `${todayParts.year}-${pad2(todayParts.month)}-${pad2(lastDay)}`;
+  } else if (period === 'custom') {
+    const parsedStartKey = extractScheduleDateKey(options?.startDateStr, timeZone);
+    const parsedEndKey = extractScheduleDateKey(options?.endDateStr, timeZone);
+    startDateKey = parsedStartKey || todayKey;
+    endDateKey = parsedEndKey || todayKey;
+  }
+
+  const rangeStart = parseCrmDateBoundary(startDateKey, false, timeZone);
+  const rangeEnd = parseCrmDateBoundary(endDateKey, true, timeZone);
+
+  return {
+    period,
+    timeZone,
+    todayKey,
+    startDateKey,
+    endDateKey,
+    rangeStart,
+    rangeEnd
+  };
+}
+
 export type QualificationCategory = 'HOT' | 'WARM' | 'COLD' | 'COMPLETED';
 export type MatrixGridCategory = 'HOT' | 'WARM' | 'COLD';
 
