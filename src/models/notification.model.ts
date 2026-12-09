@@ -1,21 +1,67 @@
 import { Schema, model, Document, Types } from 'mongoose';
-import { NotificationType } from '../types/notification.types.js';
+import { env } from '../config/env.js';
+import {
+  NotificationDeliveryStatus,
+  NotificationEntityType,
+  NotificationPriority,
+  NotificationType
+} from '../types/notification.types.js';
+
+export const NOTIFICATION_TYPES: readonly NotificationType[] = [
+  'NEW_LEAD_ASSIGNED',
+  'LEAD_ASSIGNED',
+  'LEAD_REASSIGNED',
+  'NEW_ACTIVITY',
+  'NEW_FOLLOW_UP',
+  'MEETING_SCHEDULED',
+  'MEETING_CANCELLED',
+  'SITE_VISIT_SCHEDULED',
+  'SITE_VISIT_CANCELLED',
+  'WORKFLOW_UPDATE',
+  'SYSTEM_ALERT',
+  'RETURNING_CUSTOMER_RE_ENQUIRY',
+  'DUPLICATE_ENQUIRY',
+  'FOLLOW_UP_REMINDER',
+  'FOLLOW_UP_OVERDUE',
+  'TASK_ASSIGNED',
+  'TASK_DEADLINE_APPROACHING',
+  'TASK_OVERDUE',
+  'TASK_COMPLETED',
+  'SITE_VISIT_REQUESTED',
+  'SITE_VISIT_APPROVAL_REQUIRED',
+  'SITE_VISIT_CONFIRMED',
+  'SITE_VISIT_COMPLETED',
+  'DEAL_COMPLETED',
+  'DEAL_LOST',
+  'SLA_BREACH',
+  'MANAGER_ESCALATION'
+] as const;
 
 export interface INotification extends Document {
   recipient: Types.ObjectId;
+  userId?: Types.ObjectId;
   sender?: Types.ObjectId | null;
   senderName: string;
   type: NotificationType;
   title: string;
   message: string;
+  body?: string;
   relatedEnquiryId?: Types.ObjectId | null;
   relatedCustomerName?: string | null;
   relatedStage?: string | null;
+  entityType?: NotificationEntityType | null;
+  entityId?: Types.ObjectId | null;
+  priority: NotificationPriority;
+  deliveryStatus: NotificationDeliveryStatus;
+  deliveryAttempts: number;
+  nextRetryAt?: Date | null;
+  lastDeliveryError?: string | null;
+  fcmMessageIds?: string[];
   link?: string | null;
   isRead: boolean;
   readAt?: Date | null;
   idempotencyKey?: string | null;
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -26,6 +72,11 @@ const notificationSchema = new Schema<INotification>(
       type: Schema.Types.ObjectId,
       ref: 'User',
       required: [true, 'Notification recipient is required'],
+      index: true
+    },
+    userId: {
+      type: Schema.Types.ObjectId,
+      ref: 'User',
       index: true
     },
     sender: {
@@ -42,21 +93,7 @@ const notificationSchema = new Schema<INotification>(
       type: String,
       required: [true, 'Notification type is required'],
       enum: {
-        values: [
-          'NEW_LEAD_ASSIGNED',
-          'LEAD_ASSIGNED',
-          'LEAD_REASSIGNED',
-          'NEW_ACTIVITY',
-          'NEW_FOLLOW_UP',
-          'MEETING_SCHEDULED',
-          'MEETING_CANCELLED',
-          'SITE_VISIT_SCHEDULED',
-          'SITE_VISIT_CANCELLED',
-          'WORKFLOW_UPDATE',
-          'SYSTEM_ALERT',
-          'RETURNING_CUSTOMER_RE_ENQUIRY',
-          'DUPLICATE_ENQUIRY'
-        ],
+        values: NOTIFICATION_TYPES,
         message: '{VALUE} is not a valid notification type'
       },
       trim: true
@@ -69,6 +106,10 @@ const notificationSchema = new Schema<INotification>(
     message: {
       type: String,
       required: [true, 'Notification message is required'],
+      trim: true
+    },
+    body: {
+      type: String,
       trim: true
     },
     relatedEnquiryId: {
@@ -86,6 +127,51 @@ const notificationSchema = new Schema<INotification>(
       type: String,
       default: null,
       trim: true
+    },
+    entityType: {
+      type: String,
+      enum: ['ENQUIRY', 'FOLLOW_UP_TASK', 'BULK_IMPORT', 'USER', 'SYSTEM', null],
+      default: null
+    },
+    entityId: {
+      type: Schema.Types.ObjectId,
+      default: null,
+      index: true
+    },
+    priority: {
+      type: String,
+      enum: ['LOW', 'NORMAL', 'HIGH', 'URGENT'],
+      default: 'NORMAL'
+    },
+    deliveryStatus: {
+      type: String,
+      enum: [
+        'PENDING',
+        'SENT',
+        'PARTIAL',
+        'FAILED',
+        'SKIPPED_PREF',
+        'NO_ACTIVE_TOKENS',
+        'UNCONFIGURED'
+      ],
+      default: 'PENDING'
+    },
+    deliveryAttempts: {
+      type: Number,
+      default: 0
+    },
+    nextRetryAt: {
+      type: Date,
+      default: null
+    },
+    lastDeliveryError: {
+      type: String,
+      default: null,
+      trim: true
+    },
+    fcmMessageIds: {
+      type: [String],
+      default: []
     },
     link: {
       type: String,
@@ -117,7 +203,35 @@ const notificationSchema = new Schema<INotification>(
   }
 );
 
-// Compound index for querying user notifications sorted by recent / read status
+notificationSchema.pre('validate', function (next) {
+  if (!this.userId && this.recipient) {
+    this.userId = this.recipient;
+  }
+  if (!this.recipient && this.userId) {
+    this.recipient = this.userId;
+  }
+  if (!this.body && this.message) {
+    this.body = this.message;
+  }
+  if (!this.message && this.body) {
+    this.message = this.body;
+  }
+  if (!this.entityId && this.relatedEnquiryId) {
+    this.entityId = this.relatedEnquiryId;
+  }
+  if (!this.entityType) {
+    this.entityType = this.relatedEnquiryId ? 'ENQUIRY' : 'SYSTEM';
+  }
+  next();
+});
+
+// Compound indexes for querying user notifications, pending retry queue, and retention cleanup
 notificationSchema.index({ recipient: 1, isRead: 1, createdAt: -1 });
+notificationSchema.index({ userId: 1, isRead: 1, createdAt: -1 });
+notificationSchema.index({ deliveryStatus: 1, nextRetryAt: 1 });
+notificationSchema.index(
+  { createdAt: 1 },
+  { expireAfterSeconds: Math.max(1, env.NOTIFICATION_RETENTION_DAYS) * 24 * 60 * 60 }
+);
 
 export const Notification = model<INotification>('Notification', notificationSchema);

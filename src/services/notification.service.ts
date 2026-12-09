@@ -1,6 +1,19 @@
 import mongoose, { Types } from 'mongoose';
 import { Notification, INotification } from '../models/notification.model.js';
 import { User } from '../models/user.model.js';
+import { fcmDispatchService } from './fcm-dispatch.service.js';
+import {
+  getActiveAdminRecipients,
+  resolveActorAndSubjectRecipients,
+  resolveRecipientsByIds,
+  extractHierarchyUserId,
+  ResolvedNotificationRecipient,
+  ResolveHierarchyRecipientsInput
+} from '../utils/notification-hierarchy.js';
+import {
+  buildNotificationRoute,
+  NotificationRouteKind
+} from '../utils/notification-routes.js';
 import {
   CreateNotificationInput,
   GetNotificationsQuery,
@@ -8,7 +21,11 @@ import {
   UnreadCountResult,
   MarkReadResult,
   MarkAllReadResult,
-  NotificationResponseItem
+  NotificationDeliveryStatus,
+  NotificationEntityType,
+  NotificationPriority,
+  NotificationResponseItem,
+  NotificationType
 } from '../types/notification.types.js';
 import { AuthUser } from '../types/auth.types.js';
 
@@ -20,12 +37,14 @@ function sanitizeErrorMessage(err: unknown): string {
 }
 
 export type CrmEventType =
+  | 'NEW_LEAD_CREATED'
   | 'LEAD_REASSIGNED'
   | 'STATUS_CHANGED'
   | 'STAGE_ADVANCED'
   | 'LEAD_QUALIFIED'
   | 'REMARK_ADDED'
   | 'FOLLOW_UP_CREATED'
+  | 'NEXT_FOLLOW_UP_SCHEDULED'
   | 'MEETING_SCHEDULED'
   | 'MEETING_CANCELLED'
   | 'SITE_VISIT_SCHEDULED'
@@ -35,8 +54,21 @@ export type CrmEventType =
   | 'DEAL_LOST'
   | 'UNASSIGNED_LEAD'
   | 'RE_ENQUIRY'
+  | 'DUPLICATE_ENQUIRY'
   | 'HIERARCHICAL_ACTIVITY'
-  | 'WORK_REPORT_SUBMITTED';
+  | 'WORK_REPORT_SUBMITTED'
+  | 'TASK_ASSIGNED'
+  | 'TASK_COMPLETED'
+  | 'FOLLOW_UP_REMINDER'
+  | 'FOLLOW_UP_OVERDUE'
+  | 'TASK_DEADLINE_APPROACHING'
+  | 'TASK_OVERDUE'
+  | 'SITE_VISIT_REQUESTED'
+  | 'SITE_VISIT_APPROVAL_REQUIRED'
+  | 'SITE_VISIT_CONFIRMED'
+  | 'SITE_VISIT_COMPLETED'
+  | 'SLA_BREACH'
+  | 'MANAGER_ESCALATION';
 
 export interface CrmNotificationEvent {
   eventType: CrmEventType;
@@ -59,21 +91,57 @@ export interface CrmNotificationEvent {
 }
 
 export class NotificationService {
+  private resolveDefaultPriority(type: NotificationType): NotificationPriority {
+    if (
+      type === 'SLA_BREACH' ||
+      type === 'MANAGER_ESCALATION' ||
+      type === 'TASK_OVERDUE' ||
+      type === 'FOLLOW_UP_OVERDUE'
+    ) {
+      return 'URGENT';
+    }
+    if (
+      type === 'NEW_LEAD_ASSIGNED' ||
+      type === 'LEAD_ASSIGNED' ||
+      type === 'LEAD_REASSIGNED' ||
+      type === 'RETURNING_CUSTOMER_RE_ENQUIRY' ||
+      type === 'TASK_DEADLINE_APPROACHING' ||
+      type === 'FOLLOW_UP_REMINDER' ||
+      type === 'SITE_VISIT_APPROVAL_REQUIRED' ||
+      type === 'SITE_VISIT_CONFIRMED'
+    ) {
+      return 'HIGH';
+    }
+    return 'NORMAL';
+  }
+
   /**
    * Transforms an INotification document into a standardized client response item.
    */
   private toResponseItem(doc: INotification | any): NotificationResponseItem {
+    const recipientStr = doc.recipient ? doc.recipient.toString() : '';
+    const relatedEnquiryIdStr = doc.relatedEnquiryId ? doc.relatedEnquiryId.toString() : null;
+    const entityType: NotificationEntityType =
+      doc.entityType || (relatedEnquiryIdStr ? 'ENQUIRY' : 'SYSTEM');
+    const entityIdStr = doc.entityId ? doc.entityId.toString() : relatedEnquiryIdStr;
+
     return {
       id: doc._id ? doc._id.toString() : doc.id,
-      recipient: doc.recipient ? doc.recipient.toString() : '',
+      userId: doc.userId ? doc.userId.toString() : recipientStr || undefined,
+      recipient: recipientStr,
       sender: doc.sender ? doc.sender.toString() : null,
       senderName: doc.senderName || 'System',
       type: doc.type,
       title: doc.title,
       message: doc.message,
-      relatedEnquiryId: doc.relatedEnquiryId ? doc.relatedEnquiryId.toString() : null,
+      body: doc.body || doc.message,
+      relatedEnquiryId: relatedEnquiryIdStr,
       relatedCustomerName: doc.relatedCustomerName || null,
       relatedStage: doc.relatedStage || null,
+      entityType,
+      entityId: entityIdStr,
+      priority: doc.priority || this.resolveDefaultPriority(doc.type),
+      deliveryStatus: (doc.deliveryStatus as NotificationDeliveryStatus) || 'PENDING',
       link: doc.link || null,
       isRead: Boolean(doc.isRead),
       readAt: doc.readAt || null,
@@ -121,23 +189,35 @@ export class NotificationService {
         ? (typeof input.relatedEnquiryId === 'string' ? new Types.ObjectId(input.relatedEnquiryId) : input.relatedEnquiryId)
         : null;
 
+      const entityId = input.entityId
+        ? (typeof input.entityId === 'string' ? new Types.ObjectId(input.entityId) : input.entityId)
+        : enquiryId;
+
+      const trimmedMessage = input.message.trim();
       const notification = new Notification({
         recipient: recipientId,
+        userId: recipientId,
         sender: senderId,
         senderName: input.senderName?.trim() || 'System',
         type: input.type,
         title: input.title.trim(),
-        message: input.message.trim(),
+        message: trimmedMessage,
+        body: (input.body || trimmedMessage).trim(),
         relatedEnquiryId: enquiryId,
         relatedCustomerName: input.relatedCustomerName?.trim() || null,
         relatedStage: input.relatedStage?.trim() || null,
+        entityType: input.entityType || (enquiryId ? 'ENQUIRY' : 'SYSTEM'),
+        entityId,
+        priority: input.priority || this.resolveDefaultPriority(input.type),
         link: input.link?.trim() || null,
         isRead: false,
         idempotencyKey: input.idempotencyKey?.trim() || null,
         metadata: input.metadata || {}
       });
 
-      return await notification.save();
+      const saved = await notification.save();
+      fcmDispatchService.enqueueNotification(saved);
+      return saved;
     } catch (err: any) {
       // E11000 duplicate key race check for idempotencyKey
       if (err?.code === 11000 || err?.message?.includes('E11000')) {
@@ -169,6 +249,14 @@ export class NotificationService {
 
       if (query.unreadOnly === true || query.unreadOnly === 'true') {
         filter.isRead = false;
+      }
+
+      if (query.type) {
+        filter.type = query.type;
+      }
+
+      if (query.entityType) {
+        filter.entityType = query.entityType;
       }
 
       const [docs, total, unreadCount] = await Promise.all([
@@ -251,8 +339,8 @@ export class NotificationService {
         };
       }
 
-      // Role authorization: Only recipient (or ADMIN) can mark as read
-      if (actor.role !== 'ADMIN' && notification.recipient.toString() !== actor.id) {
+      // Strict privacy: Only the recipient can mark their own private notification as read
+      if (notification.recipient.toString() !== actor.id) {
         return {
           success: false,
           statusCode: 403,
@@ -316,110 +404,96 @@ export class NotificationService {
    */
   async getActiveAdminIds(excludeUserId?: string): Promise<string[]> {
     try {
-      if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-        const admins = await User.find({ role: 'ADMIN', isActive: true }).select('_id');
-        const ids = (admins || [])
-          .map((a: any) => (a._id ? a._id.toString() : a.id ? a.id.toString() : ''))
-          .filter((id: string) => Boolean(id) && (!excludeUserId || id !== excludeUserId));
-        return ids;
-      }
+      const admins = await getActiveAdminRecipients(excludeUserId);
+      return admins.map((a) => a.id);
     } catch (err: any) {
       console.error('[NotificationService] Error fetching active admin IDs:', sanitizeErrorMessage(err));
+      return [];
     }
-    return [];
   }
 
   private formatActorRoleLabel(role?: string): string {
     if (role === 'SALES') return 'Sales Agent';
     if (role === 'TEAM_LEADER') return 'Team Leader';
     if (role === 'MANAGER') return 'Manager';
-    return 'Admin';
-  }
-
-  /**
-   * Walks upward from a starting user/supervisor ID up to 2 levels (Sales -> TL -> Manager)
-   * and returns active supervisor IDs + roles for hierarchical alerting.
-   */
-  private async resolveUpwardSupervisors(
-    startSupervisorId: string | null | undefined,
-    excludeIds: Set<string> = new Set()
-  ): Promise<Array<{ id: string; role: string }>> {
-    const results: Array<{ id: string; role: string }> = [];
-    const seen = new Set<string>(excludeIds);
-    let cursor = startSupervisorId ? startSupervisorId.toString() : null;
-    let hops = 0;
-
-    while (cursor && hops < 2) {
-      if (seen.has(cursor)) break;
-      seen.add(cursor);
-      try {
-        const sup = await User.findById(cursor).select('_id role isActive managerId');
-        if (!sup || sup.isActive === false) break;
-        if (sup.role === 'TEAM_LEADER' || sup.role === 'MANAGER' || sup.role === 'ADMIN') {
-          results.push({ id: sup._id.toString(), role: sup.role });
-        }
-        cursor = sup.managerId ? (sup.managerId._id || sup.managerId).toString() : null;
-      } catch {
-        break;
-      }
-      hops++;
-    }
-    return results;
+    if (role === 'ADMIN') return 'Admin';
+    return 'System';
   }
 
   /**
    * Resolves supervisor + Admin notification recipients following the reporting hierarchy:
-   * - SALES -> assigned active TEAM_LEADER/MANAGER -> parent active MANAGER + all active ADMIN users
-   * - TEAM_LEADER -> parent active MANAGER + all active ADMIN users
-   * - MANAGER -> all active ADMIN users
-   * - ADMIN -> other active ADMIN users (optional)
+   * - SALES       -> Acting Sales Agent + TL + Manager + Active Admins
+   * - TEAM_LEADER -> Acting TL + Manager + Active Admins
+   * - MANAGER     -> Acting Manager + Active Admins
+   * - ADMIN       -> Active Admins only
+   *
+   * Never excludes the acting employee when eligible and active.
    */
   private async resolveHierarchicalRecipients(
     actor: { id: string; role: string },
-    enquiry?: { managerId?: any; [key: string]: any } | null,
-    includeAdminsOnAdminActor = true
+    enquiry?: { managerId?: any; assignedTo?: any; [key: string]: any } | null,
+    _includeAdminsOnAdminActor = true
   ): Promise<string[]> {
-    const recipientIds = new Set<string>();
-    if (!(mongoose.connection.readyState === 1 || (User as any)._isMocked)) {
-      return [];
+    const resolved = await resolveActorAndSubjectRecipients({
+      actor,
+      enquiry,
+      subjectUserId: enquiry?.assignedTo,
+      includeActorHierarchy: true,
+      includeActiveAdmins: true
+    });
+    return resolved.map((r) => r.id);
+  }
+
+  /**
+   * Resolves normalized recipient records (with roles for role-aware route construction).
+   */
+  private async resolveEventRecipients(
+    options: ResolveHierarchyRecipientsInput
+  ): Promise<ResolvedNotificationRecipient[]> {
+    return resolveActorAndSubjectRecipients(options);
+  }
+
+  /**
+   * Builds a role-appropriate notification route via the centralized route builder utility.
+   */
+  private resolveRecipientLink(
+    recipientRole: string | null | undefined,
+    kind: NotificationRouteKind,
+    leadId?: unknown,
+    query?: Record<string, string | number | null | undefined>
+  ): string {
+    return buildNotificationRoute({
+      role: recipientRole,
+      kind,
+      leadId,
+      query
+    });
+  }
+
+  /**
+   * Dispatches isolated notification writes per resolved recipient so one failure
+   * never blocks delivery to any other recipient in the hierarchy.
+   */
+  private async dispatchToResolvedRecipients(
+    recipients: ResolvedNotificationRecipient[],
+    buildPayload: (recipient: ResolvedNotificationRecipient) => CreateNotificationInput | null
+  ): Promise<void> {
+    if (!recipients || recipients.length === 0) return;
+
+    const payloads: CreateNotificationInput[] = [];
+    for (const recipient of recipients) {
+      const built = buildPayload(recipient);
+      if (built) payloads.push(built);
     }
 
-    if (actor.role === 'SALES' || actor.role === 'TEAM_LEADER') {
-      try {
-        const actorUser = await User.findById(actor.id).select('_id managerId isActive');
-        const supIdStr = actorUser?.managerId
-          ? (actorUser.managerId._id || actorUser.managerId).toString()
-          : enquiry?.managerId
-          ? (enquiry.managerId._id || enquiry.managerId).toString()
-          : null;
-        if (supIdStr && supIdStr !== actor.id) {
-          const supervisors = await this.resolveUpwardSupervisors(supIdStr, new Set([actor.id]));
-          for (const sup of supervisors) {
-            if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-              recipientIds.add(sup.id);
-            }
-          }
-        }
-      } catch {
-        // Ignore lookup error in limited test stubs
-      }
-      const activeAdminIds = await this.getActiveAdminIds();
-      for (const admId of activeAdminIds) recipientIds.add(admId);
-    } else if (actor.role === 'MANAGER') {
-      const activeAdminIds = await this.getActiveAdminIds();
-      for (const admId of activeAdminIds) recipientIds.add(admId);
-    } else if (includeAdminsOnAdminActor) {
-      const activeAdminIds = await this.getActiveAdminIds(actor.id);
-      for (const admId of activeAdminIds) recipientIds.add(admId);
-    }
-
-    recipientIds.delete(actor.id);
-    return Array.from(recipientIds);
+    if (payloads.length === 0) return;
+    await Promise.allSettled(payloads.map((item) => this.createNotification(item)));
   }
 
   /**
    * Centralized global CRM event dispatcher for all approved CRM lifecycle events.
-   * Isolates notification dispatch so that notification failures never abort or roll back core CRM transactions.
+   * Uses the centralized hierarchical recipient resolver and role-aware route builder,
+   * while isolating errors so notification failures never abort core CRM transactions.
    */
   async dispatchCrmEvent(event: CrmNotificationEvent): Promise<void> {
     try {
@@ -430,74 +504,188 @@ export class NotificationService {
       const customerName = enquiry?.name || payload.customerName || 'Lead';
       const projectName = enquiry?.projectName || payload.projectName || 'General';
       const stage = enquiry?.currentStage || payload.currentStage || 'FOLLOW_UP';
+      const actorIdStr = extractHierarchyUserId(actor?.id) || null;
+      const actorName = actor?.name || 'System';
+      const actorRoleLabel = this.formatActorRoleLabel(actor?.role);
 
       switch (eventType) {
+        case 'NEW_LEAD_CREATED': {
+          const {
+            assignedToId,
+            assigneeName,
+            isRoundRobinAssignment = false,
+            metadata = {}
+          } = payload;
+          const cleanAssigneeId = extractHierarchyUserId(assignedToId ?? enquiry?.assignedTo);
+          const cleanProjectName = enquiry?.projectName || payload.projectName || '';
+          const projectStr = cleanProjectName ? ` for property "${cleanProjectName}"` : '';
+          const creationDate = enquiry?.createdAt
+            ? new Date(enquiry.createdAt).toISOString()
+            : new Date().toISOString();
+
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: cleanAssigneeId,
+            includeActorHierarchy: true,
+            includeSubjectHierarchy: Boolean(cleanAssigneeId),
+            includeActiveAdmins: true
+          });
+
+          const isSalesSelfCreated = actor?.role === 'SALES' && (!cleanAssigneeId || cleanAssigneeId === actorIdStr);
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => {
+            const isAssignee = Boolean(cleanAssigneeId && recipient.id === cleanAssigneeId);
+            const link = this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId);
+
+            if (isAssignee) {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName:
+                  actor?.name || (isRoundRobinAssignment ? 'System / Round Robin' : 'Management'),
+                type: 'NEW_LEAD_ASSIGNED',
+                title: `New Lead Assigned: ${customerName}`,
+                message: `A new enquiry for "${customerName}" has been assigned to you.`,
+                relatedEnquiryId: enquiryId,
+                relatedCustomerName: customerName,
+                relatedStage: stage,
+                link,
+                idempotencyKey: `lead_assigned_${enquiryId}_${recipient.id}_initial`,
+                metadata
+              };
+            }
+
+            if (isSalesSelfCreated) {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actorName,
+                type: 'NEW_LEAD_ASSIGNED',
+                title: 'New Lead Created',
+                message: `${actorRoleLabel} ${actorName} created a new lead "${customerName}"${projectStr}.`,
+                relatedEnquiryId: enquiryId,
+                relatedCustomerName: customerName,
+                relatedStage: stage,
+                link,
+                idempotencyKey: `lead_created_admin_${enquiryId}_${recipient.id}`,
+                metadata: {
+                  ...metadata,
+                  leadId: enquiryId,
+                  customerName,
+                  projectName: cleanProjectName || 'N/A',
+                  salesAgentId: actorIdStr,
+                  salesAgentName: actorName,
+                  creationDate,
+                  createdAt: creationDate,
+                  createdBy: actorName,
+                  createdByRole: actor?.role || 'SALES',
+                  eventType: 'NEW_LEAD_CREATED'
+                }
+              };
+            }
+
+            return {
+              recipient: recipient.id,
+              sender: actorIdStr,
+              senderName: actorName,
+              type: 'NEW_LEAD_ASSIGNED',
+              title: `New Lead Assigned: ${customerName}`,
+              message: `New lead "${customerName}"${projectStr} was assigned to ${assigneeName || 'assignee'}${isRoundRobinAssignment ? ' via Round Robin' : ''}${actorIdStr ? ` by ${actorName} (${actorRoleLabel})` : ''}.`,
+              relatedEnquiryId: enquiryId,
+              relatedCustomerName: customerName,
+              relatedStage: stage,
+              link,
+              idempotencyKey: `lead_created_admin_${enquiryId}_${recipient.id}`,
+              metadata: {
+                ...metadata,
+                leadId: enquiryId,
+                customerName,
+                projectName: cleanProjectName || 'N/A',
+                creationDate,
+                createdAt: creationDate,
+                createdBy: actorName,
+                createdByRole: actor?.role || 'SYSTEM',
+                eventType: 'NEW_LEAD_CREATED'
+              }
+            };
+          });
+          break;
+        }
+
         case 'LEAD_REASSIGNED': {
           const {
             isReassignment,
             isSameAgent,
             assigneeId,
             assigneeName,
-            assigneeRole,
             previousAssigneeName,
             assignmentVersion = (enquiry as any).__v ?? (enquiry.updatedAt ? new Date(enquiry.updatedAt).getTime() : 0),
             metadata = {}
           } = payload;
 
-          const notificationsToDispatch: CreateNotificationInput[] = [];
+          if (isSameAgent) break;
+          const cleanAssigneeId = extractHierarchyUserId(assigneeId ?? enquiry?.assignedTo);
+          if (!cleanAssigneeId) break;
 
-          // 1. Assignee notification (Strict Rule: ONLY Sales Agents receive lead assignment notifications, not if same agent)
-          if (assigneeRole === 'SALES' && !isSameAgent && assigneeId) {
-            const notifType = isReassignment ? 'LEAD_REASSIGNED' : 'LEAD_ASSIGNED';
-            const notifTitle = isReassignment ? `Lead Reassigned: ${customerName}` : `Lead Assigned: ${customerName}`;
-            const notifMsg = isReassignment
-              ? `Lead "${customerName}" has been reassigned to you${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`
-              : `Lead "${customerName}" has been assigned to you.`;
+          // Resolve full hierarchy for the new assignee (Sales/TL/Manager) + acting user + active Admins
+          // Previous assignee is intentionally NOT passed here so unrelated previous agents remain excluded.
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: cleanAssigneeId,
+            includeActorHierarchy: true,
+            includeSubjectHierarchy: true,
+            includeActiveAdmins: true
+          });
 
-            notificationsToDispatch.push({
-              recipient: assigneeId,
-              sender: actor?.id || null,
-              senderName: actor?.name || 'Management',
-              type: notifType,
-              title: notifTitle,
-              message: notifMsg,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: stage,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `lead_assigned_${enquiryId}_${assigneeId}_${assignmentVersion}`,
-              metadata
-            });
-          }
+          const notifType: NotificationType = isReassignment ? 'LEAD_REASSIGNED' : 'LEAD_ASSIGNED';
 
-          // 2. Manager / Team Leader assignment/reassignment -> Admins receive alert
-          if (isReassignment && !isSameAgent && (actor?.role === 'MANAGER' || actor?.role === 'TEAM_LEADER')) {
-            const activeAdminIds = await this.getActiveAdminIds();
-            for (const admId of activeAdminIds) {
-              notificationsToDispatch.push({
-                recipient: admId,
-                sender: actor.id,
-                senderName: actor.name,
-                type: 'LEAD_REASSIGNED',
-                title: `Lead Reassigned: ${customerName}`,
-                message: `${this.formatActorRoleLabel(actor.role)} ${actor.name} reassigned lead "${customerName}" to ${assigneeName || 'Agent'}${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`,
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => {
+            const isTargetAssignee = recipient.id === cleanAssigneeId;
+            const link = this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId);
+
+            if (isTargetAssignee) {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actor?.name || 'Management',
+                type: notifType,
+                title: isReassignment ? `Lead Reassigned: ${customerName}` : `Lead Assigned: ${customerName}`,
+                message: isReassignment
+                  ? `Lead "${customerName}" has been reassigned to you${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`
+                  : `Lead "${customerName}" has been assigned to you.`,
                 relatedEnquiryId: enquiryId,
                 relatedCustomerName: customerName,
                 relatedStage: stage,
-                link: `/sales/leads/${enquiryId}/workflow`,
-                idempotencyKey: `lead_reassigned_admin_${enquiryId}_${admId}_${assignmentVersion}`,
-                metadata: {
-                  ...metadata,
-                  eventType: 'LEAD_REASSIGNED',
-                  actorName: actor.name,
-                  actorRole: actor.role,
-                  timestamp: new Date().toISOString()
-                }
-              });
+                link,
+                idempotencyKey: `lead_assigned_${enquiryId}_${recipient.id}_${assignmentVersion}`,
+                metadata
+              };
             }
-          }
 
-          await Promise.allSettled(notificationsToDispatch.map((n) => this.createNotification(n)));
+            const keyPrefix = recipient.role === 'ADMIN' ? 'lead_reassigned_admin' : 'lead_reassigned_sup';
+            return {
+              recipient: recipient.id,
+              sender: actorIdStr,
+              senderName: actorName,
+              type: notifType,
+              title: isReassignment ? `Lead Reassigned: ${customerName}` : `Lead Assigned: ${customerName}`,
+              message: `${actorRoleLabel} ${actorName} ${isReassignment ? 'reassigned' : 'assigned'} lead "${customerName}" to ${assigneeName || 'Assignee'}${previousAssigneeName ? ` from ${previousAssigneeName}` : ''}.`,
+              relatedEnquiryId: enquiryId,
+              relatedCustomerName: customerName,
+              relatedStage: stage,
+              link,
+              idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}_${assignmentVersion}`,
+              metadata: {
+                ...metadata,
+                eventType: isReassignment ? 'LEAD_REASSIGNED' : 'LEAD_ASSIGNED',
+                actorName,
+                actorRole: actor?.role || 'SYSTEM',
+                timestamp: new Date().toISOString()
+              }
+            };
+          });
           break;
         }
 
@@ -510,986 +698,650 @@ export class NotificationService {
           } = payload;
 
           const reasonStr = reason ? ` Reason: ${reason}` : '';
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
-          const promises = activeAdminIds.map((admId) =>
-            this.createNotification({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'WORKFLOW_UPDATE',
-              title: `Lead Status Updated: ${customerName}`,
-              message: `${actor.name} (${actor.role}) updated "${customerName}" status from ${currentStatus} to ${newStatus}.${reasonStr}`,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || newStatus,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `lead_status_${enquiryId}_${admId}_${currentStatus}_to_${newStatus}_${statusVersion}`,
-              metadata: {
-                leadId: enquiryId,
-                customerName,
-                projectName: enquiry.projectName || 'N/A',
-                eventType: 'STATUS_CHANGED',
-                previousStatus: currentStatus,
-                newStatus,
-                actorName: actor.name,
-                actorRole: actor.role,
-                reason: reason || undefined,
-                timestamp: new Date().toISOString()
-              }
-            })
-          );
-
-          await Promise.allSettled(promises);
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'WORKFLOW_UPDATE',
+            title: `Lead Status Updated: ${customerName}`,
+            message: `${actorName} (${actor?.role || 'USER'}) updated "${customerName}" status from ${currentStatus} to ${newStatus}.${reasonStr}`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || newStatus,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `lead_status_${enquiryId}_${recipient.id}_${currentStatus}_to_${newStatus}_${statusVersion}`,
+            metadata: {
+              leadId: enquiryId,
+              customerName,
+              projectName: enquiry.projectName || 'N/A',
+              eventType: 'STATUS_CHANGED',
+              previousStatus: currentStatus,
+              newStatus,
+              actorName,
+              actorRole: actor?.role,
+              reason: reason || undefined,
+              timestamp: new Date().toISOString()
+            }
+          }));
           break;
         }
 
         case 'STAGE_ADVANCED': {
           const stageVersion = (enquiry as any).__v ?? (enquiry.updatedAt ? new Date(enquiry.updatedAt).getTime() : 0);
-          const projectName = enquiry.projectName?.trim() || 'N/A';
-          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
+          const cleanProjectName = enquiry.projectName?.trim() || 'N/A';
 
           const title = 'Stage Advanced';
-          const message = `Lead "${customerName}" advanced to stage ${enquiry.currentStage}. Performed by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.`;
+          const message = `Lead "${customerName}" advanced to stage ${enquiry.currentStage}. Performed by ${actorName} (${actorRoleLabel}). Property: ${cleanProjectName}.`;
 
           const stageMeta = {
             leadId: enquiryId,
             customerName,
-            projectName,
+            projectName: cleanProjectName,
             eventType: 'STAGE_ADVANCED',
             currentStage: enquiry.currentStage,
             stage: enquiry.currentStage,
-            actorName: actor.name,
-            actorRole: schedulerRoleLabel,
+            actorName,
+            actorRole: actorRoleLabel,
             timestamp: new Date().toISOString()
           };
 
-          const notifications: CreateNotificationInput[] = [];
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'WORKFLOW_UPDATE',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || null,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `advance_${enquiryId}_${enquiry.assignedTo.toString()}_${enquiry.currentStage}_${stageVersion}`,
-              metadata: stageMeta
-            });
-          }
-
-          // Responsible Manager (if exists, active, and not already recipient or actor)
-          let assignedUser: any = null;
-          if (enquiry.assignedTo) {
-            const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-            assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-          }
-          let teamMgrIdStr: string | null = null;
-          if (assignedUser?.managerId) {
-            teamMgrIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-          } else if (enquiry.managerId) {
-            teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-          }
-          if (teamMgrIdStr && teamMgrIdStr !== enquiry.assignedTo?.toString() && teamMgrIdStr !== actor.id) {
-            const supervisors = await this.resolveUpwardSupervisors(
-              teamMgrIdStr,
-              new Set([actor.id, enquiry.assignedTo?.toString() || ''])
-            );
-            for (const sup of supervisors) {
-              if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-                notifications.push({
-                  recipient: sup.id,
-                  sender: actor.id,
-                  senderName: actor.name,
-                  type: 'WORKFLOW_UPDATE',
-                  title,
-                  message,
-                  relatedEnquiryId: enquiryId,
-                  relatedCustomerName: customerName,
-                  relatedStage: enquiry.currentStage || null,
-                  link: `/sales/leads/${enquiryId}/workflow`,
-                  idempotencyKey: `advance_mgr_${enquiryId}_${sup.id}_${enquiry.currentStage}_${stageVersion}`,
-                  metadata: stageMeta
-                });
-              }
-            }
-          }
-
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-          for (const admId of activeAdminIds) {
-            notifications.push({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'WORKFLOW_UPDATE',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || null,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `advance_admin_${enquiryId}_${admId}_${enquiry.currentStage}_${stageVersion}`,
-              metadata: stageMeta
-            });
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'WORKFLOW_UPDATE',
+            title,
+            message,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || null,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `advance_${enquiryId}_${recipient.id}_${enquiry.currentStage}_${stageVersion}`,
+            metadata: stageMeta
+          }));
           break;
         }
 
         case 'LEAD_QUALIFIED': {
           const { calculatedScore, priority, scoreLabel, notes } = payload;
           const qualifyVersion = (enquiry as any).__v ?? (enquiry.updatedAt ? new Date(enquiry.updatedAt).getTime() : 0);
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
 
-          const promises = activeAdminIds.map((admId) =>
-            this.createNotification({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'WORKFLOW_UPDATE',
-              title: `Lead Qualified: ${customerName}`,
-              message: `${actor.name} (${actor.role}) qualified lead "${customerName}" (Score: ${calculatedScore}/100, Priority: ${priority}).`,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || 'QUALIFIED',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `qualify_admin_${enquiryId}_${admId}_${qualifyVersion}`,
-              metadata: {
-                leadId: enquiryId,
-                customerName,
-                projectName: enquiry.projectName || 'N/A',
-                eventType: 'LEAD_QUALIFIED',
-                calculatedScore,
-                scoreLabel,
-                priority,
-                actorName: actor.name,
-                actorRole: actor.role,
-                notes: notes || undefined,
-                timestamp: new Date().toISOString()
-              }
-            })
-          );
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
-          await Promise.allSettled(promises);
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'WORKFLOW_UPDATE',
+            title: `Lead Qualified: ${customerName}`,
+            message: `${actorName} (${actor?.role || 'USER'}) qualified lead "${customerName}" (Score: ${calculatedScore}/100, Priority: ${priority}).`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || 'QUALIFIED',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `qualify_${enquiryId}_${recipient.id}_${qualifyVersion}`,
+            metadata: {
+              leadId: enquiryId,
+              customerName,
+              projectName: enquiry.projectName || 'N/A',
+              eventType: 'LEAD_QUALIFIED',
+              calculatedScore,
+              scoreLabel,
+              priority,
+              actorName,
+              actorRole: actor?.role,
+              notes: notes || undefined,
+              timestamp: new Date().toISOString()
+            }
+          }));
           break;
         }
 
         case 'REMARK_ADDED': {
           const { snippet, activityId } = payload;
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
-          const promises = activeAdminIds.map((admId) =>
-            this.createNotification({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'NEW_ACTIVITY',
-              title: `Remark Added: ${customerName}`,
-              message: `${actor.name} (${actor.role}) added a remark on lead "${customerName}": "${snippet}"`,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || null,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `remark_admin_${enquiryId}_${admId}_${activityId}`,
-              metadata: {
-                leadId: enquiryId,
-                customerName,
-                projectName: enquiry.projectName || 'N/A',
-                eventType: 'REMARK_ADDED',
-                remarkSummary: snippet,
-                actorName: actor.name,
-                actorRole: actor.role,
-                timestamp: new Date().toISOString()
-              }
-            })
-          );
-
-          await Promise.allSettled(promises);
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'NEW_ACTIVITY',
+            title: `Remark Added: ${customerName}`,
+            message: `${actorName} (${actor?.role || 'USER'}) added a remark on lead "${customerName}": "${snippet}"`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || null,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `remark_${enquiryId}_${recipient.id}_${activityId}`,
+            metadata: {
+              leadId: enquiryId,
+              customerName,
+              projectName: enquiry.projectName || 'N/A',
+              eventType: 'REMARK_ADDED',
+              remarkSummary: snippet,
+              actorName,
+              actorRole: actor?.role,
+              timestamp: new Date().toISOString()
+            }
+          }));
           break;
         }
 
         case 'FOLLOW_UP_CREATED': {
           const { purpose, followUpDate, followUpTime, nextFollowUpDate, nextFollowUpTime, outcome, followUpId } = payload;
           const targetDate = nextFollowUpDate || followUpDate;
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
-          const promises = activeAdminIds.map((admId) =>
-            this.createNotification({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'NEW_FOLLOW_UP',
-              title: `New Follow-up Scheduled: ${customerName}`,
-              message: `${actor.name} (${actor.role}) scheduled a follow-up for "${customerName}" (${purpose}) on ${targetDate}.`,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || null,
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `followup_admin_${enquiryId}_${admId}_${followUpId}`,
-              metadata: {
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'NEW_FOLLOW_UP',
+            title: `New Follow-up Scheduled: ${customerName}`,
+            message: `${actorName} (${actor?.role || 'USER'}) scheduled a follow-up for "${customerName}" (${purpose}) on ${targetDate}.`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || null,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `followup_${enquiryId}_${recipient.id}_${followUpId}`,
+            metadata: {
+              leadId: enquiryId,
+              customerName,
+              projectName: enquiry.projectName || 'N/A',
+              eventType: 'NEW_FOLLOW_UP',
+              purpose,
+              followUpDate,
+              followUpTime,
+              nextFollowUpDate,
+              nextFollowUpTime,
+              outcome,
+              actorName,
+              actorRole: actor?.role,
+              timestamp: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'NEXT_FOLLOW_UP_SCHEDULED': {
+          const {
+            followUpId = enquiryId,
+            purpose = 'CALL',
+            nextFollowUpDate,
+            nextFollowUpTime,
+            outcomeLabel,
+            previousStage,
+            currentStage,
+            notes
+          } = payload;
+
+          if (
+            !nextFollowUpDate ||
+            !String(nextFollowUpDate).trim() ||
+            !nextFollowUpTime ||
+            !String(nextFollowUpTime).trim()
+          ) {
+            break;
+          }
+
+          const cleanProjectName = enquiry?.projectName?.trim() || 'N/A';
+          const displayDate = formatFollowUpDate(nextFollowUpDate);
+          const displayTime = formatFollowUpTime(nextFollowUpTime);
+
+          const title = 'Next Follow-up Scheduled';
+          const outcomePart = outcomeLabel ? ` Outcome: ${outcomeLabel}.` : '';
+          const stagePart = currentStage || previousStage ? ` Stage: ${currentStage || previousStage}.` : '';
+          const remarkPart = notes ? ` Remark: "${String(notes).trim().slice(0, 120)}".` : '';
+          const message = `A next follow-up has been scheduled for ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actorName} (${actorRoleLabel}). Property: ${cleanProjectName}.${outcomePart}${stagePart}${remarkPart}`;
+
+          // Actionable follow-up schedule on an assigned lead coordinates with assignee hierarchy + Admins;
+          // unassigned lead notifications resolve strictly to Active Admins.
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo,
+            includeSubjectHierarchy: Boolean(extractHierarchyUserId(enquiry?.assignedTo))
+          });
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'NEW_FOLLOW_UP',
+            title,
+            message,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: 'FOLLOW_UP',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `next_followup_${enquiryId}_${recipient.id}_${followUpId}`,
+            metadata: {
+              leadId: enquiryId,
+              customerName,
+              projectName: cleanProjectName,
+              nextFollowUpDate: displayDate,
+              nextFollowUpTime: displayTime,
+              purpose,
+              outcomeLabel: outcomeLabel || undefined,
+              previousStage: previousStage || undefined,
+              currentStage: currentStage || undefined,
+              remarks: notes || undefined,
+              scheduledBy: actorName,
+              scheduledByRole: actorRoleLabel,
+              stage: currentStage || 'FOLLOW_UP',
+              notificationCreatedAt: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'MEETING_SCHEDULED':
+        case 'SITE_VISIT_SCHEDULED': {
+          const isSiteVisit = eventType === 'SITE_VISIT_SCHEDULED';
+          const { date = '', time = '', meetingMgrId, visitMgrId, project, proj } = payload;
+          const cleanProjectName =
+            (isSiteVisit ? proj : project) || enquiry.projectName?.trim() || (isSiteVisit ? 'Site' : 'N/A');
+          const displayDate = formatFollowUpDate(date) || date;
+          const displayTime = formatFollowUpTime(time) || time;
+          const targetMgrId = isSiteVisit ? visitMgrId : meetingMgrId;
+          const relatedStage = isSiteVisit ? 'SITE_VISIT_PLAN' : 'MEETING_PLAN';
+
+          const title = isSiteVisit ? 'Site Visit Scheduled' : 'Meeting Scheduled';
+          const message = isSiteVisit
+            ? `A site visit has been scheduled for ${customerName} at ${cleanProjectName} on ${displayDate} at ${displayTime}. Scheduled by ${actorName} (${actorRoleLabel}).`
+            : `A meeting has been scheduled with ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actorName} (${actorRoleLabel}). Property: ${cleanProjectName}.`;
+
+          const eventMeta = isSiteVisit
+            ? {
                 leadId: enquiryId,
                 customerName,
-                projectName: enquiry.projectName || 'N/A',
-                eventType: 'NEW_FOLLOW_UP',
-                purpose,
-                followUpDate,
-                followUpTime,
-                nextFollowUpDate,
-                nextFollowUpTime,
-                outcome,
-                actorName: actor.name,
-                actorRole: actor.role,
+                projectName: cleanProjectName,
+                eventType: 'SITE_VISIT_SCHEDULED',
+                siteVisitDate: date,
+                siteVisitTime: time,
+                displaySiteVisitDate: displayDate,
+                displaySiteVisitTime: displayTime,
+                scheduledBy: actorName,
+                scheduledByRole: actorRoleLabel,
+                stage: relatedStage,
                 timestamp: new Date().toISOString()
               }
-            })
-          );
+            : {
+                leadId: enquiryId,
+                customerName,
+                projectName: cleanProjectName,
+                eventType: 'MEETING_SCHEDULED',
+                meetingDate: date,
+                meetingTime: time,
+                displayMeetingDate: displayDate,
+                displayMeetingTime: displayTime,
+                scheduledBy: actorName,
+                scheduledByRole: actorRoleLabel,
+                stage: relatedStage,
+                timestamp: new Date().toISOString()
+              };
 
-          await Promise.allSettled(promises);
+          // Client meetings and site visits require operational coordination with assigned owner hierarchy
+          // and any explicitly designated attending manager.
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo,
+            additionalUserIds: targetMgrId ? [targetMgrId] : [],
+            includeSubjectHierarchy: Boolean(extractHierarchyUserId(enquiry?.assignedTo))
+          });
+          const keyPrefix = isSiteVisit ? 'sitevisit' : 'meeting';
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: eventType,
+            title,
+            message,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}_${date}_${time}`,
+            metadata: eventMeta
+          }));
           break;
         }
 
-        case 'MEETING_SCHEDULED': {
-          const { date = '', time = '', meetingMgrId, project } = payload;
-          const projectName = project || enquiry.projectName?.trim() || 'N/A';
-          const displayDate = formatFollowUpDate(date) || date;
-          const displayTime = formatFollowUpTime(time) || time;
-          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
-
-          const title = 'Meeting Scheduled';
-          const message = `A meeting has been scheduled with ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.`;
-
-          const meetingMeta = {
-            leadId: enquiryId,
-            customerName,
-            projectName,
-            eventType: 'MEETING_SCHEDULED',
-            meetingDate: date,
-            meetingTime: time,
-            displayMeetingDate: displayDate,
-            displayMeetingTime: displayTime,
-            scheduledBy: actor.name,
-            scheduledByRole: schedulerRoleLabel,
-            stage: 'MEETING_PLAN',
-            timestamp: new Date().toISOString()
-          };
-
-          const notifications: CreateNotificationInput[] = [];
-
-          // 1. Assigned Sales Agent
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_${enquiryId}_${enquiry.assignedTo.toString()}_${date}_${time}`,
-              metadata: meetingMeta
-            });
-          }
-
-          // 2. Meeting Manager (if specified and different) OR responsible team Manager
-          let managerIdToNotify: string | null = null;
-          if (meetingMgrId) {
-            const mMgr = await User.findById(meetingMgrId).select('_id role isActive');
-            if (mMgr && mMgr.isActive) {
-              managerIdToNotify = mMgr._id.toString();
-            }
-          }
-          if (!managerIdToNotify) {
-            let assignedUser: any = null;
-            if (enquiry.assignedTo) {
-              const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-              assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-            }
-            let teamMgrIdStr: string | null = null;
-            if (assignedUser?.managerId) {
-              teamMgrIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-            } else if (enquiry.managerId) {
-              teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-            }
-            if (teamMgrIdStr) {
-              const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (
-                teamMgr &&
-                (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER' || teamMgr.role === 'ADMIN') &&
-                teamMgr.isActive
-              ) {
-                managerIdToNotify = teamMgr._id.toString();
-              }
-            }
-          }
-
-          // 3. Active Admins
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-          const activeAdminSet = new Set(activeAdminIds);
-
-          if (
-            managerIdToNotify &&
-            managerIdToNotify !== enquiry.assignedTo?.toString() &&
-            !activeAdminSet.has(managerIdToNotify)
-          ) {
-            notifications.push({
-              recipient: managerIdToNotify,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_mgr_${enquiryId}_${managerIdToNotify}_${date}_${time}`,
-              metadata: meetingMeta
-            });
-          }
-
-          for (const admId of activeAdminIds) {
-            notifications.push({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_admin_${enquiryId}_${admId}_${date}_${time}`,
-              metadata: meetingMeta
-            });
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
-          break;
-        }
-
-        case 'SITE_VISIT_SCHEDULED': {
-          const { date = '', time = '', proj, visitMgrId } = payload;
-          const projectName = proj || enquiry.projectName?.trim() || 'Site';
-          const displayDate = formatFollowUpDate(date) || date;
-          const displayTime = formatFollowUpTime(time) || time;
-          const schedulerRoleLabel = this.formatActorRoleLabel(actor.role);
-
-          const title = 'Site Visit Scheduled';
-          const message = `A site visit has been scheduled for ${customerName} at ${projectName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}).`;
-
-          const visitMeta = {
-            leadId: enquiryId,
-            customerName,
-            projectName,
-            eventType: 'SITE_VISIT_SCHEDULED',
-            siteVisitDate: date,
-            siteVisitTime: time,
-            displaySiteVisitDate: displayDate,
-            displaySiteVisitTime: displayTime,
-            scheduledBy: actor.name,
-            scheduledByRole: schedulerRoleLabel,
-            stage: 'SITE_VISIT_PLAN',
-            timestamp: new Date().toISOString()
-          };
-
-          const notifications: CreateNotificationInput[] = [];
-
-          // 1. Assigned Sales Agent
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_${enquiryId}_${enquiry.assignedTo.toString()}_${date}_${time}`,
-              metadata: visitMeta
-            });
-          }
-
-          // 2. Site Visit Manager (if specified and different) OR responsible team Manager
-          let managerIdToNotify: string | null = null;
-          if (visitMgrId) {
-            const vMgr = await User.findById(visitMgrId).select('_id role isActive');
-            if (vMgr && vMgr.isActive) {
-              managerIdToNotify = vMgr._id.toString();
-            }
-          }
-          if (!managerIdToNotify) {
-            let assignedUser: any = null;
-            if (enquiry.assignedTo) {
-              const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-              assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-            }
-            let teamMgrIdStr: string | null = null;
-            if (assignedUser?.managerId) {
-              teamMgrIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-            } else if (enquiry.managerId) {
-              teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-            }
-            if (teamMgrIdStr) {
-              const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (
-                teamMgr &&
-                (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER' || teamMgr.role === 'ADMIN') &&
-                teamMgr.isActive
-              ) {
-                managerIdToNotify = teamMgr._id.toString();
-              }
-            }
-          }
-
-          // 3. Active Admins
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-          const activeAdminSet = new Set(activeAdminIds);
-
-          if (
-            managerIdToNotify &&
-            managerIdToNotify !== enquiry.assignedTo?.toString() &&
-            !activeAdminSet.has(managerIdToNotify)
-          ) {
-            notifications.push({
-              recipient: managerIdToNotify,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_mgr_${enquiryId}_${managerIdToNotify}_${date}_${time}`,
-              metadata: visitMeta
-            });
-          }
-
-          for (const admId of activeAdminIds) {
-            notifications.push({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_SCHEDULED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_admin_${enquiryId}_${admId}_${date}_${time}`,
-              metadata: visitMeta
-            });
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
-          break;
-        }
-
-        case 'MEETING_CANCELLED': {
-          const { date = '', time = '', meetingMgrId, project, cancellationReason = 'Not specified' } = payload;
-          const projectName = project || enquiry.projectName?.trim() || 'N/A';
-          const displayDate = formatFollowUpDate(date) || date;
-          const displayTime = formatFollowUpTime(time) || time;
-          const cancellerRoleLabel = this.formatActorRoleLabel(actor.role);
-
-          const title = 'Meeting Cancelled';
-          const scheduleText = displayDate ? ` on ${displayDate}${displayTime ? ` at ${displayTime}` : ''}` : '';
-          const message = `The meeting scheduled with ${customerName}${scheduleText} has been cancelled by ${actor.name} (${cancellerRoleLabel}). Reason: ${cancellationReason}`;
-
-          const cancelledVersion = Date.now();
-          const cancelMeta = {
-            leadId: enquiryId,
-            customerName,
-            projectName,
-            eventType: 'MEETING_CANCELLED',
-            meetingDate: date,
-            meetingTime: time,
-            displayMeetingDate: displayDate,
-            displayMeetingTime: displayTime,
-            cancellationReason,
-            cancelledBy: actor.name,
-            cancelledByRole: cancellerRoleLabel,
-            stage: 'MEETING_PLAN',
-            timestamp: new Date().toISOString()
-          };
-
-          const notifications: CreateNotificationInput[] = [];
-
-          // 1. Assigned Sales Agent
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_cancel_${enquiryId}_${enquiry.assignedTo.toString()}_${date}_${time}_${cancelledVersion}`,
-              metadata: cancelMeta
-            });
-          }
-
-          // 2. Meeting Manager (if specified and different) OR responsible team Manager
-          let managerIdToNotify: string | null = null;
-          if (meetingMgrId) {
-            const mMgr = await User.findById(meetingMgrId).select('_id role isActive');
-            if (mMgr && mMgr.isActive) {
-              managerIdToNotify = mMgr._id.toString();
-            }
-          }
-          if (!managerIdToNotify) {
-            let assignedUser: any = null;
-            if (enquiry.assignedTo) {
-              const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-              assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-            }
-            let teamMgrIdStr: string | null = null;
-            if (assignedUser?.managerId) {
-              teamMgrIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-            } else if (enquiry.managerId) {
-              teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-            }
-            if (teamMgrIdStr) {
-              const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER') && teamMgr.isActive) {
-                managerIdToNotify = teamMgr._id.toString();
-              }
-            }
-          }
-
-          if (managerIdToNotify && managerIdToNotify !== enquiry.assignedTo?.toString()) {
-            notifications.push({
-              recipient: managerIdToNotify,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_cancel_mgr_${enquiryId}_${managerIdToNotify}_${date}_${time}_${cancelledVersion}`,
-              metadata: cancelMeta
-            });
-          }
-
-          // 3. Active Admins
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-          for (const admId of activeAdminIds) {
-            notifications.push({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'MEETING_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'MEETING_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `meeting_cancel_admin_${enquiryId}_${admId}_${date}_${time}_${cancelledVersion}`,
-              metadata: cancelMeta
-            });
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
-          break;
-        }
-
+        case 'MEETING_CANCELLED':
         case 'SITE_VISIT_CANCELLED': {
-          const { date = '', time = '', proj, visitMgrId, cancellationReason = 'Not specified' } = payload;
-          const projectName = proj || enquiry.projectName?.trim() || 'Site';
+          const isSiteVisit = eventType === 'SITE_VISIT_CANCELLED';
+          const {
+            date = '',
+            time = '',
+            meetingMgrId,
+            visitMgrId,
+            project,
+            proj,
+            cancellationReason = 'Not specified'
+          } = payload;
+          const cleanProjectName =
+            (isSiteVisit ? proj : project) || enquiry.projectName?.trim() || (isSiteVisit ? 'Site' : 'N/A');
           const displayDate = formatFollowUpDate(date) || date;
           const displayTime = formatFollowUpTime(time) || time;
-          const cancellerRoleLabel = this.formatActorRoleLabel(actor.role);
+          const targetMgrId = isSiteVisit ? visitMgrId : meetingMgrId;
+          const relatedStage = isSiteVisit ? 'SITE_VISIT_PLAN' : 'MEETING_PLAN';
+          const cancelledVersion = payload.cancelledVersion || Date.now();
+          const scheduleText = displayDate
+            ? ` on ${displayDate}${displayTime ? ` at ${displayTime}` : ''}`
+            : '';
 
-          const title = 'Site Visit Cancelled';
-          const scheduleText = displayDate ? ` on ${displayDate}${displayTime ? ` at ${displayTime}` : ''}` : '';
-          const message = `The site visit scheduled for ${customerName} at ${projectName}${scheduleText} has been cancelled by ${actor.name} (${cancellerRoleLabel}). Reason: ${cancellationReason}`;
+          const title = isSiteVisit ? 'Site Visit Cancelled' : 'Meeting Cancelled';
+          const message = isSiteVisit
+            ? `The site visit scheduled for ${customerName} at ${cleanProjectName}${scheduleText} has been cancelled by ${actorName} (${actorRoleLabel}). Reason: ${cancellationReason}`
+            : `The meeting scheduled with ${customerName}${scheduleText} has been cancelled by ${actorName} (${actorRoleLabel}). Reason: ${cancellationReason}`;
 
-          const cancelledVersion = Date.now();
-          const visitCancelMeta = {
-            leadId: enquiryId,
-            customerName,
-            projectName,
-            eventType: 'SITE_VISIT_CANCELLED',
-            siteVisitDate: date,
-            siteVisitTime: time,
-            displaySiteVisitDate: displayDate,
-            displaySiteVisitTime: displayTime,
-            cancellationReason,
-            cancelledBy: actor.name,
-            cancelledByRole: cancellerRoleLabel,
-            stage: 'SITE_VISIT_PLAN',
-            timestamp: new Date().toISOString()
-          };
-
-          const notifications: CreateNotificationInput[] = [];
-
-          // 1. Assigned Sales Agent
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_cancel_${enquiryId}_${enquiry.assignedTo.toString()}_${date}_${time}_${cancelledVersion}`,
-              metadata: visitCancelMeta
-            });
-          }
-
-          // 2. Site Visit Manager (if specified and different) OR responsible team Manager
-          let managerIdToNotify: string | null = null;
-          if (visitMgrId) {
-            const vMgr = await User.findById(visitMgrId).select('_id role isActive');
-            if (vMgr && vMgr.isActive) {
-              managerIdToNotify = vMgr._id.toString();
-            }
-          }
-          if (!managerIdToNotify) {
-            let assignedUser: any = null;
-            if (enquiry.assignedTo) {
-              const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-              assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-            }
-            let teamMgrIdStr: string | null = null;
-            if (assignedUser?.managerId) {
-              teamMgrIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-            } else if (enquiry.managerId) {
-              teamMgrIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-            }
-            if (teamMgrIdStr) {
-              const teamMgr = await User.findById(teamMgrIdStr).select('_id role isActive');
-              if (teamMgr && (teamMgr.role === 'MANAGER' || teamMgr.role === 'TEAM_LEADER') && teamMgr.isActive) {
-                managerIdToNotify = teamMgr._id.toString();
+          const cancelMeta = isSiteVisit
+            ? {
+                leadId: enquiryId,
+                customerName,
+                projectName: cleanProjectName,
+                eventType: 'SITE_VISIT_CANCELLED',
+                siteVisitDate: date,
+                siteVisitTime: time,
+                displaySiteVisitDate: displayDate,
+                displaySiteVisitTime: displayTime,
+                cancellationReason,
+                cancelledBy: actorName,
+                cancelledByRole: actorRoleLabel,
+                stage: relatedStage,
+                timestamp: new Date().toISOString()
               }
-            }
-          }
+            : {
+                leadId: enquiryId,
+                customerName,
+                projectName: cleanProjectName,
+                eventType: 'MEETING_CANCELLED',
+                meetingDate: date,
+                meetingTime: time,
+                displayMeetingDate: displayDate,
+                displayMeetingTime: displayTime,
+                cancellationReason,
+                cancelledBy: actorName,
+                cancelledByRole: actorRoleLabel,
+                stage: relatedStage,
+                timestamp: new Date().toISOString()
+              };
 
-          if (managerIdToNotify && managerIdToNotify !== enquiry.assignedTo?.toString()) {
-            notifications.push({
-              recipient: managerIdToNotify,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_cancel_mgr_${enquiryId}_${managerIdToNotify}_${date}_${time}_${cancelledVersion}`,
-              metadata: visitCancelMeta
-            });
-          }
+          // Cancellations alert assigned owner hierarchy and attending manager cleanly.
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo,
+            additionalUserIds: targetMgrId ? [targetMgrId] : [],
+            includeSubjectHierarchy: Boolean(extractHierarchyUserId(enquiry?.assignedTo))
+          });
+          const keyPrefix = isSiteVisit ? 'sitevisit_cancel' : 'meeting_cancel';
 
-          // 3. Active Admins
-          const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-          for (const admId of activeAdminIds) {
-            notifications.push({
-              recipient: admId,
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'SITE_VISIT_CANCELLED',
-              title,
-              message,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'SITE_VISIT_PLAN',
-              link: `/sales/leads/${enquiryId}/workflow`,
-              idempotencyKey: `sitevisit_cancel_admin_${enquiryId}_${admId}_${date}_${time}_${cancelledVersion}`,
-              metadata: visitCancelMeta
-            });
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: eventType,
+            title,
+            message,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}_${date}_${time}_${cancelledVersion}`,
+            metadata: cancelMeta
+          }));
           break;
         }
 
         case 'DEAL_DONE': {
-          const { project = (enquiry.projectName || 'Site') } = payload;
-          const notifications: CreateNotificationInput[] = [];
+          const { project = enquiry.projectName || 'Site' } = payload;
+          const assignedToStr = extractHierarchyUserId(enquiry?.assignedTo);
+          // Terminal deal win notifies assigned owner hierarchy + Admins.
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: assignedToStr,
+            includeSubjectHierarchy: Boolean(assignedToStr)
+          });
+          const assigneeNode = assignedToStr
+            ? recipients.find((r) => r.id === assignedToStr)
+            : undefined;
+          const assigneeDisplayName = payload.assignedUserName || assigneeNode?.name || 'Sales Agent';
 
-          if (enquiry.assignedTo) {
-            notifications.push({
-              recipient: enquiry.assignedTo.toString(),
-              sender: actor.id,
-              senderName: actor.name,
-              type: 'WORKFLOW_UPDATE',
-              title: `Deal Done Confirmed: ${customerName}`,
-              message: `Deal closed successfully for "${customerName}" at ${project}!`,
-              relatedEnquiryId: enquiryId,
-              relatedCustomerName: customerName,
-              relatedStage: 'DEAL_DONE',
-              link: `/sales/completed-deals/${enquiryId}`,
-              idempotencyKey: `deal_done_${enquiryId}`
-            });
-          }
-
-          if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-            const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-            for (const admId of activeAdminIds) {
-              notifications.push({
-                recipient: admId,
-                sender: actor.id,
-                senderName: actor.name,
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => {
+            const link = this.resolveRecipientLink(recipient.role, 'COMPLETED_DEAL', enquiryId);
+            if (recipient.role === 'ADMIN') {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actorName,
                 type: 'WORKFLOW_UPDATE',
                 title: `Company Deal Closed: ${customerName}`,
                 message: `Deal closed successfully for "${customerName}" at ${project}!`,
                 relatedEnquiryId: enquiryId,
                 relatedCustomerName: customerName,
                 relatedStage: 'DEAL_DONE',
-                link: `/sales/completed-deals/${enquiryId}`,
-                idempotencyKey: `deal_done_admin_${enquiryId}_${admId}`
-              });
+                link,
+                idempotencyKey: `deal_done_admin_${enquiryId}_${recipient.id}`
+              };
             }
-
-            let managerId = payload.managerId;
-            let assignedUserName = payload.assignedUserName;
-            if (!managerId && enquiry.assignedTo) {
-              const assignedUser = await User.findById(enquiry.assignedTo).select('_id name managerId isActive');
-              if (assignedUser?.managerId) {
-                managerId = assignedUser.managerId.toString();
-              }
-              if (assignedUser?.name) {
-                assignedUserName = assignedUser.name;
-              }
-            }
-
-            if (managerId && managerId.toString() !== actor.id) {
-              const dealSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
-              for (const sup of dealSups) {
-                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-                  notifications.push({
-                    recipient: sup.id,
-                    sender: actor.id,
-                    senderName: actor.name,
-                    type: 'WORKFLOW_UPDATE',
-                    title: `Team Deal Closed: ${customerName}`,
-                    message: `Team member ${assignedUserName || 'Sales Agent'} closed deal for "${customerName}" at ${project}!`,
-                    relatedEnquiryId: enquiryId,
-                    relatedCustomerName: customerName,
-                    relatedStage: 'DEAL_DONE',
-                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/completed-deals' : '/manager/completed-deals',
-                    idempotencyKey: `deal_done_mgr_${enquiryId}_${sup.id}`
-                  });
-                }
-              }
-            }
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
-          break;
-        }
-
-        case 'LEAD_REJECTED': {
-          const { reason } = payload;
-          const notifications: CreateNotificationInput[] = [];
-
-          if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-            const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-            for (const admId of activeAdminIds) {
-              notifications.push({
-                recipient: admId,
-                sender: actor.id,
-                senderName: actor.name,
+            if ((recipient.role === 'MANAGER' || recipient.role === 'TEAM_LEADER') && recipient.id !== assignedToStr) {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actorName,
                 type: 'WORKFLOW_UPDATE',
-                title: `Lead Rejected: ${customerName}`,
-                message: `Lead "${customerName}" was marked rejected/lost. Reason: ${reason}.`,
+                title: `Team Deal Closed: ${customerName}`,
+                message: `Team member ${assigneeDisplayName} closed deal for "${customerName}" at ${project}!`,
                 relatedEnquiryId: enquiryId,
                 relatedCustomerName: customerName,
-                relatedStage: 'CLOSED',
-                link: `/leads`,
-                idempotencyKey: `lead_rejected_${enquiryId}_${admId}`
-              });
+                relatedStage: 'DEAL_DONE',
+                link,
+                idempotencyKey: `deal_done_mgr_${enquiryId}_${recipient.id}`
+              };
             }
-
-            let managerId = payload.managerId;
-            let assignedUserName = payload.assignedUserName;
-            if (!managerId && enquiry.assignedTo) {
-              const assignedUser = await User.findById(enquiry.assignedTo).select('_id name managerId isActive');
-              if (assignedUser?.managerId) {
-                managerId = assignedUser.managerId.toString();
-              }
-              if (assignedUser?.name) {
-                assignedUserName = assignedUser.name;
-              }
-            }
-
-            if (managerId && managerId.toString() !== actor.id) {
-              const rejectSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
-              for (const sup of rejectSups) {
-                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-                  notifications.push({
-                    recipient: sup.id,
-                    sender: actor.id,
-                    senderName: actor.name,
-                    type: 'WORKFLOW_UPDATE',
-                    title: `Team Lead Rejected: ${customerName}`,
-                    message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked rejected/lost. Reason: ${reason}.`,
-                    relatedEnquiryId: enquiryId,
-                    relatedCustomerName: customerName,
-                    relatedStage: 'CLOSED',
-                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/rejected-deals' : '/manager/rejected-deals',
-                    idempotencyKey: `lead_rejected_${enquiryId}_${sup.id}`
-                  });
-                }
-              }
-            }
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+            return {
+              recipient: recipient.id,
+              sender: actorIdStr,
+              senderName: actorName,
+              type: 'WORKFLOW_UPDATE',
+              title: `Deal Done Confirmed: ${customerName}`,
+              message: `Deal closed successfully for "${customerName}" at ${project}!`,
+              relatedEnquiryId: enquiryId,
+              relatedCustomerName: customerName,
+              relatedStage: 'DEAL_DONE',
+              link,
+              idempotencyKey: `deal_done_${enquiryId}_${recipient.id}`
+            };
+          });
           break;
         }
 
+        case 'LEAD_REJECTED':
         case 'DEAL_LOST': {
+          const isDealLost = eventType === 'DEAL_LOST';
           const { reason } = payload;
-          const notifications: CreateNotificationInput[] = [];
+          const assignedToStr = extractHierarchyUserId(enquiry?.assignedTo);
+          // Terminal rejection / Deal Lost removes an active opportunity from the assignee's pipeline (REQ-36).
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: assignedToStr,
+            includeSubjectHierarchy: Boolean(assignedToStr)
+          });
+          const assigneeNode = assignedToStr
+            ? recipients.find((r) => r.id === assignedToStr)
+            : undefined;
+          const assigneeDisplayName = payload.assignedUserName || assigneeNode?.name || 'Sales Agent';
+          const keyPrefix = isDealLost ? 'deal_lost' : 'lead_rejected';
 
-          if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-            const activeAdminIds = await this.getActiveAdminIds(actor.role === 'ADMIN' ? actor.id : undefined);
-            for (const admId of activeAdminIds) {
-              notifications.push({
-                recipient: admId,
-                sender: actor.id,
-                senderName: actor.name,
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => {
+            const link = this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId);
+
+            if (recipient.role === 'ADMIN') {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actorName,
                 type: 'WORKFLOW_UPDATE',
-                title: `Deal Lost: ${customerName}`,
-                message: `Lead "${customerName}" was marked Deal Lost. Reason: ${reason}.`,
+                title: isDealLost ? `Deal Lost: ${customerName}` : `Lead Rejected: ${customerName}`,
+                message: isDealLost
+                  ? `Lead "${customerName}" was marked Deal Lost. Reason: ${reason}.`
+                  : `Lead "${customerName}" was marked rejected/lost. Reason: ${reason}.`,
                 relatedEnquiryId: enquiryId,
                 relatedCustomerName: customerName,
                 relatedStage: 'CLOSED',
-                link: `/leads`,
-                idempotencyKey: `deal_lost_${enquiryId}_${admId}`
-              });
+                link,
+                idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}`
+              };
             }
 
-            let managerId = payload.managerId;
-            let assignedUserName = payload.assignedUserName;
-            if (!managerId && enquiry.assignedTo) {
-              const assignedUser = await User.findById(enquiry.assignedTo).select('_id name managerId isActive');
-              if (assignedUser?.managerId) {
-                managerId = assignedUser.managerId.toString();
-              }
-              if (assignedUser?.name) {
-                assignedUserName = assignedUser.name;
-              }
+            if ((recipient.role === 'MANAGER' || recipient.role === 'TEAM_LEADER') && recipient.id !== assignedToStr) {
+              return {
+                recipient: recipient.id,
+                sender: actorIdStr,
+                senderName: actorName,
+                type: 'WORKFLOW_UPDATE',
+                title: isDealLost ? `Team Deal Lost: ${customerName}` : `Team Lead Rejected: ${customerName}`,
+                message: isDealLost
+                  ? `Team lead "${customerName}" (assigned to ${assigneeDisplayName}) was marked Deal Lost. Reason: ${reason}.`
+                  : `Team lead "${customerName}" (assigned to ${assigneeDisplayName}) was marked rejected/lost. Reason: ${reason}.`,
+                relatedEnquiryId: enquiryId,
+                relatedCustomerName: customerName,
+                relatedStage: 'CLOSED',
+                link,
+                idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}`
+              };
             }
 
-            if (managerId && managerId.toString() !== actor.id) {
-              const lostSups = await this.resolveUpwardSupervisors(managerId.toString(), new Set([actor.id]));
-              for (const sup of lostSups) {
-                if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-                  notifications.push({
-                    recipient: sup.id,
-                    sender: actor.id,
-                    senderName: actor.name,
-                    type: 'WORKFLOW_UPDATE',
-                    title: `Team Deal Lost: ${customerName}`,
-                    message: `Team lead "${customerName}" (assigned to ${assignedUserName || 'Sales Agent'}) was marked Deal Lost. Reason: ${reason}.`,
-                    relatedEnquiryId: enquiryId,
-                    relatedCustomerName: customerName,
-                    relatedStage: 'CLOSED',
-                    link: sup.role === 'TEAM_LEADER' ? '/team-leader/rejected-deals' : '/manager/rejected-deals',
-                    idempotencyKey: `deal_lost_${enquiryId}_${sup.id}`
-                  });
-                }
-              }
-            }
-
-            // REQ-36: Notify assigned Sales Agent when another authorized user marks their lead as Deal Lost
-            if (enquiry.assignedTo) {
-              const assignedAgentId = enquiry.assignedTo.toString();
-              if (assignedAgentId !== actor.id) {
-                notifications.push({
-                  recipient: assignedAgentId,
-                  sender: actor.id,
-                  senderName: actor.name,
-                  type: 'WORKFLOW_UPDATE',
-                  title: `Opportunity Deal Lost: ${customerName}`,
-                  message: `Your assigned lead "${customerName}" was marked Deal Lost by ${actor.name}. Reason: ${reason}.`,
-                  relatedEnquiryId: enquiryId,
-                  relatedCustomerName: customerName,
-                  relatedStage: 'CLOSED',
-                  link: `/leads`,
-                  idempotencyKey: `deal_lost_${enquiryId}_${assignedAgentId}`
-                });
-              }
-            }
-          }
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+            return {
+              recipient: recipient.id,
+              sender: actorIdStr,
+              senderName: actorName,
+              type: 'WORKFLOW_UPDATE',
+              title: isDealLost ? `Opportunity Deal Lost: ${customerName}` : `Lead Rejected: ${customerName}`,
+              message: isDealLost
+                ? recipient.id === actorIdStr
+                  ? `You marked lead "${customerName}" as Deal Lost. Reason: ${reason}.`
+                  : `Your assigned lead "${customerName}" was marked Deal Lost by ${actorName}. Reason: ${reason}.`
+                : recipient.id === actorIdStr
+                ? `You marked lead "${customerName}" as rejected/lost. Reason: ${reason}.`
+                : `Your assigned lead "${customerName}" was marked rejected/lost by ${actorName}. Reason: ${reason}.`,
+              relatedEnquiryId: enquiryId,
+              relatedCustomerName: customerName,
+              relatedStage: 'CLOSED',
+              link,
+              idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}`
+            };
+          });
           break;
         }
 
         case 'UNASSIGNED_LEAD': {
-          const notifications: CreateNotificationInput[] = [];
-          if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-            const activeAdminIds = await this.getActiveAdminIds();
-            for (const admId of activeAdminIds) {
-              notifications.push({
-                recipient: admId,
-                sender: actor?.id || null,
-                senderName: actor?.name || 'System',
-                type: 'SYSTEM_ALERT',
-                title: `Unassigned Lead: ${customerName}`,
-                message: `Enquiry "${customerName}" for property "${projectName}" was saved unassigned. Please assign manually.`,
-                relatedEnquiryId: enquiryId,
-                relatedCustomerName: customerName,
-                relatedStage: stage,
-                link: `/leads`,
-                idempotencyKey: `unassigned_alert_${enquiryId}_${admId}`
-              });
-            }
-          }
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            includeSubjectHierarchy: false,
+            includeActorHierarchy: true,
+            includeActiveAdmins: true
+          });
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'SYSTEM_ALERT',
+            title: `Unassigned Lead: ${customerName}`,
+            message: `Enquiry "${customerName}" for property "${projectName}" was saved unassigned. Please assign manually.`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `unassigned_alert_${enquiryId}_${recipient.id}`
+          }));
           break;
         }
 
         case 'RE_ENQUIRY': {
           const { recipientIds = [], previousStatus, metadata = {} } = payload;
-          const notifications = (recipientIds as string[]).map((recId: string) => ({
-            recipient: recId,
-            sender: actor?.id || null,
-            senderName: actor?.name || 'System',
-            type: 'RETURNING_CUSTOMER_RE_ENQUIRY' as const,
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo,
+            additionalUserIds: Array.isArray(recipientIds) ? recipientIds : [],
+            includeSubjectHierarchy: Boolean(extractHierarchyUserId(enquiry?.assignedTo))
+          });
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'RETURNING_CUSTOMER_RE_ENQUIRY',
             title: 'Returning Customer — New Lead Created',
             message: `A new enquiry for "${customerName}" (returning customer, previous status: ${previousStatus}) has been created.`,
             relatedEnquiryId: enquiryId,
             relatedCustomerName: customerName,
             relatedStage: stage,
-            link: `/sales/leads/${enquiryId}/workflow`,
-            idempotencyKey: `re_enquiry_${enquiryId}_${recId}`,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `re_enquiry_${enquiryId}_${recipient.id}`,
             metadata
           }));
+          break;
+        }
 
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+        case 'DUPLICATE_ENQUIRY': {
+          const {
+            recipientIds = [],
+            isDealDone = false,
+            detectionTimestamp = Date.now(),
+            metadata = {}
+          } = payload;
+          const recipients = await resolveRecipientsByIds(
+            Array.isArray(recipientIds) ? recipientIds : []
+          );
+          const routeKind: NotificationRouteKind = isDealDone ? 'COMPLETED_DEAL' : 'LEAD_DETAIL';
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'DUPLICATE_ENQUIRY',
+            title: 'Duplicate Enquiry Detected',
+            message: 'A new enquiry matching your existing lead has been submitted.',
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: enquiry.currentStage || enquiry.status || stage,
+            link: this.resolveRecipientLink(recipient.role, routeKind, enquiryId),
+            idempotencyKey: `duplicate_${enquiryId}_${recipient.id}_${detectionTimestamp}`,
+            metadata
+          }));
           break;
         }
 
@@ -1506,8 +1358,12 @@ export class NotificationService {
             nextFollowUpTime,
             callDurationSeconds
           } = payload;
-          const actorRoleLabel = this.formatActorRoleLabel(actor.role);
-          const recipientIds = await this.resolveHierarchicalRecipients(actor, enquiry, true);
+
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
 
           const readableOutcome = outcomeLabel || outcome || 'Follow-up Update';
           const resolvedPrevStage = previousStage || stage;
@@ -1517,18 +1373,19 @@ export class NotificationService {
               ? ` Next Follow-up: ${formatFollowUpDate(nextFollowUpDate) || nextFollowUpDate} at ${formatFollowUpTime(nextFollowUpTime)}.`
               : '';
           const cleanSnippet = note ? ` Note: "${String(note).trim().slice(0, 140)}"` : '';
-          const notifications = recipientIds.map((recipientId) => ({
-            recipient: recipientId,
-            sender: actor.id,
-            senderName: actor.name,
-            type: 'NEW_ACTIVITY' as const,
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'NEW_ACTIVITY',
             title: `${readableOutcome}: ${customerName}`,
-            message: `${actor.name} (${actorRoleLabel}) logged ${readableOutcome} via ${purpose} for "${customerName}" (Stage: ${resolvedPrevStage} -> ${resolvedCurrStage}).${cleanSnippet}${scheduleSnippet}`,
+            message: `${actorName} (${actorRoleLabel}) logged ${readableOutcome} via ${purpose} for "${customerName}" (Stage: ${resolvedPrevStage} -> ${resolvedCurrStage}).${cleanSnippet}${scheduleSnippet}`,
             relatedEnquiryId: enquiryId,
             relatedCustomerName: customerName,
             relatedStage: resolvedCurrStage,
-            link: `/sales/leads/${enquiryId}/workflow`,
-            idempotencyKey: `hier_act_${enquiryId}_${recipientId}_${activityId}`,
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `hier_act_${enquiryId}_${recipient.id}_${activityId}`,
             metadata: {
               leadId: enquiryId,
               customerName,
@@ -1543,14 +1400,12 @@ export class NotificationService {
               nextFollowUpTime: nextFollowUpTime || undefined,
               purpose,
               callDurationSeconds,
-              actorId: actor.id,
-              actorName: actor.name,
-              actorRole: actor.role,
+              actorId: actorIdStr,
+              actorName,
+              actorRole: actor?.role,
               timestamp: new Date().toISOString()
             }
           }));
-
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
           break;
         }
 
@@ -1561,34 +1416,290 @@ export class NotificationService {
             statsSummary = '',
             period = 'today'
           } = payload;
-          const actorRoleLabel = this.formatActorRoleLabel(actor.role);
-          const recipientIds = await this.resolveHierarchicalRecipients(actor, null, false);
+
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry: null,
+            includeSubjectHierarchy: false,
+            includeActorHierarchy: true,
+            includeActiveAdmins: true
+          });
 
           const remarksSnippet = summaryNotes ? ` Notes: "${String(summaryNotes).trim().slice(0, 140)}"` : '';
-          const notifications = recipientIds.map((recipientId) => ({
-            recipient: recipientId,
-            sender: actor.id,
-            senderName: actor.name,
-            type: 'WORKFLOW_UPDATE' as const,
-            title: `Daily Work Summary: ${actor.name} (${actorRoleLabel})`,
-            message: `${actor.name} (${actorRoleLabel}) submitted a ${period} work report${statsSummary ? ` (${statsSummary})` : ''}.${remarksSnippet}`,
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'WORKFLOW_UPDATE',
+            title: `Daily Work Summary: ${actorName} (${actorRoleLabel})`,
+            message: `${actorName} (${actorRoleLabel}) submitted a ${period} work report${statsSummary ? ` (${statsSummary})` : ''}.${remarksSnippet}`,
             relatedEnquiryId: null,
             relatedCustomerName: null,
             relatedStage: null,
-            link: `/activities?employeeId=${actor.id}`,
-            idempotencyKey: `work_report_${actor.id}_${recipientId}_${activityId}`,
+            link: this.resolveRecipientLink(recipient.role, 'ACTIVITIES', undefined, {
+              employeeId: actorIdStr
+            }),
+            idempotencyKey: `work_report_${actorIdStr || actorName}_${recipient.id}_${activityId}`,
             metadata: {
               eventType: 'WORK_REPORT_SUBMITTED',
-              actorId: actor.id,
-              actorName: actor.name,
-              actorRole: actor.role,
+              actorId: actorIdStr,
+              actorName,
+              actorRole: actor?.role,
               period,
               statsSummary,
               timestamp: new Date().toISOString()
             }
           }));
+          break;
+        }
 
-          await Promise.allSettled(notifications.map((n) => this.createNotification(n)));
+        case 'TASK_ASSIGNED': {
+          const targetId = extractHierarchyUserId(payload.assigneeId ?? enquiry?.assignedTo);
+          if (!targetId) break;
+          const taskId = payload.taskId ? String(payload.taskId) : enquiryId;
+          const purpose = payload.purpose ? String(payload.purpose) : 'Follow-up';
+
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: targetId,
+            includeSubjectHierarchy: true
+          });
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'TASK_ASSIGNED',
+            title: `New Task Assigned: ${customerName}`,
+            message: `${actorName} assigned ${recipient.id === targetId ? 'you' : 'a team member'} a ${purpose.toLowerCase()} task for "${customerName}" (${projectName}).`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            entityType: 'FOLLOW_UP_TASK',
+            entityId: payload.taskId ? String(payload.taskId) : enquiryId,
+            priority: 'HIGH',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey:
+              payload.idempotencyKey && recipient.id === targetId
+                ? payload.idempotencyKey
+                : `task_assigned_${taskId}_${recipient.id}`,
+            metadata: {
+              eventType: 'TASK_ASSIGNED',
+              taskId,
+              purpose,
+              leadId: enquiryId,
+              customerName,
+              projectName,
+              timestamp: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'TASK_COMPLETED': {
+          const taskId = payload.taskId ? String(payload.taskId) : enquiryId;
+          const purpose = payload.purpose ? String(payload.purpose) : 'Follow-up';
+          const recipients = await this.resolveEventRecipients({
+            actor,
+            enquiry,
+            subjectUserId: enquiry?.assignedTo
+          });
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: 'TASK_COMPLETED',
+            title: `Task Completed: ${customerName}`,
+            message: `${actorName} (${actorRoleLabel}) completed the ${purpose.toLowerCase()} task for "${customerName}".`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            entityType: 'FOLLOW_UP_TASK',
+            entityId: payload.taskId ? String(payload.taskId) : enquiryId,
+            priority: 'NORMAL',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `task_completed_${taskId}_${recipient.id}`,
+            metadata: {
+              eventType: 'TASK_COMPLETED',
+              taskId,
+              purpose,
+              leadId: enquiryId,
+              customerName,
+              projectName,
+              timestamp: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'FOLLOW_UP_REMINDER':
+        case 'FOLLOW_UP_OVERDUE':
+        case 'TASK_DEADLINE_APPROACHING':
+        case 'TASK_OVERDUE': {
+          const explicitIds: unknown[] = Array.isArray(payload.recipientIds)
+            ? payload.recipientIds
+            : payload.recipientId
+            ? [payload.recipientId]
+            : [];
+          const recipients =
+            explicitIds.length > 0
+              ? await resolveRecipientsByIds(explicitIds)
+              : await this.resolveEventRecipients({
+                  actor,
+                  enquiry,
+                  subjectUserId: enquiry?.assignedTo
+                });
+
+          const isOverdue = eventType === 'FOLLOW_UP_OVERDUE' || eventType === 'TASK_OVERDUE';
+          const purpose = payload.purpose ? String(payload.purpose) : 'Follow-up';
+          const taskId = payload.taskId ? String(payload.taskId) : enquiryId;
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: eventType,
+            title:
+              payload.title ||
+              (isOverdue ? `Overdue ${purpose}: ${customerName}` : `Upcoming ${purpose}: ${customerName}`),
+            message:
+              payload.message ||
+              (isOverdue
+                ? `Action required: ${purpose} task for "${customerName}" is overdue.`
+                : `Reminder: ${purpose} with "${customerName}" is approaching.`),
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            entityType: 'FOLLOW_UP_TASK',
+            entityId: payload.taskId ? String(payload.taskId) : enquiryId,
+            priority: isOverdue ? 'URGENT' : 'HIGH',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: payload.idempotencyKey || `${eventType.toLowerCase()}_${taskId}_${recipient.id}`,
+            metadata: {
+              eventType,
+              taskId,
+              purpose,
+              leadId: enquiryId,
+              customerName,
+              projectName,
+              timestamp: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'SITE_VISIT_REQUESTED':
+        case 'SITE_VISIT_APPROVAL_REQUIRED':
+        case 'SITE_VISIT_CONFIRMED':
+        case 'SITE_VISIT_COMPLETED': {
+          const explicitIds: unknown[] = Array.isArray(payload.recipientIds)
+            ? payload.recipientIds
+            : [];
+          const recipients =
+            explicitIds.length > 0
+              ? await resolveRecipientsByIds(explicitIds)
+              : await this.resolveEventRecipients({
+                  actor,
+                  enquiry,
+                  subjectUserId: enquiry?.assignedTo,
+                  includeSubjectHierarchy:
+                    eventType === 'SITE_VISIT_CONFIRMED'
+                      ? Boolean(extractHierarchyUserId(enquiry?.assignedTo))
+                      : undefined
+                });
+
+          const defaultTitles: Record<string, string> = {
+            SITE_VISIT_REQUESTED: `Site Visit Requested: ${customerName}`,
+            SITE_VISIT_APPROVAL_REQUIRED: `Site Visit Approval Required: ${customerName}`,
+            SITE_VISIT_CONFIRMED: `Site Visit Confirmed: ${customerName}`,
+            SITE_VISIT_COMPLETED: `Site Visit Completed: ${customerName}`
+          };
+          const defaultMessages: Record<string, string> = {
+            SITE_VISIT_REQUESTED: `${actorName} requested a site visit for "${customerName}" (${projectName}).`,
+            SITE_VISIT_APPROVAL_REQUIRED: `Approval needed for "${customerName}" site visit (${projectName}).`,
+            SITE_VISIT_CONFIRMED: `Site visit for "${customerName}" (${projectName}) has been confirmed.`,
+            SITE_VISIT_COMPLETED: `Site visit for "${customerName}" (${projectName}) has been marked completed.`
+          };
+          const eventVersion = payload.version || (enquiry as any).__v || Date.now();
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: eventType,
+            title: payload.title || defaultTitles[eventType],
+            message: payload.message || defaultMessages[eventType],
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            entityType: 'ENQUIRY',
+            entityId: enquiryId,
+            priority:
+              eventType === 'SITE_VISIT_APPROVAL_REQUIRED' || eventType === 'SITE_VISIT_CONFIRMED'
+                ? 'HIGH'
+                : 'NORMAL',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey:
+              payload.idempotencyKey || `${eventType.toLowerCase()}_${enquiryId}_${recipient.id}_${eventVersion}`,
+            metadata: {
+              eventType,
+              leadId: enquiryId,
+              customerName,
+              projectName,
+              timestamp: new Date().toISOString()
+            }
+          }));
+          break;
+        }
+
+        case 'SLA_BREACH':
+        case 'MANAGER_ESCALATION': {
+          const explicitIds: unknown[] = Array.isArray(payload.recipientIds)
+            ? payload.recipientIds
+            : [];
+          const recipients =
+            explicitIds.length > 0
+              ? await resolveRecipientsByIds(explicitIds)
+              : await this.resolveEventRecipients({
+                  actor,
+                  enquiry,
+                  subjectUserId: enquiry?.assignedTo
+                });
+
+          const escalationKey =
+            payload.idempotencyKey || `${eventType.toLowerCase()}_${enquiryId}_${new Date().toISOString().slice(0, 10)}`;
+
+          await this.dispatchToResolvedRecipients(recipients, (recipient) => ({
+            recipient: recipient.id,
+            sender: actorIdStr,
+            senderName: actorName,
+            type: eventType,
+            title:
+              payload.title ||
+              (eventType === 'SLA_BREACH'
+                ? `SLA Breach Alert: ${customerName}`
+                : `Manager Escalation: ${customerName}`),
+            message:
+              payload.message ||
+              `Urgent escalation: Lead "${customerName}" (${projectName}) requires immediate supervisory review.`,
+            relatedEnquiryId: enquiryId,
+            relatedCustomerName: customerName,
+            relatedStage: stage,
+            entityType: 'ENQUIRY',
+            entityId: enquiryId,
+            priority: 'URGENT',
+            link: this.resolveRecipientLink(recipient.role, 'LEAD_DETAIL', enquiryId),
+            idempotencyKey: `${escalationKey}_${recipient.id}`,
+            metadata: {
+              eventType,
+              leadId: enquiryId,
+              customerName,
+              projectName,
+              timestamp: new Date().toISOString()
+            }
+          }));
           break;
         }
 
@@ -1601,11 +1712,7 @@ export class NotificationService {
   }
 
   /**
-   * Dispatches notifications when a Next Follow-up is scheduled.
-   * Recipient rules:
-   * - SALES saves: Assigned Sales Agent + Responsible active Manager + All active Admins.
-   * - MANAGER saves: Assigned Sales Agent + Responsible active Manager + All active Admins.
-   * - ADMIN saves: Assigned Sales Agent + Responsible active Manager + Performing Admin only.
+   * Dispatches notifications when a Next Follow-up is scheduled via the centralized dispatcher.
    */
   async notifyNextFollowUpScheduled(input: NextFollowUpNotificationInput): Promise<void> {
     try {
@@ -1627,100 +1734,21 @@ export class NotificationService {
         return;
       }
 
-      const enquiryId = (enquiry._id?.toString() || enquiry.id || '').toString();
-      const customerName = enquiry.name?.trim() || 'Valued Prospect';
-      const projectName = enquiry.projectName?.trim() || 'N/A';
-
-      const displayDate = formatFollowUpDate(nextFollowUpDate);
-      const displayTime = formatFollowUpTime(nextFollowUpTime);
-
-      const schedulerRoleLabel =
-        actor.role === 'SALES' ? 'Sales Agent' : actor.role === 'MANAGER' ? 'Manager' : 'Admin';
-
-      const title = 'Next Follow-up Scheduled';
-      const outcomePart = outcomeLabel ? ` Outcome: ${outcomeLabel}.` : '';
-      const stagePart = currentStage || previousStage ? ` Stage: ${currentStage || previousStage}.` : '';
-      const remarkPart = notes ? ` Remark: "${String(notes).trim().slice(0, 120)}".` : '';
-      const message = `A next follow-up has been scheduled for ${customerName} on ${displayDate} at ${displayTime}. Scheduled by ${actor.name} (${schedulerRoleLabel}). Property: ${projectName}.${outcomePart}${stagePart}${remarkPart}`;
-      const link = `/sales/leads/${enquiryId}/workflow`;
-
-      // Resolve eligible active recipients
-      const recipientIds = new Set<string>();
-
-      // 1. Assigned Sales Agent (if active)
-      let assignedUser: any = null;
-      if (enquiry.assignedTo) {
-        const assignedIdStr = (enquiry.assignedTo._id || enquiry.assignedTo).toString();
-        assignedUser = await User.findById(assignedIdStr).select('_id name role isActive managerId');
-        if (assignedUser && assignedUser.isActive) {
-          recipientIds.add(assignedUser._id.toString());
-        }
-      }
-
-      // 2. Responsible active Manager (resolved through team relationship of assigned agent)
-      let managerIdStr: string | null = null;
-      if (assignedUser?.managerId) {
-        managerIdStr = (assignedUser.managerId._id || assignedUser.managerId).toString();
-      } else if (enquiry.managerId) {
-        managerIdStr = (enquiry.managerId._id || enquiry.managerId).toString();
-      }
-
-      if (managerIdStr) {
-        const supervisors = await this.resolveUpwardSupervisors(managerIdStr, new Set([actor.id]));
-        for (const sup of supervisors) {
-          if (sup.role === 'MANAGER' || sup.role === 'TEAM_LEADER') {
-            recipientIds.add(sup.id);
-          }
-        }
-      }
-
-      // 3. Admin recipients based on actor role
-      if (actor.role === 'ADMIN') {
-        // Admin saves: performing Admin only
-        const performingAdmin = await User.findById(actor.id).select('_id role isActive');
-        if (performingAdmin && performingAdmin.role === 'ADMIN' && performingAdmin.isActive) {
-          recipientIds.add(performingAdmin._id.toString());
-        }
-      } else {
-        // Sales or Manager saves: all active Admins
-        const activeAdminIds = await this.getActiveAdminIds();
-        for (const admId of activeAdminIds) {
-          recipientIds.add(admId);
-        }
-      }
-
-      // Dispatch notifications to all eligible active recipients with idempotency keys
-      const notificationsToCreate: CreateNotificationInput[] = Array.from(recipientIds).map((recipientId) => ({
-        recipient: recipientId,
-        sender: actor.id,
-        senderName: actor.name,
-        type: 'NEW_FOLLOW_UP',
-        title,
-        message,
-        relatedEnquiryId: enquiryId,
-        relatedCustomerName: customerName,
-        relatedStage: 'FOLLOW_UP',
-        link,
-        idempotencyKey: `next_followup_${enquiryId}_${recipientId}_${followUpId}`,
-        metadata: {
-          leadId: enquiryId,
-          customerName,
-          projectName,
-          nextFollowUpDate: displayDate,
-          nextFollowUpTime: displayTime,
+      await this.dispatchCrmEvent({
+        eventType: 'NEXT_FOLLOW_UP_SCHEDULED',
+        actor,
+        enquiry,
+        payload: {
+          followUpId,
           purpose,
-          outcomeLabel: outcomeLabel || undefined,
-          previousStage: previousStage || undefined,
-          currentStage: currentStage || undefined,
-          remarks: notes || undefined,
-          scheduledBy: actor.name,
-          scheduledByRole: schedulerRoleLabel,
-          stage: currentStage || 'FOLLOW_UP',
-          notificationCreatedAt: new Date().toISOString()
+          nextFollowUpDate,
+          nextFollowUpTime,
+          outcomeLabel,
+          previousStage,
+          currentStage,
+          notes
         }
-      }));
-
-      await Promise.allSettled(notificationsToCreate.map((n) => this.createNotification(n)));
+      });
     } catch (dispatchErr) {
       console.error('[NotificationService] notifyNextFollowUpScheduled error:', sanitizeErrorMessage(dispatchErr));
     }

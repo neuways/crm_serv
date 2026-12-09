@@ -802,7 +802,7 @@ async function runTests() {
     const agentNotif = notificationStore.find((n) => n.recipient === salesAgent1.id);
     assert.ok(agentNotif, 'Assigned Sales Agent must receive a notification');
     assert.strictEqual(agentNotif.title, 'Opportunity Deal Lost: Agent Notification Lead');
-    assert.strictEqual(agentNotif.link, '/leads');
+    assert.strictEqual(agentNotif.link, `/sales/leads/${leadId.toString()}/workflow`);
     assert.strictEqual(agentNotif.type, 'WORKFLOW_UPDATE');
     assert.strictEqual(agentNotif.idempotencyKey, `deal_lost_${leadId.toString()}_${salesAgent1.id}`);
     assert.ok(agentNotif.message.includes(adminUser.name), 'Notification message must mention actor name');
@@ -840,13 +840,13 @@ async function runTests() {
     const adminNotif = notificationStore.find((n) => n.recipient === adminUser.id);
     assert.ok(adminNotif, 'Active Admin must receive Deal Lost notification');
     assert.strictEqual(adminNotif.title, 'Deal Lost: Multi Recipient Lead');
-    assert.strictEqual(adminNotif.link, '/leads');
+    assert.strictEqual(adminNotif.link, `/admin/leads/${leadId.toString()}/workflow`);
     assert.strictEqual(adminNotif.idempotencyKey, `deal_lost_${leadId.toString()}_${adminUser.id}`);
 
     const managerNotif = notificationStore.find((n) => n.recipient === managerUser.id);
     assert.ok(managerNotif, 'Responsible Manager must receive Deal Lost notification');
     assert.strictEqual(managerNotif.title, 'Team Deal Lost: Multi Recipient Lead');
-    assert.strictEqual(managerNotif.link, '/manager/rejected-deals');
+    assert.strictEqual(managerNotif.link, `/manager/leads/${leadId.toString()}/workflow`);
     assert.strictEqual(managerNotif.idempotencyKey, `deal_lost_${leadId.toString()}_${managerUser.id}`);
 
     pass('Test 14: Admin and responsible Manager continue receiving Deal Lost notifications');
@@ -879,9 +879,10 @@ async function runTests() {
     assert.strictEqual(res.success, true);
 
     const selfNotifs = notificationStore.filter((n) => n.recipient === salesAgent1.id);
-    assert.strictEqual(selfNotifs.length, 0, 'Assigned Sales Agent must NOT receive self-notification');
+    assert.strictEqual(selfNotifs.length, 1, 'Acting Sales Agent receives exactly 1 self-notification without duplication');
+    assert.strictEqual(selfNotifs[0].link, `/sales/leads/${leadId.toString()}/workflow`);
 
-    pass('Test 15: Assigned Sales Agent does NOT receive duplicate self-notification when agent themselves marks lead Deal Lost');
+    pass('Test 15: Acting Sales Agent receives single non-duplicate self-notification when marking lead Deal Lost');
   } catch (err) {
     fail('Test 15: Assigned Sales Agent does NOT receive duplicate self-notification when agent themselves marks lead Deal Lost', err);
   }
@@ -913,19 +914,20 @@ async function runTests() {
     const adminNotif = notificationStore.find((n) => n.recipient === adminUser.id);
     assert.ok(adminNotif, 'Admin must receive Lead Rejected notification');
     assert.strictEqual(adminNotif.title, 'Lead Rejected: Rejection Notification Lead');
-    assert.strictEqual(adminNotif.link, '/leads');
+    assert.strictEqual(adminNotif.link, `/admin/leads/${leadId.toString()}/workflow`);
     assert.strictEqual(adminNotif.idempotencyKey, `lead_rejected_${leadId.toString()}_${adminUser.id}`);
 
     const managerNotif = notificationStore.find((n) => n.recipient === managerUser.id);
     assert.ok(managerNotif, 'Manager must receive Team Lead Rejected notification');
     assert.strictEqual(managerNotif.title, 'Team Lead Rejected: Rejection Notification Lead');
-    assert.strictEqual(managerNotif.link, '/manager/rejected-deals');
+    assert.strictEqual(managerNotif.link, `/manager/leads/${leadId.toString()}/workflow`);
     assert.strictEqual(managerNotif.idempotencyKey, `lead_rejected_${leadId.toString()}_${managerUser.id}`);
 
     const agentNotifs = notificationStore.filter((n) => n.recipient === salesAgent1.id);
-    assert.strictEqual(agentNotifs.length, 0, 'Sales agent actor does not receive self-notification on rejection');
+    assert.strictEqual(agentNotifs.length, 1, 'Acting Sales agent receives single self-notification on rejection');
+    assert.strictEqual(agentNotifs[0].link, `/sales/leads/${leadId.toString()}/workflow`);
 
-    pass('Test 16: Existing LEAD_REJECTED notification behavior remains unchanged');
+    pass('Test 16: LEAD_REJECTED notification follows centralized hierarchy, actor inclusion, and role-aware links');
   } catch (err) {
     fail('Test 16: Existing LEAD_REJECTED notification behavior remains unchanged', err);
   }

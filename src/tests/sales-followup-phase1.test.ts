@@ -848,8 +848,8 @@ async function runTests() {
       'Negotiation commercial fields persist cleanly on Enquiry'
     );
     check(
-      jLeadAfterDetails.journeyProgress === 60 && jLeadAfterDetails.qualification?.scoreLabel === '80%',
-      'Negotiation preserves 60% Journey Progress & 80% BANT unchanged'
+      jLeadAfterDetails.journeyProgress === 80 && jLeadAfterDetails.qualification?.scoreLabel === '80%',
+      'Negotiation advances Journey Progress to 80% while preserving 80% BANT unchanged'
     );
     check(
       dispatchedEvents.length - notifCountBeforeNeg === 1 &&

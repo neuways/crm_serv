@@ -311,10 +311,11 @@ enquiryActivitySchema.static(
 // Indexes
 // ---------------------------------------------------------------------------------
 enquiryActivitySchema.index({ enquiryId: 1, createdAt: -1 });
+enquiryActivitySchema.index({ enquiryId: 1, type: 1, createdAt: -1 });
 enquiryActivitySchema.index({ createdById: 1 });
 enquiryActivitySchema.index({ performedBy: 1, createdAt: -1 });
 enquiryActivitySchema.index({ managerId: 1, createdAt: -1 });
-enquiryActivitySchema.index({ type: 1 });
+enquiryActivitySchema.index({ type: 1, createdAt: -1 });
 enquiryActivitySchema.index({ createdAt: -1, outcome: 1 });
 
 export const EnquiryActivity = model<IEnquiryActivity>(

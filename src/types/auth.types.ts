@@ -29,8 +29,15 @@ export interface AuthUser {
   mustChangePassword?: boolean;
 }
 
+export interface SessionMetadata {
+  ipAddress?: string | null;
+  userAgent?: string | null;
+}
+
 export interface LoginResult {
   token: string;
+  refreshToken?: string;
+  expiresIn?: string;
   user: AuthUser;
 }
 
@@ -39,6 +46,10 @@ export interface JWTPayload {
   email: string;
   role: UserRole;
   skipPasswordChange?: boolean;
+  tokenType?: 'access';
+  iss?: string;
+  aud?: string;
+  jti?: string;
   iat?: number;
   exp?: number;
 }

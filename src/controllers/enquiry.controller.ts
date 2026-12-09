@@ -6,6 +6,7 @@ import { CreateEnquiryInput } from '../types/enquiry.types.js';
 import { sanitizeErrorMessage } from '../config/db.js';
 import {
   mapOutcomeToSevenStageKey,
+  mapOutcomeToTenCategoryKey,
   normalizeFutureActivityKey
 } from '../utils/followUpSchedule.js';
 
@@ -714,6 +715,7 @@ export class EnquiryController {
       const managerId = req.query.managerId as string | undefined;
       const project = req.query.project as string | undefined;
       const includeProjects = req.query.includeProjects === 'true' ? true : undefined;
+      const compact = typeof req.query.compact === 'string' && req.query.compact.trim() ? req.query.compact.trim() : undefined;
       const rawStage =
         typeof req.query.currentStage === 'string'
           ? req.query.currentStage.trim()
@@ -770,6 +772,7 @@ export class EnquiryController {
           managerId,
           project,
           includeProjects,
+          compact,
           currentStage,
           sortBy,
           sortOrder,
@@ -895,6 +898,10 @@ export class EnquiryController {
           : undefined;
       const rawStageKey = typeof req.query.stageKey === 'string' ? req.query.stageKey.trim().toUpperCase() : undefined;
       const stageKey = mapOutcomeToSevenStageKey(rawStageKey) || undefined;
+      const rawOutcomeStageKey = typeof req.query.outcomeStageKey === 'string' ? req.query.outcomeStageKey.trim().toUpperCase() : undefined;
+      const outcomeStageKey = mapOutcomeToTenCategoryKey(rawOutcomeStageKey) || undefined;
+      const rawStageMode = typeof req.query.stageMode === 'string' ? req.query.stageMode.trim().toLowerCase() : undefined;
+      const stageMode = rawStageMode === 'categories' ? ('categories' as const) : undefined;
       const rawActivityKey = typeof req.query.activityKey === 'string' ? req.query.activityKey : undefined;
       const activityKey = normalizeFutureActivityKey(rawActivityKey);
       const countsOnly = req.query.countsOnly === 'true';
@@ -908,6 +915,8 @@ export class EnquiryController {
         bucket,
         stageCategory,
         stageKey,
+        outcomeStageKey,
+        stageMode,
         activityKey,
         countsOnly,
         includeQualification,
@@ -1055,19 +1064,27 @@ export class EnquiryController {
         });
       }
 
+      const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
+      const category =
+        rawCategory === 'HOT' || rawCategory === 'WARM' || rawCategory === 'COLD' || rawCategory === 'COMPLETED'
+          ? (rawCategory as 'HOT' | 'WARM' | 'COLD' | 'COMPLETED')
+          : undefined;
       const rawPriority = typeof req.query.priority === 'string' ? req.query.priority.trim().toUpperCase() : '';
       const priority = rawPriority === 'HOT' || rawPriority === 'POSSIBLE' ? (rawPriority as 'HOT' | 'POSSIBLE') : undefined;
-      const parsedPct = req.query.journeyProgress ? parseInt(req.query.journeyProgress as string, 10) : NaN;
-      const validPcts = new Set([10, 20, 30, 40, 60, 100]);
+      const rawPct = typeof req.query.journeyProgress === 'string' ? req.query.journeyProgress.trim() : '';
+      const parsedPct = rawPct !== '' ? parseInt(rawPct, 10) : NaN;
+      const validPcts = new Set([0, 5, 10, 20, 30, 40, 50, 60, 80, 100]);
       const journeyProgress = !isNaN(parsedPct) && validPcts.has(parsedPct) ? parsedPct : undefined;
-      const parsedMatrixPct = req.query.matrixProgress ? parseInt(req.query.matrixProgress as string, 10) : NaN;
-      const validMatrixPcts = new Set([10, 20, 30, 40, 50, 60, 80, 100]);
+      const rawMatrixPct = typeof req.query.matrixProgress === 'string' ? req.query.matrixProgress.trim() : '';
+      const parsedMatrixPct = rawMatrixPct !== '' ? parseInt(rawMatrixPct, 10) : NaN;
+      const validMatrixPcts = new Set([0, 5, 10, 20, 30, 40, 50, 60, 80, 100]);
       const matrixProgress = !isNaN(parsedMatrixPct) && validMatrixPcts.has(parsedMatrixPct) ? parsedMatrixPct : undefined;
       const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
 
       const result = await this.service.getLeadQualificationOverview(req.user, {
+        category,
         priority,
         journeyProgress,
         matrixProgress,
@@ -1431,22 +1448,11 @@ export class EnquiryController {
         return;
       }
 
-      const VALID_SEVEN_STAGES = [
-        'CONNECTED',
-        'DETAILS_SHARED',
-        'MEETING_SCHEDULED',
-        'MEETING_DONE',
-        'SITE_VISIT_PLANNED',
-        'SITE_VISIT_COMPLETED',
-        'DEAL_DONE'
-      ] as const;
       const rawStageKey = req.query.stageKey
         ? String(req.query.stageKey).trim().toUpperCase()
         : undefined;
-      if (
-        rawStageKey &&
-        !VALID_SEVEN_STAGES.includes(rawStageKey as (typeof VALID_SEVEN_STAGES)[number])
-      ) {
+      const mappedStageKey = rawStageKey ? mapOutcomeToTenCategoryKey(rawStageKey) : undefined;
+      if (rawStageKey && !mappedStageKey) {
         res.status(400).json({
           success: false,
           message: 'Invalid stageKey filter value'
@@ -1464,7 +1470,7 @@ export class EnquiryController {
           category: rawCategory as (typeof VALID_CATEGORIES)[number],
           search: req.query.search ? String(req.query.search) : undefined,
           stage: req.query.stage ? String(req.query.stage) : undefined,
-          stageKey: rawStageKey as (typeof VALID_SEVEN_STAGES)[number] | undefined,
+          stageKey: mappedStageKey || undefined,
           project: req.query.project ? String(req.query.project) : undefined,
           purpose: req.query.purpose ? String(req.query.purpose) : undefined,
           taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
@@ -1518,22 +1524,11 @@ export class EnquiryController {
         return;
       }
 
-      const VALID_SEVEN_STAGES = [
-        'CONNECTED',
-        'DETAILS_SHARED',
-        'MEETING_SCHEDULED',
-        'MEETING_DONE',
-        'SITE_VISIT_PLANNED',
-        'SITE_VISIT_COMPLETED',
-        'DEAL_DONE'
-      ] as const;
       const rawStageKey = req.query.stageKey
         ? String(req.query.stageKey).trim().toUpperCase()
         : undefined;
-      if (
-        rawStageKey &&
-        !VALID_SEVEN_STAGES.includes(rawStageKey as (typeof VALID_SEVEN_STAGES)[number])
-      ) {
+      const mappedStageKey = rawStageKey ? mapOutcomeToTenCategoryKey(rawStageKey) : undefined;
+      if (rawStageKey && !mappedStageKey) {
         res.status(400).json({
           success: false,
           message: 'Invalid stageKey filter value'
@@ -1549,7 +1544,7 @@ export class EnquiryController {
         agentId: req.query.agentId ? String(req.query.agentId) : undefined,
         search: req.query.search ? String(req.query.search) : undefined,
         stage: req.query.stage ? String(req.query.stage) : undefined,
-        stageKey: rawStageKey as (typeof VALID_SEVEN_STAGES)[number] | undefined,
+        stageKey: mappedStageKey || undefined,
         project: req.query.project ? String(req.query.project) : undefined,
         purpose: req.query.purpose ? String(req.query.purpose) : undefined,
         taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,

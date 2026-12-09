@@ -20,6 +20,7 @@ import {
   IMeetingPlan,
   ISiteVisitPlan,
   INegotiationDetails,
+  IDealDone,
   ICancellationHistoryItem,
   FollowUpOutcome,
   JUNK_REASONS,
@@ -41,6 +42,7 @@ export {
   IMeetingPlan,
   ISiteVisitPlan,
   INegotiationDetails,
+  IDealDone,
   ICancellationHistoryItem,
   FollowUpOutcome,
   JourneyMilestoneKey,
@@ -405,6 +407,7 @@ export interface ListEnquiriesQuery {
   managerId?: string;
   project?: string;
   includeProjects?: boolean | string;
+  compact?: 'dropdown' | string;
 }
 
 export interface ListEnquiriesResult {
@@ -964,6 +967,19 @@ export type FollowUpSevenStageKey =
   | 'SITE_VISIT_COMPLETED'
   | 'DEAL_DONE';
 
+export type FollowUpNineCategoryKey =
+  | 'NO_ANSWER'
+  | 'CALL_BACK_REQUESTED'
+  | 'CONNECTED'
+  | 'DETAILS_SHARED'
+  | 'MEETING_SCHEDULED'
+  | 'MEETING_DONE'
+  | 'SITE_VISIT_PLANNED'
+  | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION';
+
+export type FollowUpTenCategoryKey = FollowUpNineCategoryKey | 'DEAL_DONE';
+
 export type FutureFollowUpActivityKey =
   | 'DETAILS_SHARED'
   | 'MEETING_SCHEDULED'
@@ -1002,18 +1018,49 @@ export interface SalesFollowUpSevenStageCounts {
   dealDone: number;
 }
 
+export interface SalesFollowUpNineStageCounts {
+  noAnswer: number;
+  callBackRequested: number;
+  connected: number;
+  detailsShared: number;
+  meetingPlanned: number;
+  meetingDone: number;
+  siteVisitPlanned: number;
+  siteVisitDone: number;
+  negotiation: number;
+}
+
+export interface SalesFollowUpTenStageCounts extends SalesFollowUpNineStageCounts {
+  dealDone: number;
+}
+
+export interface SalesFollowUpOutcomeCategorySummary {
+  pending: SalesFollowUpNineStageCounts;
+  today: SalesFollowUpTenStageCounts;
+  future: SalesFollowUpNineStageCounts;
+  totals: {
+    pending: number;
+    today: number;
+    future: number;
+  };
+}
+
 export interface SalesFollowUpItem {
   enquiryId: string;
   taskId?: string;
   customerName: string;
   mobile: string;
+  normalizedMobile?: string;
   projectName?: string;
+  preferredContactMethod?: PreferredContactMethod;
+  isDoNotContact?: boolean;
   followUpDate: string;
   followUpTime: string;
   scheduledAt: string;
   bucket: FollowUpBucket;
   stageCategory?: FollowUpStageCategory;
   stageKey?: FollowUpSevenStageKey;
+  outcomeStageKey?: FollowUpTenCategoryKey;
   activityKey?: FutureFollowUpActivityKey;
   futureStageKey?: FollowUpSevenStageKey;
   futureStageLabel?: string;
@@ -1031,7 +1078,11 @@ export interface SalesFollowUpItem {
   reportingHierarchy?: LeadReportingHierarchy;
   journeyProgress?: number;
   journeyProgressStage?: string;
+  journeyMilestones?: IJourneyMilestoneRecord[];
   negotiation?: INegotiationDetails;
+  dealDone?: IDealDone;
+  meetingPlan?: IMeetingPlan;
+  siteVisitPlan?: ISiteVisitPlan;
   lastActivity?: string;
   lastActivityAt?: string;
   lastFollowUpOutcome?: FollowUpOutcome;
@@ -1070,6 +1121,7 @@ export interface SalesFollowUpScheduleData {
   counts: SalesFollowUpScheduleCounts;
   stageCounts?: SalesFollowUpScheduleStageSummary;
   sevenStageCounts?: SalesFollowUpScheduleSevenStageSummary;
+  outcomeStageCounts?: SalesFollowUpOutcomeCategorySummary;
   futureStageMatrix?: FutureFollowUpMatrixRow[];
   futureMatrixTotal?: number;
   outcomesSummary?: SalesFollowUpOutcomesSummary;
@@ -1112,7 +1164,9 @@ export interface ManagerPendingOverdueLeadItem {
   taskId?: string;
   customerName: string;
   mobile: string;
+  normalizedMobile?: string;
   projectName?: string;
+  preferredContactMethod?: PreferredContactMethod;
   price?: string;
   assignedAgentId: string;
   assignedAgentName: string;
@@ -1141,7 +1195,11 @@ export interface ManagerPendingOverdueLeadItem {
   isDoNotContact?: boolean;
   journeyProgress?: number;
   journeyProgressStage?: string;
+  journeyMilestones?: IJourneyMilestoneRecord[];
   negotiation?: INegotiationDetails;
+  dealDone?: IDealDone;
+  meetingPlan?: IMeetingPlan;
+  siteVisitPlan?: ISiteVisitPlan;
 }
 
 export interface ManagerPendingAgentBreakdownItem {
@@ -1194,8 +1252,9 @@ export interface ManagerPendingFollowUpsResult {
   };
 }
 
-export type JourneyQualificationPercentageLabel = '10%' | '20%' | '30%' | '40%' | '60%' | '100%';
-export type MatrixQualificationPercentageLabel = '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%';
+export type JourneyQualificationPercentageLabel = '0%' | '5%' | '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%';
+export type MatrixQualificationPercentageLabel = '0%' | '5%' | '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%';
+export type MatrixQualificationCategory = 'HOT' | 'WARM' | 'COLD' | 'COMPLETED';
 
 export interface QualifiedJourneyProspectItem {
   enquiryId: string;
@@ -1222,6 +1281,7 @@ export interface QualifiedJourneyProspectItem {
   journeyProgressStage: string;
   matrixPercentage?: number;
   matrixPercentageLabel?: MatrixQualificationPercentageLabel;
+  qualificationCategory?: MatrixQualificationCategory;
   priority: 'HOT' | 'POSSIBLE';
   isBantQualified: boolean;
   calculatedScore?: number;
@@ -1238,6 +1298,7 @@ export interface QualifiedJourneyProspectItem {
 }
 
 export interface LeadQualificationOverviewQuery {
+  category?: MatrixQualificationCategory;
   priority?: 'HOT' | 'POSSIBLE';
   journeyProgress?: number;
   matrixProgress?: number;
@@ -1270,9 +1331,14 @@ export interface LeadQualificationOverviewResult {
     matrixPercentages?: MatrixQualificationPercentageLabel[];
     matrixPercentValues?: number[];
     matrixHotRow?: { values: number[] };
+    matrixWarmRow?: { values: number[] };
+    matrixColdRow?: { values: number[] };
     matrixPossRow?: { values: number[] };
     matrixHotCount?: number;
+    matrixWarmCount?: number;
+    matrixColdCount?: number;
     matrixPossCount?: number;
+    completedDealsCount?: number;
     matrixTotalLeads?: number;
     totalActiveLeads: number;
     progressedLeadsCount: number;
@@ -1336,7 +1402,7 @@ export interface AgentWorkloadRecordItem {
   remark?: string;
   createdAt?: string;
   updatedAt?: string;
-  todayStageKey?: FollowUpSevenStageKey;
+  todayStageKey?: FollowUpTenCategoryKey;
   todayStageLabel?: string;
   todayActivityNote?: string;
   todayActivityAt?: string;
@@ -1365,7 +1431,7 @@ export interface GetAgentWorkloadRecordsQuery {
   category: AgentWorkloadCategory;
   search?: string;
   stage?: string;
-  stageKey?: FollowUpSevenStageKey;
+  stageKey?: FollowUpTenCategoryKey;
   project?: string;
   purpose?: string;
   taskStatus?: string;

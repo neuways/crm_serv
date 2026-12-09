@@ -211,6 +211,8 @@ followUpTaskSchema.index(
 );
 followUpTaskSchema.index({ assignedTo: 1, status: 1 });
 followUpTaskSchema.index({ followUpDate: 1, status: 1 });
+followUpTaskSchema.index({ status: 1, followUpDate: 1 });
+followUpTaskSchema.index({ status: 1, assignedTo: 1, followUpDate: 1 });
 followUpTaskSchema.index({ enquiryId: 1, status: 1, followUpDate: 1 });
 
 export const FollowUpTask = model<IFollowUpTask>(

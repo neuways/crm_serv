@@ -99,12 +99,15 @@ export interface IDealDone {
 }
 
 export type JourneyMilestoneKey =
+  | 'NO_ANSWER'
+  | 'CALL_BACK_REQUESTED'
   | 'CONNECTED'
   | 'DETAILS_SHARED'
   | 'MEETING_SCHEDULED'
-  | 'SITE_VISIT_PLANNED'
   | 'MEETING_DONE'
+  | 'SITE_VISIT_PLANNED'
   | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION'
   | 'DEAL_DONE';
 
 export interface IJourneyMilestoneRecord {
@@ -543,12 +546,15 @@ const enquirySchema = new Schema<IEnquiry>(
           key: {
             type: String,
             enum: [
+              'NO_ANSWER',
+              'CALL_BACK_REQUESTED',
               'CONNECTED',
               'DETAILS_SHARED',
               'MEETING_SCHEDULED',
-              'SITE_VISIT_PLANNED',
               'MEETING_DONE',
+              'SITE_VISIT_PLANNED',
               'SITE_VISIT_COMPLETED',
+              'NEGOTIATION',
               'DEAL_DONE'
             ],
             required: true
@@ -869,9 +875,12 @@ enquirySchema.index(
 // 3. Query support indexes
 enquirySchema.index({ assignedTo: 1, status: 1 });
 enquirySchema.index({ assignedTo: 1, status: 1, nextFollowUpAt: 1 });
+enquirySchema.index({ assignedTo: 1, status: 1, createdAt: -1 });
 enquirySchema.index({ assignedTo: 1, lastFollowUpOutcome: 1, status: 1 });
 enquirySchema.index({ 'rejection.closureType': 1, status: 1 });
 enquirySchema.index({ assignedTo: 1, managerId: 1, status: 1 });
+enquirySchema.index({ status: 1, currentStage: 1, createdAt: -1 });
+enquirySchema.index({ 'dealDone.isConfirmed': 1, status: 1, 'dealDone.confirmedAt': -1 });
 enquirySchema.index({ unassignedReason: 1 });
 enquirySchema.index({ createdAt: -1 });
 enquirySchema.index({ updatedAt: -1 });

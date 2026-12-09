@@ -3,6 +3,7 @@ import { connectDB, disconnectDB } from "./config/db.js";
 import { env } from "./config/env.js";
 import { enquiryService } from "./services/enquiry.service.js";
 import { bulkImportService } from "./services/bulk-import.service.js";
+import { notificationSchedulerService } from "./services/notification-scheduler.service.js";
 
 const startServer = async () => {
   // Fail-Fast: Require successful database connection before starting HTTP listener
@@ -16,6 +17,8 @@ const startServer = async () => {
     bulkImportService.recoverInterruptedImports().catch((recErr) => {
       console.warn('[Neuways CRM] Bulk import recovery warning:', recErr);
     });
+    // Background reminder, overdue/SLA, and failed-push retry scheduler
+    notificationSchedulerService.start();
   } catch (_error) {
     console.error("\n======================================================");
     console.error("[Neuways CRM] Fatal Database Connection Failure");
@@ -51,6 +54,7 @@ const startServer = async () => {
     console.log(
       `\n[Neuways CRM] Received ${signal}. Shutting down gracefully...`,
     );
+    notificationSchedulerService.stop();
     server.close(async () => {
       await disconnectDB();
       console.log("[Neuways CRM] HTTP server closed.");

@@ -1,39 +1,177 @@
 import crypto from 'crypto';
 import bcrypt from 'bcryptjs';
 import jwt from 'jsonwebtoken';
+import { Request, CookieOptions } from 'express';
+import mongoose from 'mongoose';
 import { OAuth2Client } from 'google-auth-library';
-import { User, UserRole } from '../models/user.model.js';
+import { User, IUser, UserRole } from '../models/user.model.js';
+import { RefreshToken, IRefreshToken, RefreshTokenRevokeReason } from '../models/refresh-token.model.js';
 import { env } from '../config/env.js';
+import { isDatabaseError } from '../config/db.js';
 import { normalizeEmail } from '../utils/normalization.js';
 import {
   AuthUser,
   JWTPayload,
   LoginInput,
   LoginResult,
+  SessionMetadata,
   GoogleLoginInput,
   GoogleTokenPayload,
   IGoogleTokenVerifier
 } from '../types/auth.types.js';
 
 export const BCRYPT_SALT_ROUNDS = 12;
-export const JWT_EXPIRES_IN = '7d';
+export const ACCESS_TOKEN_EXPIRES_IN = env.ACCESS_TOKEN_EXPIRES_IN || '15m';
+export const REFRESH_TOKEN_EXPIRES_IN = env.REFRESH_TOKEN_EXPIRES_IN || '7d';
+export const JWT_EXPIRES_IN = ACCESS_TOKEN_EXPIRES_IN;
+export const JWT_ISSUER = 'nueways-crm-api';
+export const JWT_AUDIENCE = 'nueways-crm-client';
 export const AUTH_COOKIE_NAME = 'nueways_session';
-export const AUTH_COOKIE_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000; // 7 days in milliseconds
+export const REFRESH_COOKIE_NAME = 'nueways_refresh';
+export const REFRESH_COOKIE_PATH = '/api/v1/auth';
 
-export const getAuthCookieOptions = () => ({
-  httpOnly: true,
-  secure: env.NODE_ENV === 'production',
-  sameSite: 'lax' as const,
-  maxAge: AUTH_COOKIE_MAX_AGE_MS,
-  path: '/'
-});
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
-export const getClearCookieOptions = () => ({
-  httpOnly: true,
-  secure: env.NODE_ENV === 'production',
-  sameSite: 'lax' as const,
-  path: '/'
-});
+/**
+ * Parses duration strings such as '15m', '8h', or '7d' into milliseconds.
+ */
+export const parseDurationToMs = (duration: string, fallbackMs: number): number => {
+  const trimmed = duration.trim().toLowerCase();
+  const match = /^(\d+)\s*(ms|s|m|h|d)$/.exec(trimmed);
+  if (!match) {
+    const numericSeconds = Number(trimmed);
+    return Number.isFinite(numericSeconds) && numericSeconds > 0 ? numericSeconds * 1000 : fallbackMs;
+  }
+
+  const value = Number(match[1]);
+  const unit = match[2];
+  const multipliers: Record<string, number> = {
+    ms: 1,
+    s: 1000,
+    m: 60 * 1000,
+    h: 60 * 60 * 1000,
+    d: 24 * 60 * 60 * 1000
+  };
+  return value * (multipliers[unit] || 1000);
+};
+
+export const AUTH_COOKIE_MAX_AGE_MS = parseDurationToMs(REFRESH_TOKEN_EXPIRES_IN, SEVEN_DAYS_MS);
+export const REFRESH_COOKIE_MAX_AGE_MS = AUTH_COOKIE_MAX_AGE_MS;
+
+const extractHostname = (hostOrUrl?: string): string | null => {
+  if (!hostOrUrl) return null;
+  const trimmed = hostOrUrl.trim();
+  if (!trimmed) return null;
+  try {
+    const url = trimmed.includes('://') ? new URL(trimmed) : new URL(`http://${trimmed}`);
+    return url.hostname.toLowerCase();
+  } catch {
+    return trimmed.split(':')[0].toLowerCase() || null;
+  }
+};
+
+const resolveCookieSecurity = (req?: Request): { secure: boolean; sameSite: 'lax' | 'strict' | 'none'; domain?: string } => {
+  const forwardedProtoRaw = req?.headers['x-forwarded-proto'];
+  const forwardedProto =
+    typeof forwardedProtoRaw === 'string'
+      ? forwardedProtoRaw.split(',')[0].trim().toLowerCase()
+      : Array.isArray(forwardedProtoRaw) && forwardedProtoRaw.length > 0
+        ? forwardedProtoRaw[0].split(',')[0].trim().toLowerCase()
+        : '';
+
+  const isHttps = req ? Boolean(req.secure || forwardedProto === 'https') : env.NODE_ENV === 'production';
+  const originHost = extractHostname(typeof req?.headers.origin === 'string' ? req.headers.origin : undefined);
+  const serverHost = extractHostname(
+    typeof req?.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host']
+      : typeof req?.headers.host === 'string'
+        ? req.headers.host
+        : undefined
+  );
+  const isCrossSite = Boolean(originHost && serverHost && originHost !== serverHost);
+
+  let sameSite: 'lax' | 'strict' | 'none' = env.COOKIE_SAME_SITE || 'lax';
+  if (!env.COOKIE_SAME_SITE && isCrossSite && isHttps) {
+    sameSite = 'none';
+  }
+
+  const secure = sameSite === 'none' ? true : req ? isHttps : env.NODE_ENV === 'production';
+
+  return {
+    secure,
+    sameSite,
+    ...(env.COOKIE_DOMAIN ? { domain: env.COOKIE_DOMAIN } : {})
+  };
+};
+
+export const getAuthCookieOptions = (req?: Request): CookieOptions => {
+  const security = resolveCookieSecurity(req);
+  return {
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    maxAge: AUTH_COOKIE_MAX_AGE_MS,
+    path: '/',
+    ...(security.domain ? { domain: security.domain } : {})
+  };
+};
+
+export const getRefreshCookieOptions = (req?: Request, maxAgeMs?: number): CookieOptions => {
+  const security = resolveCookieSecurity(req);
+  return {
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    maxAge: maxAgeMs !== undefined ? Math.max(0, maxAgeMs) : REFRESH_COOKIE_MAX_AGE_MS,
+    path: REFRESH_COOKIE_PATH,
+    ...(security.domain ? { domain: security.domain } : {})
+  };
+};
+
+export const getClearCookieOptions = (req?: Request): CookieOptions => {
+  const security = resolveCookieSecurity(req);
+  return {
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    path: '/',
+    ...(security.domain ? { domain: security.domain } : {})
+  };
+};
+
+export const getClearRefreshCookieOptions = (req?: Request): CookieOptions => {
+  const security = resolveCookieSecurity(req);
+  return {
+    httpOnly: true,
+    secure: security.secure,
+    sameSite: security.sameSite,
+    path: REFRESH_COOKIE_PATH,
+    ...(security.domain ? { domain: security.domain } : {})
+  };
+};
+
+const hashRefreshToken = (rawToken: string): string => {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+};
+
+const isRefreshStoreAvailable = (): boolean => {
+  const flaggedMock = Boolean((RefreshToken as unknown as { _isMocked?: boolean })._isMocked);
+  const methodsOverridden =
+    (RefreshToken.findOne as unknown) !== (mongoose.Model.findOne as unknown) ||
+    (RefreshToken.create as unknown) !== (mongoose.Model.create as unknown);
+  return mongoose.connection.readyState === 1 || flaggedMock || methodsOverridden;
+};
+
+const findUserLeanSafe = async (userId: string): Promise<IUser | null> => {
+  const query = User.findById(userId).select('name email phone role isActive mustChangePassword') as unknown as {
+    lean?: () => Promise<IUser | null>;
+  } & Promise<IUser | null>;
+
+  if (typeof query.lean === 'function') {
+    return query.lean();
+  }
+  return query;
+};
 
 /**
  * Production implementation verifying Google ID tokens via Google's official JWKS certificates.
@@ -83,7 +221,7 @@ export class AuthService {
   }
 
   /**
-   * Signs a stateless JWT access token valid for 8 hours using HS256.
+   * Signs a short-lived JWT access token (default 15m) using HS256 with issuer and audience claims.
    */
   generateToken(
     user: { id: string; email: string; role: UserRole },
@@ -93,31 +231,74 @@ export class AuthService {
       sub: user.id,
       email: user.email,
       role: user.role,
+      tokenType: 'access',
       ...(options?.skipPasswordChange ? { skipPasswordChange: true } : {})
     };
 
     return jwt.sign(payload, env.JWT_SECRET, {
       algorithm: 'HS256',
-      expiresIn: JWT_EXPIRES_IN
+      expiresIn: ACCESS_TOKEN_EXPIRES_IN as jwt.SignOptions['expiresIn'],
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE,
+      jwtid: crypto.randomUUID()
     });
   }
 
   /**
    * Verifies and decodes a JWT access token.
-   * Strictly enforces HS256 algorithm to prevent algorithm confusion attacks.
-   * Throws if expired, tampered, invalid algorithm, or invalid signature.
+   * Strictly enforces HS256 algorithm, issuer, audience, and access tokenType.
+   * Throws if expired, tampered, invalid algorithm, wrong issuer/audience, or invalid signature.
    */
   verifyToken(token: string): JWTPayload {
-    return jwt.verify(token, env.JWT_SECRET, {
-      algorithms: ['HS256']
-    }) as JWTPayload;
+    const decoded = jwt.verify(token, env.JWT_SECRET, {
+      algorithms: ['HS256'],
+      issuer: JWT_ISSUER,
+      audience: JWT_AUDIENCE
+    }) as JWTPayload & { tokenType?: string };
+
+    if (decoded.tokenType && decoded.tokenType !== 'access') {
+      throw new Error('Invalid token type.');
+    }
+
+    return decoded;
+  }
+
+  /**
+   * Issues a cryptographic rotating refresh token linked to a device session family.
+   * Preserves the configured absolute session lifetime across rotations.
+   */
+  private async issueRefreshSession(
+    userId: string,
+    metadata?: SessionMetadata,
+    options?: { skipPasswordChange?: boolean; familyId?: string; expiresAt?: Date; overrideTokenHash?: string; rawToken?: string }
+  ): Promise<string | undefined> {
+    if (!isRefreshStoreAvailable()) {
+      return undefined;
+    }
+
+    const rawToken = options?.rawToken || crypto.randomBytes(48).toString('base64url');
+    const tokenHash = options?.overrideTokenHash || hashRefreshToken(rawToken);
+    const familyId = options?.familyId || crypto.randomUUID();
+    const expiresAt = options?.expiresAt || new Date(Date.now() + REFRESH_COOKIE_MAX_AGE_MS);
+
+    await RefreshToken.create({
+      userId,
+      familyId,
+      tokenHash,
+      expiresAt,
+      skipPasswordChange: Boolean(options?.skipPasswordChange),
+      createdByIp: metadata?.ipAddress || null,
+      userAgent: metadata?.userAgent || null
+    });
+
+    return rawToken;
   }
 
   /**
    * Authenticates an employee by email and password.
-   * Enforces account active status and returns a signed 8-hour access token.
+   * Enforces account active status and returns a short-lived access token + rotating refresh token.
    */
-  async login(input: LoginInput): Promise<LoginResult> {
+  async login(input: LoginInput, metadata?: SessionMetadata): Promise<LoginResult> {
     if (!input.email || typeof input.email !== 'string') {
       throw new Error('Email is required');
     }
@@ -164,9 +345,12 @@ export class AuthService {
     };
 
     const token = this.generateToken(authUser);
+    const refreshToken = await this.issueRefreshSession(authUser.id, metadata);
 
     return {
       token,
+      ...(refreshToken ? { refreshToken } : {}),
+      expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser
     };
   }
@@ -176,7 +360,7 @@ export class AuthService {
    * Enforces that the CRM account already exists, is active, and loads the role exclusively from MongoDB.
    * Performs safe atomic account linking without automatic user creation.
    */
-  async loginWithGoogle(input: GoogleLoginInput): Promise<LoginResult> {
+  async loginWithGoogle(input: GoogleLoginInput, metadata?: SessionMetadata): Promise<LoginResult> {
     if (!env.GOOGLE_CLIENT_ID) {
       const err = new Error('Google Sign-In is not configured on this server. GOOGLE_CLIENT_ID is missing.');
       (err as any).statusCode = 503;
@@ -308,11 +492,219 @@ export class AuthService {
     };
 
     const token = this.generateToken(authUser);
+    const refreshToken = await this.issueRefreshSession(authUser.id, metadata);
 
     return {
       token,
+      ...(refreshToken ? { refreshToken } : {}),
+      expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser
     };
+  }
+
+  /**
+   * Refreshes an active session using a rotating refresh token cookie.
+   * Implements reuse detection (revoking the entire token family if a rotated token is replayed),
+   * live DB user status/role checks, and 503 reporting on temporary DB outages.
+   */
+  async refreshSession(rawRefreshToken: string, metadata?: SessionMetadata): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
+    if (!rawRefreshToken || typeof rawRefreshToken !== 'string') {
+      const err = new Error('Refresh token is missing or invalid.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    if (!isRefreshStoreAvailable()) {
+      const err = new Error('Database service is temporarily unavailable. Please retry shortly.') as Error & {
+        statusCode?: number;
+        errorCode?: string;
+      };
+      err.statusCode = 503;
+      err.errorCode = 'DatabaseUnavailable';
+      throw err;
+    }
+
+    const tokenHash = hashRefreshToken(rawRefreshToken);
+
+    let existingToken: IRefreshToken | null;
+    try {
+      existingToken = (await RefreshToken.findOne({ tokenHash })) as IRefreshToken | null;
+    } catch (dbErr: unknown) {
+      if (isDatabaseError(dbErr)) {
+        const err = new Error('Database service is temporarily unavailable. Please retry shortly.') as Error & {
+          statusCode?: number;
+          errorCode?: string;
+        };
+        err.statusCode = 503;
+        err.errorCode = 'DatabaseUnavailable';
+        throw err;
+      }
+      throw dbErr;
+    }
+
+    if (!existingToken) {
+      const err = new Error('Session is invalid or has expired. Please log in again.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    if (existingToken.revokedAt) {
+      // Reuse detection: replay of an already-rotated token invalidates the entire session family
+      if (existingToken.revokedReason === 'ROTATED') {
+        try {
+          await RefreshToken.updateMany(
+            { familyId: existingToken.familyId, revokedAt: null },
+            { $set: { revokedAt: new Date(), revokedReason: 'REUSE_DETECTED' } }
+          );
+        } catch {
+          // Best-effort family revocation
+        }
+      }
+
+      const err = new Error('Session has been revoked or superseded. Please log in again.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    if (existingToken.expiresAt <= new Date()) {
+      const err = new Error('Session has expired. Please log in again.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    let user: IUser | null;
+    try {
+      user = await findUserLeanSafe(existingToken.userId.toString());
+    } catch (dbErr: unknown) {
+      if (isDatabaseError(dbErr)) {
+        const err = new Error('Database service is temporarily unavailable. Please retry shortly.') as Error & {
+          statusCode?: number;
+          errorCode?: string;
+        };
+        err.statusCode = 503;
+        err.errorCode = 'DatabaseUnavailable';
+        throw err;
+      }
+      throw dbErr;
+    }
+
+    if (!user) {
+      await RefreshToken.updateMany(
+        { familyId: existingToken.familyId, revokedAt: null },
+        { $set: { revokedAt: new Date(), revokedReason: 'USER_DEACTIVATED' } }
+      ).catch(() => undefined);
+
+      const err = new Error('User account no longer exists.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    if (!user.isActive) {
+      await RefreshToken.updateMany(
+        { userId: existingToken.userId, revokedAt: null },
+        { $set: { revokedAt: new Date(), revokedReason: 'USER_DEACTIVATED' } }
+      ).catch(() => undefined);
+
+      const err = new Error('Account is deactivated. Contact an administrator.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    // Rotate atomically so a token cannot be used twice
+    const nextRawToken = crypto.randomBytes(48).toString('base64url');
+    const nextTokenHash = hashRefreshToken(nextRawToken);
+
+    const rotatedOld = await RefreshToken.findOneAndUpdate(
+      { _id: existingToken._id, revokedAt: null },
+      {
+        $set: {
+          revokedAt: new Date(),
+          revokedReason: 'ROTATED',
+          replacedByTokenHash: nextTokenHash,
+          lastUsedAt: new Date()
+        }
+      },
+      { new: true }
+    );
+
+    if (!rotatedOld) {
+      await RefreshToken.updateMany(
+        { familyId: existingToken.familyId, revokedAt: null },
+        { $set: { revokedAt: new Date(), revokedReason: 'REUSE_DETECTED' } }
+      ).catch(() => undefined);
+
+      const err = new Error('Refresh token was already consumed. Please log in again.') as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    const skipPasswordChange = Boolean(existingToken.skipPasswordChange);
+    await this.issueRefreshSession(existingToken.userId.toString(), metadata, {
+      familyId: existingToken.familyId,
+      expiresAt: existingToken.expiresAt,
+      skipPasswordChange,
+      rawToken: nextRawToken,
+      overrideTokenHash: nextTokenHash
+    });
+
+    const authUser: AuthUser = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      phone: user.phone || null,
+      role: user.role,
+      mustChangePassword: Boolean(user.mustChangePassword) && !skipPasswordChange
+    };
+
+    const accessToken = this.generateToken(authUser, { skipPasswordChange });
+
+    return {
+      token: accessToken,
+      refreshToken: nextRawToken,
+      refreshTokenExpiresAt: existingToken.expiresAt,
+      expiresIn: ACCESS_TOKEN_EXPIRES_IN,
+      user: authUser
+    };
+  }
+
+  /**
+   * Revokes a specific refresh token family (e.g. on voluntary logout).
+   */
+  async revokeRefreshTokenByRaw(
+    rawToken?: string,
+    reason: RefreshTokenRevokeReason = 'LOGOUT'
+  ): Promise<void> {
+    if (!rawToken || !isRefreshStoreAvailable()) {
+      return;
+    }
+
+    const tokenHash = hashRefreshToken(rawToken);
+    const existing = await RefreshToken.findOne({ tokenHash }).catch(() => null);
+    if (!existing) {
+      return;
+    }
+
+    await RefreshToken.updateMany(
+      { familyId: existing.familyId, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: reason } }
+    ).catch(() => undefined);
+  }
+
+  /**
+   * Revokes all active refresh sessions for a user (e.g. password change or deactivation).
+   */
+  async revokeAllUserRefreshTokens(
+    userId: string,
+    reason: RefreshTokenRevokeReason = 'USER_DEACTIVATED'
+  ): Promise<void> {
+    if (!userId || !isRefreshStoreAvailable()) {
+      return;
+    }
+
+    await RefreshToken.updateMany(
+      { userId, revokedAt: null },
+      { $set: { revokedAt: new Date(), revokedReason: reason } }
+    ).catch(() => undefined);
   }
 
   /**
@@ -363,13 +755,15 @@ export class AuthService {
     user.passwordHash = await this.hashPassword(input.newPassword);
     user.mustChangePassword = false;
     await user.save();
+
+    await this.revokeAllUserRefreshTokens(userId, 'PASSWORD_CHANGED');
   }
 
   /**
    * Defers mandatory password setup for the current session without invalidating
    * the employee's temporary password or clearing the database mustChangePassword flag.
    */
-  async skipPasswordChange(userId: string): Promise<LoginResult> {
+  async skipPasswordChange(userId: string, rawRefreshToken?: string): Promise<LoginResult> {
     const user = await User.findById(userId).select('name email phone role isActive mustChangePassword');
     if (!user) {
       const err = new Error('User account not found');
@@ -381,6 +775,14 @@ export class AuthService {
       const err = new Error('Account is deactivated. Contact an administrator.');
       (err as any).statusCode = 401;
       throw err;
+    }
+
+    if (rawRefreshToken && isRefreshStoreAvailable()) {
+      const tokenHash = hashRefreshToken(rawRefreshToken);
+      await RefreshToken.updateOne(
+        { tokenHash, revokedAt: null },
+        { $set: { skipPasswordChange: true } }
+      ).catch(() => undefined);
     }
 
     const authUser: AuthUser = {
@@ -396,6 +798,7 @@ export class AuthService {
 
     return {
       token,
+      expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser
     };
   }

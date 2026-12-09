@@ -145,5 +145,7 @@ userSchema.pre('save', function (next) {
 });
 
 userSchema.index({ normalizedPhone: 1 }, { sparse: true });
+userSchema.index({ role: 1, isActive: 1, managerId: 1 });
+userSchema.index({ managerId: 1, isActive: 1 });
 
 export const User = model<IUser>('User', userSchema, 'users');

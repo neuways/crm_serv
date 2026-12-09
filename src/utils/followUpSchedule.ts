@@ -249,19 +249,26 @@ export function classifyFollowUpBucket(
   return 'TODAY';
 }
 
+export type QualificationCategory = 'HOT' | 'WARM' | 'COLD' | 'COMPLETED';
+export type MatrixGridCategory = 'HOT' | 'WARM' | 'COLD';
+
 export type JourneyMilestoneKey =
+  | 'NO_ANSWER'
+  | 'CALL_BACK_REQUESTED'
   | 'CONNECTED'
   | 'DETAILS_SHARED'
   | 'MEETING_SCHEDULED'
-  | 'SITE_VISIT_PLANNED'
   | 'MEETING_DONE'
+  | 'SITE_VISIT_PLANNED'
   | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION'
   | 'DEAL_DONE';
 
 export interface JourneyProgressInfo {
   key: JourneyMilestoneKey;
   percentage: number;
   label: string;
+  category: QualificationCategory;
 }
 
 export interface JourneyMilestoneRecordLike {
@@ -274,32 +281,52 @@ export interface JourneyMilestoneRecordLike {
 }
 
 export const CUSTOMER_JOURNEY_MILESTONES: ReadonlyArray<JourneyProgressInfo> = [
-  { key: 'CONNECTED', percentage: 10, label: 'Connected & Discussed' },
-  { key: 'DETAILS_SHARED', percentage: 20, label: 'Details Shared' },
-  { key: 'MEETING_SCHEDULED', percentage: 30, label: 'Meeting Planned' },
-  { key: 'SITE_VISIT_PLANNED', percentage: 40, label: 'Site Visit Planned' },
-  { key: 'MEETING_DONE', percentage: 40, label: 'Meeting Done' },
-  { key: 'SITE_VISIT_COMPLETED', percentage: 60, label: 'Site Visit Done' },
-  { key: 'DEAL_DONE', percentage: 100, label: 'Deal Done' }
+  { key: 'NO_ANSWER', percentage: 0, label: 'No Answer', category: 'COLD' },
+  { key: 'CALL_BACK_REQUESTED', percentage: 5, label: 'Call Back Requested', category: 'COLD' },
+  { key: 'CONNECTED', percentage: 10, label: 'Connected & Discussed', category: 'COLD' },
+  { key: 'DETAILS_SHARED', percentage: 20, label: 'Details Shared', category: 'WARM' },
+  { key: 'MEETING_SCHEDULED', percentage: 30, label: 'Meeting Planned', category: 'WARM' },
+  { key: 'MEETING_DONE', percentage: 40, label: 'Meeting Done', category: 'HOT' },
+  { key: 'SITE_VISIT_PLANNED', percentage: 50, label: 'Site Visit Planned', category: 'WARM' },
+  { key: 'SITE_VISIT_COMPLETED', percentage: 60, label: 'Site Visit Done', category: 'HOT' },
+  { key: 'NEGOTIATION', percentage: 80, label: 'Negotiation', category: 'HOT' },
+  { key: 'DEAL_DONE', percentage: 100, label: 'Deal Done', category: 'COMPLETED' }
 ];
+
+export const MATRIX_QUALIFICATION_PERCENT_VALUES = [0, 5, 10, 20, 30, 40, 50, 60, 80] as const;
+export const MATRIX_QUALIFICATION_PERCENTAGES = [
+  '0%',
+  '5%',
+  '10%',
+  '20%',
+  '30%',
+  '40%',
+  '50%',
+  '60%',
+  '80%'
+] as const;
 
 export const JOURNEY_QUALIFICATION_PERCENTAGES = [
   '10%',
   '20%',
   '30%',
   '40%',
+  '50%',
   '60%',
+  '80%',
   '100%'
 ] as const;
 
-export const JOURNEY_QUALIFICATION_PERCENT_VALUES = [10, 20, 30, 40, 60, 100] as const;
+export const JOURNEY_QUALIFICATION_PERCENT_VALUES = [10, 20, 30, 40, 50, 60, 80, 100] as const;
 
 export const JOURNEY_QUALIFICATION_STAGES = [
   { percentage: 10, percentageLabel: '10%' as const, stageLabel: 'Connected & Discussed' },
   { percentage: 20, percentageLabel: '20%' as const, stageLabel: 'Details Shared' },
   { percentage: 30, percentageLabel: '30%' as const, stageLabel: 'Meeting Planned' },
-  { percentage: 40, percentageLabel: '40%' as const, stageLabel: 'Site Visit Planned / Meeting Done' },
+  { percentage: 40, percentageLabel: '40%' as const, stageLabel: 'Meeting Done' },
+  { percentage: 50, percentageLabel: '50%' as const, stageLabel: 'Site Visit Planned' },
   { percentage: 60, percentageLabel: '60%' as const, stageLabel: 'Site Visit Done' },
+  { percentage: 80, percentageLabel: '80%' as const, stageLabel: 'Negotiation' },
   { percentage: 100, percentageLabel: '100%' as const, stageLabel: 'Deal Done' }
 ] as const;
 
@@ -308,18 +335,32 @@ const JOURNEY_PROGRESS_MAP: Record<string, JourneyProgressInfo> = Object.fromEnt
 );
 
 const MILESTONE_ORDER_INDEX: Record<JourneyMilestoneKey, number> = {
-  CONNECTED: 0,
-  DETAILS_SHARED: 1,
-  MEETING_SCHEDULED: 2,
-  SITE_VISIT_PLANNED: 3,
-  MEETING_DONE: 4,
-  SITE_VISIT_COMPLETED: 5,
-  DEAL_DONE: 6
+  NO_ANSWER: 0,
+  CALL_BACK_REQUESTED: 1,
+  CONNECTED: 2,
+  DETAILS_SHARED: 3,
+  MEETING_SCHEDULED: 4,
+  MEETING_DONE: 5,
+  SITE_VISIT_PLANNED: 6,
+  SITE_VISIT_COMPLETED: 7,
+  NEGOTIATION: 8,
+  DEAL_DONE: 9
 };
+
+export function resolveMatrixCategoryForProgress(
+  percentage: number,
+  isCompletedDeal: boolean = false
+): QualificationCategory | null {
+  if (isCompletedDeal || percentage >= 100) return 'COMPLETED';
+  if (percentage === 40 || percentage === 60 || percentage === 80) return 'HOT';
+  if (percentage === 20 || percentage === 30 || percentage === 50) return 'WARM';
+  if (percentage === 0 || percentage === 5 || percentage === 10) return 'COLD';
+  return null;
+}
 
 /**
  * Resolves Customer Journey Progress percentage strictly from approved milestone outcomes.
- * Returns null for non-milestone / unanswered / terminal-loss outcomes without inventing values.
+ * Returns null for non-matrix / switched-off / terminal-loss outcomes without inventing values.
  */
 export function resolveJourneyProgressForOutcome(
   outcome?: string | null
@@ -332,8 +373,8 @@ export type JourneySequenceKey =
   | 'CONNECTED'
   | 'DETAILS_SHARED'
   | 'MEETING_SCHEDULED'
-  | 'SITE_VISIT_PLANNED'
   | 'MEETING_DONE'
+  | 'SITE_VISIT_PLANNED'
   | 'SITE_VISIT_COMPLETED'
   | 'NEGOTIATION'
   | 'DEAL_DONE';
@@ -345,8 +386,8 @@ export const LEAD_JOURNEY_SEQUENCE: ReadonlyArray<{
   { key: 'CONNECTED', label: 'Connected & Discussed' },
   { key: 'DETAILS_SHARED', label: 'Details Shared' },
   { key: 'MEETING_SCHEDULED', label: 'Meeting Planned' },
-  { key: 'SITE_VISIT_PLANNED', label: 'Site Visit Planned' },
   { key: 'MEETING_DONE', label: 'Meeting Done' },
+  { key: 'SITE_VISIT_PLANNED', label: 'Site Visit Planned' },
   { key: 'SITE_VISIT_COMPLETED', label: 'Site Visit Done' },
   { key: 'NEGOTIATION', label: 'Negotiation' },
   { key: 'DEAL_DONE', label: 'Deal Done' }
@@ -356,8 +397,8 @@ export const LEAD_JOURNEY_SEQUENCE_INDEX: Record<JourneySequenceKey, number> = {
   CONNECTED: 0,
   DETAILS_SHARED: 1,
   MEETING_SCHEDULED: 2,
-  SITE_VISIT_PLANNED: 3,
-  MEETING_DONE: 4,
+  MEETING_DONE: 3,
+  SITE_VISIT_PLANNED: 4,
   SITE_VISIT_COMPLETED: 5,
   NEGOTIATION: 6,
   DEAL_DONE: 7
@@ -405,7 +446,7 @@ export function getHighestCompletedJourneySequenceIndex(enquiry: any): {
     if (legacy && legacy.key in LEAD_JOURNEY_SEQUENCE_INDEX) {
       highestCompletedIndex = Math.max(
         highestCompletedIndex,
-        LEAD_JOURNEY_SEQUENCE_INDEX[legacy.key]
+        LEAD_JOURNEY_SEQUENCE_INDEX[legacy.key as JourneySequenceKey]
       );
     }
   }
@@ -476,11 +517,27 @@ export function resolveLegacyJourneyMilestone(
       (m) => m.label.toLowerCase() === trimmedLower || m.key.toLowerCase() === trimmedLower
     );
     if (byLabel) return byLabel;
+    if (trimmedLower === 'no answer / busy') return JOURNEY_PROGRESS_MAP.NO_ANSWER;
+    if (trimmedLower === 'meeting agreed') return JOURNEY_PROGRESS_MAP.MEETING_SCHEDULED;
+    if (trimmedLower === 'site visit completed') return JOURNEY_PROGRESS_MAP.SITE_VISIT_COMPLETED;
+    if (trimmedLower === 'connected') return JOURNEY_PROGRESS_MAP.CONNECTED;
   }
   if (typeof progress === 'number' && progress > 0) {
     return CUSTOMER_JOURNEY_MILESTONES.find((m) => m.percentage === progress) || null;
   }
   return null;
+}
+
+function normalizeMilestoneRecordPercentage<T extends { key: JourneyMilestoneKey; percentage: number; label?: string }>(
+  record: T
+): T {
+  const canonical = resolveJourneyProgressForOutcome(record.key);
+  if (!canonical) return record;
+  return {
+    ...record,
+    label: canonical.label,
+    percentage: canonical.percentage
+  };
 }
 
 export function sortJourneyMilestones<T extends { key: JourneyMilestoneKey }>(records: T[]): T[] {
@@ -520,7 +577,7 @@ export function computeHydratedLegacyMilestones(
 ): JourneyMilestoneRecordLike[] {
   const existing = Array.isArray(enquiry?.journeyMilestones) ? enquiry.journeyMilestones : [];
   if (existing.length > 0) {
-    return sortJourneyMilestones(existing);
+    return sortJourneyMilestones(existing.map((m) => normalizeMilestoneRecordPercentage(m)));
   }
 
   const byKey = new Map<JourneyMilestoneKey, JourneyMilestoneRecordLike>();
@@ -530,7 +587,7 @@ export function computeHydratedLegacyMilestones(
     return tA - tB;
   });
 
-  let highestPctSeen = 0;
+  let highestPctSeen = -1;
   const recordIfForward = (
     info: JourneyProgressInfo | null,
     completedAtRaw: unknown,
@@ -583,8 +640,8 @@ export function computeHydratedLegacyMilestones(
       ? (enquiry.assignedTo as any)._id
       : enquiry?.assignedTo || null;
 
-  const scalarPct = typeof enquiry?.journeyProgress === 'number' ? enquiry.journeyProgress : 0;
-  if (scalarPct > 0 || enquiry?.dealDone?.isConfirmed) {
+  const scalarPct = typeof enquiry?.journeyProgress === 'number' ? enquiry.journeyProgress : null;
+  if ((scalarPct !== null && scalarPct > 0) || (scalarPct === 0 && enquiry?.journeyProgressStage) || enquiry?.dealDone?.isConfirmed) {
     const scalarInfo =
       enquiry?.dealDone?.isConfirmed
         ? resolveJourneyProgressForOutcome('DEAL_DONE')
@@ -620,6 +677,14 @@ export function resolveLeadJourneySnapshot(
     createdAt?: Date | string | null;
     assignedTo?: unknown;
     assignedToName?: string | null;
+    negotiation?: {
+      quotedPrice?: number;
+      customerOfferedPrice?: number;
+      finalNegotiatedAmount?: number;
+      paymentTerms?: string;
+      remarks?: string;
+      updatedAt?: Date | string;
+    } | null;
     meetingPlan?: {
       isCompleted?: boolean;
       isCancelled?: boolean;
@@ -651,37 +716,47 @@ export function resolveLeadJourneySnapshot(
   journeyProgress: number;
   journeyProgressStage?: string;
   journeyMilestones: JourneyMilestoneRecordLike[];
+  hasValidQualification: boolean;
+  highestMilestoneKey?: JourneyMilestoneKey;
 } {
   const hasPersistedMilestones =
     Array.isArray(enquiry?.journeyMilestones) && enquiry.journeyMilestones.length > 0;
   const milestones = computeHydratedLegacyMilestones(enquiry, activities);
 
-  // For legacy enquiries lacking persisted journeyMilestones[], also inspect non-cancelled
+  const fallbackTsRaw =
+    enquiry?.journeyProgressUpdatedAt ||
+    enquiry?.lastFollowUpAt ||
+    enquiry?.updatedAt ||
+    enquiry?.createdAt ||
+    new Date();
+  const fallbackTs = new Date(fallbackTsRaw as any);
+  const safeTs = isNaN(fallbackTs.getTime()) ? new Date() : fallbackTs;
+  const byKey = new Map<JourneyMilestoneKey, JourneyMilestoneRecordLike>(
+    milestones.map((m) => [m.key, m])
+  );
+
+  const addIfValid = (info: JourneyProgressInfo | null, completedAt?: unknown) => {
+    if (!info || byKey.has(info.key)) return;
+    const dt = completedAt ? new Date(completedAt as any) : safeTs;
+    byKey.set(info.key, {
+      key: info.key,
+      label: info.label,
+      percentage: info.percentage,
+      completedAt: isNaN(dt.getTime()) ? safeTs : dt
+    });
+  };
+
+  let latestCorrectionMs = 0;
+  for (const act of Array.isArray(activities) ? activities : []) {
+    if (act?.type === 'JOURNEY_MILESTONE_CORRECTED' && act?.createdAt) {
+      const ts = new Date(act.createdAt).getTime();
+      if (!isNaN(ts)) latestCorrectionMs = Math.max(latestCorrectionMs, ts);
+    }
+  }
+
+  // For legacy enquiries lacking persisted journeyMilestones[], inspect non-cancelled
   // milestone subdocuments / lastFollowUpOutcome / Stage 4 DEAL_DONE monotonically.
   if (!hasPersistedMilestones) {
-    const fallbackTsRaw =
-      enquiry?.journeyProgressUpdatedAt ||
-      enquiry?.lastFollowUpAt ||
-      enquiry?.updatedAt ||
-      enquiry?.createdAt ||
-      new Date();
-    const fallbackTs = new Date(fallbackTsRaw as any);
-    const safeTs = isNaN(fallbackTs.getTime()) ? new Date() : fallbackTs;
-    const byKey = new Map<JourneyMilestoneKey, JourneyMilestoneRecordLike>(
-      milestones.map((m) => [m.key, m])
-    );
-
-    const addIfValid = (info: JourneyProgressInfo | null, completedAt?: unknown) => {
-      if (!info || byKey.has(info.key)) return;
-      const dt = completedAt ? new Date(completedAt as any) : safeTs;
-      byKey.set(info.key, {
-        key: info.key,
-        label: info.label,
-        percentage: info.percentage,
-        completedAt: isNaN(dt.getTime()) ? safeTs : dt
-      });
-    };
-
     if (enquiry?.lastFollowUpOutcome) {
       addIfValid(resolveJourneyProgressForOutcome(enquiry.lastFollowUpOutcome), enquiry.lastFollowUpAt);
     }
@@ -704,6 +779,10 @@ export function resolveLeadJourneySnapshot(
       }
     }
 
+    if (hasCompletedNegotiationRecord(enquiry)) {
+      addIfValid(resolveJourneyProgressForOutcome('NEGOTIATION'), enquiry?.negotiation?.updatedAt);
+    }
+
     if (
       enquiry?.dealDone?.isConfirmed ||
       String(enquiry?.currentStage || '').trim().toUpperCase() === 'DEAL_DONE' ||
@@ -711,43 +790,103 @@ export function resolveLeadJourneySnapshot(
     ) {
       addIfValid(resolveJourneyProgressForOutcome('DEAL_DONE'), enquiry?.dealDone?.confirmedAt);
     }
-
-    milestones.splice(0, milestones.length, ...sortJourneyMilestones(Array.from(byKey.values())));
+  } else {
+    // Reconcile pre-fix persisted milestone records where NEGOTIATION was saved without an 80% milestone
+    const negUpdatedMs = enquiry?.negotiation?.updatedAt
+      ? new Date(enquiry.negotiation.updatedAt).getTime()
+      : enquiry?.lastFollowUpAt
+      ? new Date(enquiry.lastFollowUpAt).getTime()
+      : 0;
+    if (
+      (hasCompletedNegotiationRecord(enquiry) ||
+        String(enquiry?.lastFollowUpOutcome || '').trim().toUpperCase() === 'NEGOTIATION') &&
+      !byKey.has('DEAL_DONE') &&
+      (latestCorrectionMs === 0 || negUpdatedMs >= latestCorrectionMs)
+    ) {
+      addIfValid(resolveJourneyProgressForOutcome('NEGOTIATION'), enquiry?.negotiation?.updatedAt || enquiry?.lastFollowUpAt);
+    }
+    if (
+      (enquiry?.dealDone?.isConfirmed ||
+        String(enquiry?.currentStage || '').trim().toUpperCase() === 'DEAL_DONE') &&
+      !byKey.has('DEAL_DONE') &&
+      latestCorrectionMs === 0
+    ) {
+      addIfValid(resolveJourneyProgressForOutcome('DEAL_DONE'), enquiry?.dealDone?.confirmedAt);
+    }
   }
 
-  const maxFromMilestones = milestones.reduce(
-    (max, m) => Math.max(max, Number(m.percentage) || 0),
-    0
+  const resolvedMilestones = sortJourneyMilestones(Array.from(byKey.values()));
+
+  let maxFromMilestones = -1;
+  for (const m of resolvedMilestones) {
+    const pct = resolveJourneyProgressForOutcome(m.key)?.percentage ?? Number(m.percentage);
+    if (Number.isFinite(pct) && pct > maxFromMilestones) {
+      maxFromMilestones = pct;
+    }
+  }
+
+  const scalarPct = typeof enquiry?.journeyProgress === 'number' ? enquiry.journeyProgress : null;
+  const legacyFromScalar =
+    scalarPct !== null
+      ? resolveLegacyJourneyMilestone(scalarPct, enquiry?.journeyProgressStage)
+      : null;
+
+  const hasValidQualification =
+    resolvedMilestones.length > 0 ||
+    (scalarPct !== null && scalarPct > 0) ||
+    Boolean(legacyFromScalar) ||
+    Boolean(enquiry?.dealDone?.isConfirmed) ||
+    String(enquiry?.currentStage || '').trim().toUpperCase() === 'DEAL_DONE';
+
+  if (!hasValidQualification) {
+    return {
+      journeyProgress: 0,
+      journeyProgressStage: undefined,
+      journeyMilestones: [],
+      hasValidQualification: false,
+      highestMilestoneKey: undefined
+    };
+  }
+
+  const effectivePct = Math.max(
+    scalarPct !== null ? scalarPct : 0,
+    maxFromMilestones >= 0 ? maxFromMilestones : 0,
+    legacyFromScalar ? legacyFromScalar.percentage : 0
   );
-  const scalarPct = typeof enquiry?.journeyProgress === 'number' ? enquiry.journeyProgress : 0;
-  const effectivePct = hasPersistedMilestones
-    ? Math.max(scalarPct, maxFromMilestones)
-    : Math.max(scalarPct, maxFromMilestones);
 
   let effectiveStage: string | undefined = enquiry?.journeyProgressStage || undefined;
-  if (effectivePct > 0) {
-    const highestMilestones = milestones.filter((m) => Number(m.percentage) === effectivePct);
-    if (highestMilestones.length > 0) {
-      // If scalar label explicitly matches one of the highest achieved milestones (e.g. Site Visit Planned vs Meeting Done at 40%), honor it
-      const scalarMatch = effectiveStage
-        ? highestMilestones.find(
-            (m) => m.label.toLowerCase() === effectiveStage!.trim().toLowerCase()
-          )
-        : undefined;
-      effectiveStage = scalarMatch
-        ? scalarMatch.label
-        : highestMilestones[highestMilestones.length - 1].label;
-    } else if (!effectiveStage) {
-      effectiveStage = resolveLegacyJourneyMilestone(effectivePct, undefined)?.label;
-    }
-  } else {
-    effectiveStage = undefined;
+  let highestMilestoneKey: JourneyMilestoneKey | undefined = undefined;
+
+  const highestMilestones = resolvedMilestones.filter(
+    (m) => (resolveJourneyProgressForOutcome(m.key)?.percentage ?? Number(m.percentage)) === effectivePct
+  );
+  if (highestMilestones.length > 0) {
+    const scalarMatch = effectiveStage
+      ? highestMilestones.find(
+          (m) => m.label.toLowerCase() === effectiveStage!.trim().toLowerCase()
+        )
+      : undefined;
+    const chosen = scalarMatch || highestMilestones[highestMilestones.length - 1];
+    effectiveStage = chosen.label;
+    highestMilestoneKey = chosen.key;
+  } else if (legacyFromScalar && legacyFromScalar.percentage === effectivePct) {
+    effectiveStage = legacyFromScalar.label;
+    highestMilestoneKey = legacyFromScalar.key;
+  } else if (effectivePct === 0) {
+    effectiveStage = 'No Answer';
+    highestMilestoneKey = 'NO_ANSWER';
+  } else if (!effectiveStage) {
+    const fallbackMilestone = resolveLegacyJourneyMilestone(effectivePct, undefined);
+    effectiveStage = fallbackMilestone?.label;
+    highestMilestoneKey = fallbackMilestone?.key;
   }
 
   return {
     journeyProgress: effectivePct,
     journeyProgressStage: effectiveStage,
-    journeyMilestones: milestones
+    journeyMilestones: resolvedMilestones,
+    hasValidQualification: true,
+    highestMilestoneKey
   };
 }
 
@@ -756,7 +895,7 @@ export function resolveLeadJourneySnapshot(
  * - Never decreases progress percentage.
  * - Never duplicates or overwrites already-completed milestone timestamps/agents.
  * - Rejects earlier lower milestones once a higher milestone is achieved.
- * - Leaves progress untouched on non-milestone outcomes (NO_ANSWER, SWITCHED_OFF, CALL_BACK_REQUESTED, NEGOTIATION, etc.).
+ * - Leaves progress untouched on non-matrix outcomes (SWITCHED_OFF, OTHER, terminal closures).
  */
 export function computeNextForwardJourneyState(
   currentState: {
@@ -781,14 +920,14 @@ export function computeNextForwardJourneyState(
   addedMilestone: JourneyMilestoneRecordLike | null;
 } {
   const existingMilestonesRaw = Array.isArray(currentState.journeyMilestones)
-    ? [...currentState.journeyMilestones]
+    ? currentState.journeyMilestones.map((m) => normalizeMilestoneRecordPercentage(m))
     : [];
   const existingPct = typeof currentState.journeyProgress === 'number' ? currentState.journeyProgress : 0;
   let milestones = [...existingMilestonesRaw];
   let seeded = false;
 
   // Preserve pre-existing scalar legacy milestone cleanly if array was empty
-  if (milestones.length === 0 && existingPct > 0) {
+  if (milestones.length === 0 && (existingPct > 0 || (existingPct === 0 && currentState.journeyProgressStage))) {
     const legacy = resolveLegacyJourneyMilestone(existingPct, currentState.journeyProgressStage);
     if (legacy) {
       milestones.push({
@@ -808,7 +947,10 @@ export function computeNextForwardJourneyState(
     }
   }
 
-  const maxFromArray = milestones.reduce((max, m) => Math.max(max, Number(m.percentage) || 0), 0);
+  const maxFromArray = milestones.reduce(
+    (max, m) => Math.max(max, resolveJourneyProgressForOutcome(m.key)?.percentage ?? (Number(m.percentage) || 0)),
+    0
+  );
   const currentMaxPct = Math.max(existingPct, maxFromArray);
 
   const incoming = resolveJourneyProgressForOutcome(incomingOutcome);
@@ -1046,6 +1188,137 @@ export function resolveFollowUpSevenStage(params: {
   return (
     FOLLOW_UP_SEVEN_STAGE_DEFINITIONS.find((d) => d.stageKey === resolvedKey) ||
     FOLLOW_UP_SEVEN_STAGE_DEFINITIONS[0]
+  );
+}
+
+export type FollowUpNineCategoryKey =
+  | 'NO_ANSWER'
+  | 'CALL_BACK_REQUESTED'
+  | 'CONNECTED'
+  | 'DETAILS_SHARED'
+  | 'MEETING_SCHEDULED'
+  | 'MEETING_DONE'
+  | 'SITE_VISIT_PLANNED'
+  | 'SITE_VISIT_COMPLETED'
+  | 'NEGOTIATION';
+
+export type FollowUpTenCategoryKey = FollowUpNineCategoryKey | 'DEAL_DONE';
+
+export type FollowUpOutcomeCategoryField =
+  | 'noAnswer'
+  | 'callBackRequested'
+  | 'connected'
+  | 'detailsShared'
+  | 'meetingPlanned'
+  | 'meetingDone'
+  | 'siteVisitPlanned'
+  | 'siteVisitDone'
+  | 'negotiation'
+  | 'dealDone';
+
+export interface FollowUpOutcomeCategoryDef {
+  stageKey: FollowUpTenCategoryKey;
+  label: string;
+  field: FollowUpOutcomeCategoryField;
+  stageCategory: 'CONNECTED' | 'DETAILS' | 'MEETING' | 'SITE_VISIT';
+}
+
+export const FOLLOW_UP_TEN_CATEGORY_DEFINITIONS: ReadonlyArray<FollowUpOutcomeCategoryDef> = [
+  { stageKey: 'NO_ANSWER', label: 'No Answer', field: 'noAnswer', stageCategory: 'CONNECTED' },
+  { stageKey: 'CALL_BACK_REQUESTED', label: 'Call Back Requested', field: 'callBackRequested', stageCategory: 'CONNECTED' },
+  { stageKey: 'CONNECTED', label: 'Connected & Discussed', field: 'connected', stageCategory: 'CONNECTED' },
+  { stageKey: 'DETAILS_SHARED', label: 'Details Shared', field: 'detailsShared', stageCategory: 'DETAILS' },
+  { stageKey: 'MEETING_SCHEDULED', label: 'Meeting Planned', field: 'meetingPlanned', stageCategory: 'MEETING' },
+  { stageKey: 'MEETING_DONE', label: 'Meeting Done', field: 'meetingDone', stageCategory: 'MEETING' },
+  { stageKey: 'SITE_VISIT_PLANNED', label: 'Site Visit Planned', field: 'siteVisitPlanned', stageCategory: 'SITE_VISIT' },
+  { stageKey: 'SITE_VISIT_COMPLETED', label: 'Site Visit Done', field: 'siteVisitDone', stageCategory: 'SITE_VISIT' },
+  { stageKey: 'NEGOTIATION', label: 'Negotiation', field: 'negotiation', stageCategory: 'SITE_VISIT' },
+  { stageKey: 'DEAL_DONE', label: 'Deal Done', field: 'dealDone', stageCategory: 'SITE_VISIT' }
+];
+
+export const FOLLOW_UP_NINE_CATEGORY_DEFINITIONS: ReadonlyArray<
+  FollowUpOutcomeCategoryDef & { stageKey: FollowUpNineCategoryKey }
+> = FOLLOW_UP_TEN_CATEGORY_DEFINITIONS.slice(0, 9) as ReadonlyArray<
+  FollowUpOutcomeCategoryDef & { stageKey: FollowUpNineCategoryKey }
+>;
+
+const FOLLOW_UP_TEN_CATEGORY_SET = new Set<string>(
+  FOLLOW_UP_TEN_CATEGORY_DEFINITIONS.map((d) => d.stageKey)
+);
+
+const FOLLOW_UP_NINE_CATEGORY_SET = new Set<string>(
+  FOLLOW_UP_NINE_CATEGORY_DEFINITIONS.map((d) => d.stageKey)
+);
+
+export function mapOutcomeToTenCategoryKey(outcome?: string | null): FollowUpTenCategoryKey | null {
+  if (!outcome || typeof outcome !== 'string') return null;
+  const upper = outcome.trim().toUpperCase();
+  if (FOLLOW_UP_TEN_CATEGORY_SET.has(upper)) {
+    return upper as FollowUpTenCategoryKey;
+  }
+  return null;
+}
+
+export function mapOutcomeToNineCategoryKey(outcome?: string | null): FollowUpNineCategoryKey | null {
+  if (!outcome || typeof outcome !== 'string') return null;
+  const upper = outcome.trim().toUpperCase();
+  if (FOLLOW_UP_NINE_CATEGORY_SET.has(upper)) {
+    return upper as FollowUpNineCategoryKey;
+  }
+  return null;
+}
+
+/**
+ * Classifies a scheduled Pending or Future follow-up entry into one of the exact 9 non-deal
+ * stage-wise categories (No Answer through Negotiation). Never classifies into Deal Done.
+ */
+export function resolveScheduleOutcomeCategory(params: {
+  taskPurpose?: string | null;
+  taskOutcome?: string | null;
+  latestInteractionOutcome?: string | null;
+  lastFollowUpOutcome?: string | null;
+  canonicalLeadStage?: string | null;
+  meetingCompleted?: boolean;
+  siteVisitCompleted?: boolean;
+}): FollowUpOutcomeCategoryDef & { stageKey: FollowUpNineCategoryKey } {
+  const purpose = (params.taskPurpose || '').trim().toUpperCase();
+  const stageUpper = (params.canonicalLeadStage || '').trim().toUpperCase();
+  const latestKey = mapOutcomeToNineCategoryKey(params.latestInteractionOutcome);
+  const lastKey = mapOutcomeToNineCategoryKey(params.lastFollowUpOutcome);
+  const taskKey = mapOutcomeToNineCategoryKey(params.taskOutcome);
+
+  let resolvedKey: FollowUpNineCategoryKey | null = null;
+
+  if (purpose === 'SITE_VISIT') {
+    resolvedKey = 'SITE_VISIT_PLANNED';
+  } else if (purpose === 'MEETING') {
+    resolvedKey = 'MEETING_SCHEDULED';
+  } else if (taskKey === 'CALL_BACK_REQUESTED' && (latestKey === 'NO_ANSWER' || lastKey === 'NO_ANSWER')) {
+    // Preserve No Answer classification when next retry task stores default CALL_BACK_REQUESTED fallback
+    resolvedKey = 'NO_ANSWER';
+  } else if (latestKey) {
+    resolvedKey = latestKey;
+  } else if (lastKey) {
+    resolvedKey = lastKey;
+  } else if (taskKey) {
+    resolvedKey = taskKey;
+  } else if (purpose === 'EMAIL') {
+    resolvedKey = 'DETAILS_SHARED';
+  } else if (params.siteVisitCompleted) {
+    resolvedKey = 'SITE_VISIT_COMPLETED';
+  } else if (stageUpper === 'SITE_VISIT_PLAN') {
+    resolvedKey = 'SITE_VISIT_PLANNED';
+  } else if (params.meetingCompleted) {
+    resolvedKey = 'MEETING_DONE';
+  } else if (stageUpper === 'MEETING_PLAN') {
+    resolvedKey = 'MEETING_SCHEDULED';
+  } else {
+    resolvedKey = 'CONNECTED';
+  }
+
+  return (
+    FOLLOW_UP_NINE_CATEGORY_DEFINITIONS.find((d) => d.stageKey === resolvedKey) ||
+    FOLLOW_UP_NINE_CATEGORY_DEFINITIONS[2]
   );
 }
 

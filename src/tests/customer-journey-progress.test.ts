@@ -54,22 +54,26 @@ async function runTests() {
     check(Boolean(Enquiry.schema.path('journeyMilestones')), 'Enquiry schema defines journeyMilestones');
     check(Boolean(Enquiry.schema.path('journeyProgress')), 'Enquiry schema defines journeyProgress');
     check(
-      CUSTOMER_JOURNEY_MILESTONES.length === 7,
-      'Canonical CUSTOMER_JOURNEY_MILESTONES defines all 7 milestones'
+      CUSTOMER_JOURNEY_MILESTONES.length === 10,
+      'Canonical CUSTOMER_JOURNEY_MILESTONES defines all 10 follow-up journey milestones (0% to 100%)'
     );
     check(
-      resolveJourneyProgressForOutcome('CONNECTED')?.percentage === 10 &&
+      resolveJourneyProgressForOutcome('NO_ANSWER')?.percentage === 0 &&
+        resolveJourneyProgressForOutcome('CALL_BACK_REQUESTED')?.percentage === 5 &&
+        resolveJourneyProgressForOutcome('CONNECTED')?.percentage === 10 &&
         resolveJourneyProgressForOutcome('DETAILS_SHARED')?.percentage === 20 &&
         resolveJourneyProgressForOutcome('MEETING_SCHEDULED')?.percentage === 30 &&
-        resolveJourneyProgressForOutcome('SITE_VISIT_PLANNED')?.percentage === 40 &&
         resolveJourneyProgressForOutcome('MEETING_DONE')?.percentage === 40 &&
+        resolveJourneyProgressForOutcome('SITE_VISIT_PLANNED')?.percentage === 50 &&
         resolveJourneyProgressForOutcome('SITE_VISIT_COMPLETED')?.percentage === 60 &&
+        resolveJourneyProgressForOutcome('NEGOTIATION')?.percentage === 80 &&
         resolveJourneyProgressForOutcome('DEAL_DONE')?.percentage === 100 &&
-        resolveJourneyProgressForOutcome('NEGOTIATION') === null &&
-        resolveJourneyProgressForOutcome('NO_ANSWER') === null &&
         resolveJourneyProgressForOutcome('SWITCHED_OFF') === null &&
-        resolveJourneyProgressForOutcome('CALL_BACK_REQUESTED') === null,
-      'Outcome mapping resolves exact percentages for milestones and null for non-milestones'
+        resolveJourneyProgressForOutcome('NOT_INTERESTED') === null &&
+        resolveJourneyProgressForOutcome('JUNK') === null &&
+        resolveJourneyProgressForOutcome('DEAL_LOST') === null &&
+        resolveJourneyProgressForOutcome('BOOKED_OUTER_SIDE') === null,
+      'Outcome mapping resolves exact Hot/Warm/Cold/Completed percentages and null for excluded/other outcomes'
     );
 
     const t0 = new Date('2026-12-04T09:00:00Z');
@@ -78,18 +82,18 @@ async function runTests() {
     const agent1 = { id: new Types.ObjectId().toString(), name: 'Rahul Sharma' };
     const agent2 = { id: new Types.ObjectId().toString(), name: 'Anita Manager' };
 
-    // Test both 40% milestones supported without overwriting either
+    // Test forward-only progression from Meeting Planned (30%) -> Meeting Done (40%) -> Site Visit Planned (50%) without overwriting
     let st: any = { journeyProgress: 0, journeyMilestones: [] };
     st = computeNextForwardJourneyState(st, 'MEETING_SCHEDULED', agent1, t0);
-    st = computeNextForwardJourneyState(st, 'SITE_VISIT_PLANNED', agent1, t1);
-    check(st.journeyProgress === 40 && st.journeyMilestones.length === 2, 'Site Visit Planned reaches 40%');
-    st = computeNextForwardJourneyState(st, 'MEETING_DONE', agent2, t2);
+    st = computeNextForwardJourneyState(st, 'MEETING_DONE', agent1, t1);
+    check(st.journeyProgress === 40 && st.journeyMilestones.length === 2, 'Meeting Done reaches 40%');
+    st = computeNextForwardJourneyState(st, 'SITE_VISIT_PLANNED', agent2, t2);
     check(
-      st.journeyProgress === 40 &&
+      st.journeyProgress === 50 &&
         st.journeyMilestones.length === 3 &&
-        st.journeyMilestones.some((m: any) => m.key === 'SITE_VISIT_PLANNED') &&
-        st.journeyMilestones.some((m: any) => m.key === 'MEETING_DONE'),
-      'Meeting Done retains 40% milestone alongside Site Visit Planned without overwriting'
+        st.journeyMilestones.some((m: any) => m.key === 'MEETING_DONE') &&
+        st.journeyMilestones.some((m: any) => m.key === 'SITE_VISIT_PLANNED'),
+      'Site Visit Planned advances cleanly from 40% to 50% while retaining Meeting Done milestone'
     );
 
     // Prevent duplicate milestone completion
@@ -99,8 +103,8 @@ async function runTests() {
     check(
       dupState.changed === false &&
         dupState.journeyMilestones.length === 3 &&
-        savedVisitRec?.completedAt.getTime() === t1.getTime() &&
-        savedVisitRec?.completedByName === 'Rahul Sharma',
+        savedVisitRec?.completedAt.getTime() === t2.getTime() &&
+        savedVisitRec?.completedByName === 'Anita Manager',
       'Duplicate milestone update preserves original timestamp and completing Sales Agent'
     );
 
@@ -309,7 +313,7 @@ async function runTests() {
       '12. Earlier outcomes cannot reverse or overwrite completed milestones at 60%'
     );
 
-    // Negotiation commercial status without altering Lead Stage or 60% progress
+    // Negotiation advances journey progress to 80% while saving commercial terms WITHOUT altering Lead Stage
     const stageBeforeNeg = doc.currentStage;
     await service.logQuickActivity(
       enquiryId.toString(),
@@ -323,10 +327,11 @@ async function runTests() {
     );
     check(
       doc.currentStage === stageBeforeNeg &&
-        doc.journeyProgress === 60 &&
+        doc.journeyProgress === 80 &&
+        doc.journeyProgressStage === 'Negotiation' &&
         doc.negotiation?.finalNegotiatedAmount === 9200000 &&
         doc.negotiation?.paymentTerms === '10:80:10',
-      'Negotiation saves commercial terms without changing Lead Stage or Journey Progress'
+      'Negotiation saves commercial terms and advances progress to 80% without changing Lead Stage'
     );
 
     // 13. Manager & Sales Agent see identical saved progress on GET /enquiries/:id
@@ -335,10 +340,10 @@ async function runTests() {
     check(
       salesRead.success &&
         mgrRead.success &&
-        salesRead.enquiry?.journeyProgress === 60 &&
-        mgrRead.enquiry?.journeyProgress === 60 &&
-        salesRead.enquiry?.journeyMilestones?.length === 4 &&
-        mgrRead.enquiry?.journeyMilestones?.length === 4,
+        salesRead.enquiry?.journeyProgress === 80 &&
+        mgrRead.enquiry?.journeyProgress === 80 &&
+        salesRead.enquiry?.journeyMilestones?.length === 5 &&
+        mgrRead.enquiry?.journeyMilestones?.length === 5,
       '13. Sales Agent and Manager see identical database progress and completed milestones'
     );
 
@@ -351,7 +356,7 @@ async function runTests() {
     check(
       doc.journeyProgress === 100 &&
         doc.journeyProgressStage === 'Deal Done' &&
-        doc.journeyMilestones.length === 5 &&
+        doc.journeyMilestones.length === 6 &&
         doc.journeyMilestones.some((m: any) => m.key === 'DEAL_DONE'),
       '7. Deal Done advances permanently to 100%'
     );
@@ -387,6 +392,7 @@ async function runTests() {
         doc.journeyProgress === 60 &&
         doc.journeyMilestones.length === 4 &&
         !doc.journeyMilestones.some((m: any) => m.key === 'DEAL_DONE') &&
+        !doc.journeyMilestones.some((m: any) => m.key === 'NEGOTIATION') &&
         activityStore.some((a) => a.type === 'JOURNEY_MILESTONE_CORRECTED' && a.metadata?.newProgress === 60),
       'Authorized Admin correction restores target milestone and creates append-only JOURNEY_MILESTONE_CORRECTED audit activity'
     );
@@ -399,6 +405,46 @@ async function runTests() {
     check(
       hydrated.length === 2 && hydrated[0].key === 'CONNECTED' && hydrated[1].key === 'DETAILS_SHARED',
       'Legacy hydration reconstructs chronological milestone history cleanly without duplicates'
+    );
+
+    // Pre-save legacy backfill: legacy planned meeting with null journeyProgress & empty journeyMilestones retains 30% on NO_ANSWER
+    const legacyEnqId = new Types.ObjectId();
+    const legacyEnq = wrapEnquiry({
+      _id: legacyEnqId,
+      id: legacyEnqId.toString(),
+      name: 'Legacy Meeting Lead',
+      mobile: '+919876500222',
+      normalizedMobile: '9876500222',
+      projectName: 'Neuways Residency',
+      assignedTo: salesId,
+      managerId: mgrId,
+      status: 'ACTIVE',
+      isActive: true,
+      currentStage: 'MEETING_PLAN',
+      meetingPlan: {
+        meetingDate: '2026-12-05',
+        meetingTime: '11:00',
+        meetingType: 'Office Meeting',
+        meetingLocation: 'Head Office',
+        isCompleted: false,
+        isCancelled: false,
+        status: 'PLANNED'
+      },
+      journeyProgress: null,
+      journeyMilestones: [],
+      createdAt: new Date(Date.now() - 86_400_000),
+      updatedAt: new Date(Date.now() - 86_400_000)
+    });
+    enquiryStore.push(legacyEnq);
+    await service.logQuickActivity(
+      legacyEnqId.toString(),
+      { purpose: 'CALL', outcome: 'NO_ANSWER', notes: 'No answer on legacy scheduled meeting lead' },
+      salesActor
+    );
+    check(
+      legacyEnq.journeyProgress === 30 &&
+        legacyEnq.journeyMilestones.some((m: any) => m.key === 'MEETING_SCHEDULED'),
+      'Legacy lead without saved journeyProgress backfills milestone before applying NO_ANSWER (retains 30%)'
     );
 
     console.log(`\nCustomer Journey Progress Tests Passed: ${passed} Passed, 0 Failed`);

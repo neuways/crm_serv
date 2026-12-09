@@ -789,6 +789,23 @@ async function runTests() {
       '14c. Controller returns 200 and empty state payload for valid zero-count query'
     );
 
+    for (const outcomeStageKey of ['NO_ANSWER', 'CALL_BACK_REQUESTED', 'NEGOTIATION']) {
+      statusCaptured = 0;
+      bodyCaptured = null;
+      await controller.getTeamMemberWorkloadRecords(
+        {
+          user: mgrAlphaActor,
+          params: { agentId: rahulId.toString() },
+          query: { category: 'TODAY_LEADS', stageKey: outcomeStageKey }
+        } as unknown as Request,
+        makeRes()
+      );
+      check(
+        statusCaptured === 200 && bodyCaptured?.success === true,
+        `14d. Controller TODAY_LEADS stageKey accepts ${outcomeStageKey}`
+      );
+    }
+
     console.log(`\nALL ${passed} TEAM WORKLOAD SNAPSHOT SERVER TESTS PASSED.`);
   } finally {
     (mongoose.connection as any).readyState = prevReadyState;

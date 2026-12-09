@@ -31,6 +31,11 @@ import { PropertyMapping } from '../models/property-mapping.model.js';
 import { normalizeMobile, normalizeEmail } from '../utils/normalization.js';
 import { scanSensitiveContent } from '../utils/sensitive-content.js';
 import { sanitizeErrorMessage, withOptionalTransaction, isDatabaseError } from '../config/db.js';
+import {
+  getCachedUserDirectory,
+  hasNativeUserDirectoryDb,
+  invalidateUserDirectoryCache
+} from '../utils/user-directory-cache.js';
 import { securityService } from './security.service.js';
 import { notificationService } from './notification.service.js';
 import { propertyMappingService } from './property-mapping.service.js';
@@ -42,9 +47,13 @@ import {
   computeNextForwardJourneyState,
   createEmptyFutureStageMatrix,
   extractScheduleDateKey,
+  FOLLOW_UP_NINE_CATEGORY_DEFINITIONS,
   FOLLOW_UP_SEVEN_STAGE_DEFINITIONS,
+  FOLLOW_UP_TEN_CATEGORY_DEFINITIONS,
   FollowUpBucket,
+  FollowUpNineCategoryKey,
   FollowUpSevenStageKey,
+  FollowUpTenCategoryKey,
   formatOverdueDurationLabel,
   formatOverdueSinceLabel,
   FutureFollowUpActivityKey,
@@ -55,13 +64,20 @@ import {
   JOURNEY_QUALIFICATION_PERCENT_VALUES,
   JOURNEY_QUALIFICATION_STAGES,
   MANAGER_PENDING_STAGE_DEFINITIONS,
+  MATRIX_QUALIFICATION_PERCENTAGES,
+  MATRIX_QUALIFICATION_PERCENT_VALUES,
+  QualificationCategory,
+  mapOutcomeToNineCategoryKey,
   mapOutcomeToSevenStageKey,
+  mapOutcomeToTenCategoryKey,
   resolveFollowUpSevenStage,
   resolveFutureStageProgression,
   resolveJourneyProgressForOutcome,
   resolveLeadJourneySnapshot,
   resolveLegacyJourneyMilestone,
   resolveManagerPendingSixStage,
+  resolveMatrixCategoryForProgress,
+  resolveScheduleOutcomeCategory,
   validateForwardJourneySequenceTransition,
   zonedDateTimeToUtcDate
 } from '../utils/followUpSchedule.js';
@@ -144,11 +160,16 @@ import {
   FutureFollowUpMatrixRow,
   SalesFollowUpStageCounts,
   SalesFollowUpSevenStageCounts,
+  SalesFollowUpNineStageCounts,
+  SalesFollowUpTenStageCounts,
+  SalesFollowUpOutcomeCategorySummary,
   SalesFollowUpOutcomesSummary,
   SalesFollowUpItem,
   SalesFollowUpScheduleData,
   GetSalesFollowUpScheduleResult,
   JourneyQualificationPercentageLabel,
+  MatrixQualificationCategory,
+  MatrixQualificationPercentageLabel,
   QualifiedJourneyProspectItem,
   LeadQualificationOverviewQuery,
   LeadQualificationOverviewResult,
@@ -181,6 +202,40 @@ function createEmptySevenStageCounts(): SalesFollowUpSevenStageCounts {
     siteVisitPlanned: 0,
     siteVisitDone: 0,
     dealDone: 0
+  };
+}
+
+function createEmptyNineStageCounts(): SalesFollowUpNineStageCounts {
+  return {
+    noAnswer: 0,
+    callBackRequested: 0,
+    connected: 0,
+    detailsShared: 0,
+    meetingPlanned: 0,
+    meetingDone: 0,
+    siteVisitPlanned: 0,
+    siteVisitDone: 0,
+    negotiation: 0
+  };
+}
+
+function createEmptyTenStageCounts(): SalesFollowUpTenStageCounts {
+  return {
+    ...createEmptyNineStageCounts(),
+    dealDone: 0
+  };
+}
+
+function createEmptyOutcomeStageCounts(): SalesFollowUpOutcomeCategorySummary {
+  return {
+    pending: createEmptyNineStageCounts(),
+    today: createEmptyTenStageCounts(),
+    future: createEmptyNineStageCounts(),
+    totals: {
+      pending: 0,
+      today: 0,
+      future: 0
+    }
   };
 }
 
@@ -236,6 +291,41 @@ function resolveActivitySevenStageInteraction(act: any): {
   }
   if (actType === 'DEAL_COMPLETED') {
     return { outcome: 'DEAL_DONE', stageKey: 'DEAL_DONE', stageCategory: 'SITE_VISIT' };
+  }
+  return null;
+}
+
+function resolveActivityOutcomeTenInteraction(act: any): {
+  outcome?: FollowUpOutcome;
+  outcomeStageKey: FollowUpTenCategoryKey;
+  stageCategory: FollowUpStageCategory;
+} | null {
+  if (!act) return null;
+  const rawOutcome = typeof act.outcome === 'string' ? act.outcome.trim().toUpperCase() : '';
+  const tenKeyFromOutcome = mapOutcomeToTenCategoryKey(rawOutcome);
+  if (tenKeyFromOutcome) {
+    const def = FOLLOW_UP_TEN_CATEGORY_DEFINITIONS.find((d) => d.stageKey === tenKeyFromOutcome)!;
+    return {
+      outcome: rawOutcome as FollowUpOutcome,
+      outcomeStageKey: def.stageKey,
+      stageCategory: def.stageCategory
+    };
+  }
+  const actType = String(act.type || '').trim().toUpperCase();
+  if (actType === 'MEETING_PLANNED') {
+    return { outcome: 'MEETING_SCHEDULED', outcomeStageKey: 'MEETING_SCHEDULED', stageCategory: 'MEETING' };
+  }
+  if (actType === 'MEETING_COMPLETED') {
+    return { outcome: 'MEETING_DONE', outcomeStageKey: 'MEETING_DONE', stageCategory: 'MEETING' };
+  }
+  if (actType === 'SITE_VISIT_PLANNED') {
+    return { outcome: 'SITE_VISIT_PLANNED', outcomeStageKey: 'SITE_VISIT_PLANNED', stageCategory: 'SITE_VISIT' };
+  }
+  if (actType === 'SITE_VISIT_COMPLETED') {
+    return { outcome: 'SITE_VISIT_COMPLETED', outcomeStageKey: 'SITE_VISIT_COMPLETED', stageCategory: 'SITE_VISIT' };
+  }
+  if (actType === 'DEAL_COMPLETED') {
+    return { outcome: 'DEAL_DONE', outcomeStageKey: 'DEAL_DONE', stageCategory: 'SITE_VISIT' };
   }
   return null;
 }
@@ -958,6 +1048,18 @@ export class EnquiryService {
    */
   private async resolveSupervisorTeamIds(supervisorId: string): Promise<Types.ObjectId[]> {
     let supRole: UserRole = 'MANAGER';
+    const snapshot = await getCachedUserDirectory();
+    if (snapshot) {
+      const sup = snapshot.byId.get(supervisorId);
+      if (sup?.role === 'TEAM_LEADER') {
+        supRole = 'TEAM_LEADER';
+      }
+      return this.getManagerTeamMemberIds(
+        { id: supervisorId, name: sup?.name || '', email: sup?.email || '', role: supRole },
+        true
+      );
+    }
+
     try {
       let q: any = User.findById(supervisorId);
       if (typeof q?.select === 'function') q = q.select('role');
@@ -1037,6 +1139,60 @@ export class EnquiryService {
     const actorIdStr = (actor.id || (actor as any)._id || '').toString().trim();
     const actorObjId = Types.ObjectId.isValid(actorIdStr) ? new Types.ObjectId(actorIdStr) : null;
     if (!actorObjId) return [];
+
+    const cachedDir = await getCachedUserDirectory();
+    if (cachedDir) {
+      const memberIds: Types.ObjectId[] = [];
+      const seen = new Set<string>();
+      const addCachedMember = (rawId: Types.ObjectId | string) => {
+        const idStr = rawId.toString();
+        if (!idStr || !Types.ObjectId.isValid(idStr) || seen.has(idStr)) return;
+        seen.add(idStr);
+        memberIds.push(rawId instanceof Types.ObjectId ? rawId : new Types.ObjectId(idStr));
+      };
+
+      if (actor.role === 'TEAM_LEADER') {
+        for (const u of cachedDir.users) {
+          if (
+            u.role === 'SALES' &&
+            u.isActive &&
+            u.isTeamActive !== false &&
+            extractRefId(u.managerId) === actorIdStr
+          ) {
+            addCachedMember(u._id);
+          }
+        }
+      } else {
+        const tlIdSet = new Set<string>();
+        for (const u of cachedDir.users) {
+          if (!u.isActive || u.isTeamActive === false) continue;
+          if (extractRefId(u.managerId) !== actorIdStr) continue;
+          if (u.role === 'SALES') {
+            addCachedMember(u._id);
+          } else if (u.role === 'TEAM_LEADER') {
+            addCachedMember(u._id);
+            tlIdSet.add(u.id);
+          }
+        }
+        if (tlIdSet.size > 0) {
+          for (const u of cachedDir.users) {
+            if (
+              u.role === 'SALES' &&
+              u.isActive &&
+              u.isTeamActive !== false &&
+              tlIdSet.has(extractRefId(u.managerId))
+            ) {
+              addCachedMember(u._id);
+            }
+          }
+        }
+      }
+
+      if (includeManagerSelf && actorObjId) {
+        addCachedMember(actorObjId);
+      }
+      return memberIds;
+    }
 
     const hasRealUserModel =
       mongoose.connection.readyState === 1 &&
@@ -1924,86 +2080,72 @@ export class EnquiryService {
         }
       } else if (assignedToId) {
         try {
-          // Strict Rule: ONLY Sales Agents receive lead assignment notifications
           const targetUser = await User.findById(assignedToId).select('name role isActive');
-          if (targetUser && targetUser.role === 'SALES' && targetUser.isActive) {
-            const customerName = enquiry.name || 'New Lead';
-            const assignmentType: 'ROUND_ROBIN' | 'INITIAL_ASSIGNMENT' = isRoundRobinAssignment ? 'ROUND_ROBIN' : 'INITIAL_ASSIGNMENT';
-            const metadata = buildLeadAssignmentMetadata({
-              enquiry,
-              input,
-              assignedBy: creator ? { id: creator.id, name: creator.name, role: creator.role } : null,
-              assignedTo: { id: targetUser._id.toString(), name: targetUser.name, role: targetUser.role },
-              assignmentType,
-              previousAssigneeName: null
-            });
+          if (input.isBulkUpload) {
+            // Preserve existing bulk-upload single-assignee Sales notification behavior (Phase 2 handles batch bulk summaries)
+            if (targetUser && targetUser.role === 'SALES' && targetUser.isActive) {
+              const customerName = enquiry.name || 'New Lead';
+              const assignmentType: 'ROUND_ROBIN' | 'INITIAL_ASSIGNMENT' = isRoundRobinAssignment
+                ? 'ROUND_ROBIN'
+                : 'INITIAL_ASSIGNMENT';
+              const metadata = buildLeadAssignmentMetadata({
+                enquiry,
+                input,
+                assignedBy: creator ? { id: creator.id, name: creator.name, role: creator.role } : null,
+                assignedTo: { id: targetUser._id.toString(), name: targetUser.name, role: targetUser.role },
+                assignmentType,
+                previousAssigneeName: null
+              });
 
-            await notificationService.createNotification({
-              recipient: targetUser._id.toString(),
-              sender: creator?.id || null,
-              senderName: creator?.name || (isRoundRobinAssignment ? 'System / Round Robin' : 'Management'),
-              type: 'NEW_LEAD_ASSIGNED',
-              title: `New Lead Assigned: ${customerName}`,
-              message: `A new enquiry for "${customerName}" has been assigned to you.`,
-              relatedEnquiryId: enquiry._id,
-              relatedCustomerName: customerName,
-              relatedStage: enquiry.currentStage || 'FOLLOW_UP',
-              link: `/sales/leads/${enquiry._id}/workflow`,
-              idempotencyKey: `lead_assigned_${enquiry._id}_${targetUser._id.toString()}_initial`,
-              metadata
-            });
-          }
-        } catch (notifErr) {
-          console.error('[EnquiryService] New lead assignment notification error:', sanitizeErrorMessage(notifErr));
-        }
-
-        // Section: When a Sales Agent manually creates a new lead, all active Admins must receive a notification
-        if (creator?.role === 'SALES' && !isReEnquiryLead && !input.isBulkUpload) {
-          try {
-            const activeAdminIds = await getActiveAdminIds(creator.id);
-            const customerName = enquiry.name || input.name || 'New Lead';
-            const projectName = enquiry.projectName || input.projectName || '';
-            const projectStr = projectName ? ` for property "${projectName}"` : '';
-            const creationDate = enquiry.createdAt ? new Date(enquiry.createdAt).toISOString() : new Date().toISOString();
-
-            for (const admId of activeAdminIds) {
               await notificationService.createNotification({
-                recipient: admId,
-                sender: creator.id,
-                senderName: creator.name,
+                recipient: targetUser._id.toString(),
+                sender: creator?.id || null,
+                senderName: creator?.name || (isRoundRobinAssignment ? 'System / Round Robin' : 'Management'),
                 type: 'NEW_LEAD_ASSIGNED',
-                title: 'New Lead Created',
-                message: `Sales Agent ${creator.name} created a new lead "${customerName}"${projectStr}.`,
+                title: `New Lead Assigned: ${customerName}`,
+                message: `A new enquiry for "${customerName}" has been assigned to you.`,
                 relatedEnquiryId: enquiry._id,
                 relatedCustomerName: customerName,
                 relatedStage: enquiry.currentStage || 'FOLLOW_UP',
                 link: `/sales/leads/${enquiry._id}/workflow`,
-                idempotencyKey: `lead_created_admin_${enquiry._id}_${admId}`,
-                metadata: {
-                  ...buildLeadAssignmentMetadata({
-                    enquiry,
-                    input,
-                    assignedBy: { id: creator.id, name: creator.name, role: creator.role },
-                    assignedTo: { id: creator.id, name: creator.name, role: creator.role },
-                    assignmentType: 'INITIAL_ASSIGNMENT',
-                    previousAssigneeName: null
-                  }),
-                  leadId: enquiry._id.toString(),
-                  customerName,
-                  projectName: projectName || 'N/A',
-                  salesAgentId: creator.id,
-                  salesAgentName: creator.name,
-                  creationDate,
-                  createdAt: creationDate,
-                  createdBy: creator.name,
-                  createdByRole: creator.role,
-                  eventType: 'NEW_LEAD_CREATED'
-                }
+                idempotencyKey: `lead_assigned_${enquiry._id}_${targetUser._id.toString()}_initial`,
+                metadata
               });
             }
-          } catch (admNotifErr) {
-            console.error('[EnquiryService] Admin notification for Sales Agent lead creation warning:', sanitizeErrorMessage(admNotifErr));
+          } else {
+            const assignmentType: 'ROUND_ROBIN' | 'INITIAL_ASSIGNMENT' = isRoundRobinAssignment
+              ? 'ROUND_ROBIN'
+              : 'INITIAL_ASSIGNMENT';
+            const metadata = targetUser
+              ? buildLeadAssignmentMetadata({
+                  enquiry,
+                  input,
+                  assignedBy: creator ? { id: creator.id, name: creator.name, role: creator.role } : null,
+                  assignedTo: { id: targetUser._id.toString(), name: targetUser.name, role: targetUser.role },
+                  assignmentType,
+                  previousAssigneeName: null
+                })
+              : {};
+
+            await notificationService.dispatchCrmEvent({
+              eventType: 'NEW_LEAD_CREATED',
+              actor: {
+                id: creator?.id || '',
+                name: creator?.name || (isRoundRobinAssignment ? 'System / Round Robin' : 'Management'),
+                role: creator?.role || 'SYSTEM'
+              },
+              enquiry,
+              payload: {
+                assignedToId: targetUser ? targetUser._id.toString() : assignedToId,
+                assigneeName: targetUser?.name || undefined,
+                assigneeRole: targetUser?.role || undefined,
+                isRoundRobinAssignment,
+                metadata
+              }
+            });
           }
+        } catch (notifErr) {
+          console.error('[EnquiryService] New lead assignment notification error:', sanitizeErrorMessage(notifErr));
         }
       } else if (!assignedToId && !isReEnquiryLead && creator?.role !== 'ADMIN') {
         // Unassigned lead notification for active Admins when created by non-Admin (e.g. portal, system, external) via centralized dispatcher
@@ -2371,9 +2513,6 @@ export class EnquiryService {
         const isDealDone = Boolean(
           matchedDoc.dealDone?.isConfirmed || matchedDoc.currentStage === 'DEAL_DONE'
         );
-        const link = isDealDone
-          ? `/sales/completed-deals/${matchedDoc._id}`
-          : `/sales/leads/${matchedDoc._id}/workflow`;
 
         const detectionDate = new Date();
         const customerName = matchedDoc.name || input.name || 'Prospect';
@@ -2404,24 +2543,29 @@ export class EnquiryService {
           currentStage: matchedDoc.currentStage
         };
 
+        const dedupedRecipients: string[] = [];
         for (const recipientId of recipientIds) {
           const pairKey = `${matchedDoc._id}_${recipientId}`;
           if (notifiedKeys.has(pairKey)) continue;
           notifiedKeys.add(pairKey);
+          dedupedRecipients.push(recipientId);
+        }
 
-          await notificationService.createNotification({
-            recipient: recipientId,
-            sender: creator?.id ? (Types.ObjectId.isValid(creator.id) ? new Types.ObjectId(creator.id) : null) : null,
-            senderName: creator?.name || 'System',
-            type: 'DUPLICATE_ENQUIRY',
-            title: 'Duplicate Enquiry Detected',
-            message: 'A new enquiry matching your existing lead has been submitted.',
-            relatedEnquiryId: matchedDoc._id,
-            relatedCustomerName: customerName,
-            relatedStage: matchedDoc.currentStage || matchedDoc.status,
-            link,
-            idempotencyKey: `duplicate_${matchedDoc._id}_${recipientId}_${detectionDate.getTime()}`,
-            metadata
+        if (dedupedRecipients.length > 0) {
+          await notificationService.dispatchCrmEvent({
+            eventType: 'DUPLICATE_ENQUIRY',
+            actor: {
+              id: creator?.id || '',
+              name: creator?.name || 'System',
+              role: creator?.role || 'SYSTEM'
+            },
+            enquiry: matchedDoc,
+            payload: {
+              recipientIds: dedupedRecipients,
+              isDealDone,
+              detectionTimestamp: detectionDate.getTime(),
+              metadata
+            }
           });
         }
       }
@@ -4851,7 +4995,33 @@ export class EnquiryService {
             hasRealDb || (PropertyMapping as any).find !== (mongoose.Model as any).find;
 
           try {
-            if (hasRealDb && typeof (Enquiry as any).distinct === 'function') {
+            if (
+              hasRealDb &&
+              (Enquiry as any).aggregate === (mongoose.Model as any).aggregate
+            ) {
+              const [aggResult, mappingDocs] = await Promise.all([
+                Enquiry.aggregate([
+                  { $match: projectOptionsBaseFilter },
+                  {
+                    $group: {
+                      _id: null,
+                      projNames: { $addToSet: '$projectName' },
+                      svProjNames: { $addToSet: '$siteVisitPlan.projectName' },
+                      dealProjNames: { $addToSet: '$dealDone.project' }
+                    }
+                  }
+                ]),
+                canQueryPropertyMapping
+                  ? PropertyMapping.find().select('propertyName').lean()
+                  : Promise.resolve([])
+              ]);
+
+              const firstGroup = Array.isArray(aggResult) && aggResult.length > 0 ? aggResult[0] : {};
+              for (const p of (firstGroup?.projNames as unknown[]) || []) addProjectName(p);
+              for (const p of (firstGroup?.svProjNames as unknown[]) || []) addProjectName(p);
+              for (const p of (firstGroup?.dealProjNames as unknown[]) || []) addProjectName(p);
+              for (const m of (mappingDocs as any[]) || []) addProjectName(m?.propertyName);
+            } else if (hasRealDb && typeof (Enquiry as any).distinct === 'function') {
               const [projNames, svProjNames, dealProjNames, mappingDocs] = await Promise.all([
                 Enquiry.distinct('projectName', {
                   ...projectOptionsBaseFilter,
@@ -4898,28 +5068,83 @@ export class EnquiryService {
         })()
       : Promise.resolve(undefined);
 
+    const isDropdownCompact = query.compact === 'dropdown';
+    const isNativeLeanListing =
+      hasRealDb &&
+      (Enquiry as any).find === (mongoose.Model as any).find &&
+      hasNativeUserDirectoryDb();
+
+    if (isDropdownCompact && (Enquiry as any).find === (mongoose.Model as any).find) {
+      let compactQuery: any = Enquiry.find(filter);
+      if (typeof compactQuery?.select === 'function') {
+        compactQuery = compactQuery.select('_id name mobile normalizedMobile projectName currentStage');
+      }
+      if (typeof compactQuery?.sort === 'function') {
+        compactQuery = compactQuery.sort(sortSpec);
+      }
+      if (typeof compactQuery?.skip === 'function') {
+        compactQuery = compactQuery.skip(skip);
+      }
+      if (typeof compactQuery?.limit === 'function') {
+        compactQuery = compactQuery.limit(validatedLimit);
+      }
+      if (typeof compactQuery?.lean === 'function') {
+        compactQuery = compactQuery.lean();
+      }
+      const [compactDocs, total] = await Promise.all([
+        compactQuery,
+        Enquiry.countDocuments(filter)
+      ]);
+      const normalizedCompact = (compactDocs || []).map((doc: any) => ({
+        ...doc,
+        id: doc?._id ? doc._id.toString() : doc?.id
+      }));
+      const totalPages = Math.ceil(total / validatedLimit) || 1;
+      const hasMore = validatedPage * validatedLimit < total;
+      return {
+        success: true,
+        enquiries: normalizedCompact,
+        pagination: {
+          total,
+          page: validatedPage,
+          limit: validatedLimit,
+          totalPages,
+          hasMore
+        }
+      };
+    }
+
+    const enquiriesQueryPromise = isNativeLeanListing
+      ? Enquiry.find(filter)
+          .select('-__v')
+          .sort(sortSpec)
+          .skip(skip)
+          .limit(validatedLimit)
+          .lean()
+      : Enquiry.find(filter)
+          .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
+          .populate('rejection.rejectedBy', 'name email role')
+          .sort(sortSpec)
+          .skip(skip)
+          .limit(validatedLimit);
+
     const [enquiries, total, availableProjects] = await Promise.all([
-      Enquiry.find(filter)
-        .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
-        .populate('rejection.rejectedBy', 'name email role')
-        .sort(sortSpec)
-        .skip(skip)
-        .limit(validatedLimit),
+      enquiriesQueryPromise,
       Enquiry.countDocuments(filter),
       availableProjectsPromise
     ]);
 
     const hierarchyUserLookup = await this.resolveHierarchyUserLookupBatch(enquiries);
 
-    const enquiryIds = enquiries.map((e) => e._id);
+    const enquiryIds = enquiries.map((e: any) => e._id);
     const taskMap = new Map<string, { date: Date; time: string }>();
     const outcomeMap = new Map<string, { outcome: any; at?: Date }>();
     const latestRemarkMap = new Map<string, { note: string; at?: Date }>();
 
     if (enquiryIds.length > 0) {
       const missingOutcomeIds = enquiries
-        .filter((e) => !e.lastFollowUpOutcome)
-        .map((e) => e._id);
+        .filter((e: any) => !e.lastFollowUpOutcome)
+        .map((e: any) => e._id);
       const NON_REMARK_ACTIVITY_TYPES = [
         'LEAD_ASSIGNED',
         'ENQUIRY_CREATED',
@@ -4933,22 +5158,33 @@ export class EnquiryService {
         (EnquiryActivity as any).find === (mongoose.Model as any).find &&
         typeof (EnquiryActivity as any).aggregate === 'function';
 
-      const pendingTasksPromise = FollowUpTask.find({
+      let pendingQ: any = FollowUpTask.find({
         enquiryId: { $in: enquiryIds },
         status: 'PENDING'
-      }).sort({ followUpDate: 1 });
+      });
+      if (typeof pendingQ?.sort === 'function') pendingQ = pendingQ.sort({ followUpDate: 1 });
+      if (typeof pendingQ?.select === 'function') pendingQ = pendingQ.select('enquiryId followUpDate followUpTime');
+      if (typeof pendingQ?.lean === 'function') pendingQ = pendingQ.lean();
+      const pendingTasksPromise = pendingQ;
 
       const completedTasksPromise =
         missingOutcomeIds.length > 0
           ? (async () => {
               try {
-                const completedQuery = FollowUpTask.find({
+                let completedQuery: any = FollowUpTask.find({
                   enquiryId: { $in: missingOutcomeIds },
                   status: 'COMPLETED'
                 });
-                return typeof (completedQuery as any)?.sort === 'function'
-                  ? await (completedQuery as any).sort({ followUpDate: -1, createdAt: -1 })
-                  : await completedQuery;
+                if (typeof completedQuery?.sort === 'function') {
+                  completedQuery = completedQuery.sort({ followUpDate: -1, createdAt: -1 });
+                }
+                if (typeof completedQuery?.select === 'function') {
+                  completedQuery = completedQuery.select('enquiryId outcome followUpDate updatedAt createdAt');
+                }
+                if (typeof completedQuery?.lean === 'function') {
+                  completedQuery = completedQuery.lean();
+                }
+                return await completedQuery;
               } catch {
                 // Gracefully ignore in read-only test mocks without chained sort support
                 return [];
@@ -5084,7 +5320,24 @@ export class EnquiryService {
           plain.latestRemarkAt = latestAct.at;
         }
       }
-      return enrichPlainEnquiryHierarchy(plain, hierarchyUserLookup);
+      const enriched = enrichPlainEnquiryHierarchy(plain, hierarchyUserLookup);
+      if (enriched.rejection?.rejectedBy && !isPopulatedUserObject(enriched.rejection.rejectedBy)) {
+        const rejUid = extractRefId(enriched.rejection.rejectedBy);
+        const rejNode = rejUid ? hierarchyUserLookup.get(rejUid) : null;
+        if (rejNode) {
+          enriched.rejection = {
+            ...enriched.rejection,
+            rejectedBy: {
+              _id: rejNode._id || rejNode.id,
+              id: rejNode.id || rejUid,
+              name: rejNode.name,
+              email: rejNode.email,
+              role: rejNode.role
+            }
+          };
+        }
+      }
+      return enriched;
     });
 
     const totalPages = Math.ceil(total / validatedLimit) || 1;
@@ -5291,6 +5544,11 @@ export class EnquiryService {
 
     let completedOrTargetTask: any = explicitTask || generalActiveTasks[0] || null;
     let futureScheduledTask: any = null;
+    const ownerRefId = extractRefId(enquiry.assignedTo);
+    const taskOwnerObjId =
+      ownerRefId && Types.ObjectId.isValid(ownerRefId)
+        ? new Types.ObjectId(ownerRefId)
+        : actorObjId;
 
     if (!markCompleted) {
       // Call attempt without completing the follow-up: keep active task open or reschedule if explicitly requested
@@ -5313,7 +5571,7 @@ export class EnquiryService {
         } else {
           futureScheduledTask = new FollowUpTask({
             enquiryId: enquiry._id,
-            assignedTo: actorObjId,
+            assignedTo: taskOwnerObjId,
             purpose,
             followUpDate: parsedNextDate,
             followUpTime: trimmedNextTime,
@@ -5361,7 +5619,7 @@ export class EnquiryService {
     } else if (createCompletedRecordIfNoActive) {
       completedOrTargetTask = new FollowUpTask({
         enquiryId: enquiry._id,
-        assignedTo: actorObjId,
+        assignedTo: taskOwnerObjId,
         purpose,
         followUpDate,
         followUpTime,
@@ -5378,7 +5636,7 @@ export class EnquiryService {
     if (hasValidNextDate && parsedNextDate) {
       futureScheduledTask = new FollowUpTask({
         enquiryId: enquiry._id,
-        assignedTo: actorObjId,
+        assignedTo: taskOwnerObjId,
         purpose: purpose === 'MEETING' || purpose === 'SITE_VISIT' ? 'CALL' : purpose,
         followUpDate: parsedNextDate,
         followUpTime: trimmedNextTime,
@@ -5549,9 +5807,14 @@ export class EnquiryService {
     let futureScheduledTask: any = null;
 
     if (!shouldCompleteActive && !hasExplicitNextSchedule && ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'].includes(effectiveRequestedStatus)) {
+      const ownerRefId = extractRefId(enquiry.assignedTo);
+      const taskOwnerObjId =
+        ownerRefId && Types.ObjectId.isValid(ownerRefId)
+          ? new Types.ObjectId(ownerRefId)
+          : new Types.ObjectId(actor.id);
       followUp = new FollowUpTask({
         enquiryId: enquiry._id,
-        assignedTo: new Types.ObjectId(actor.id),
+        assignedTo: taskOwnerObjId,
         purpose: input.purpose,
         followUpDate: reqFollowUpDate,
         followUpTime: reqFollowUpTime,
@@ -5621,36 +5884,34 @@ export class EnquiryService {
 
     await activity.save();
 
-    // Section 3.H: Trigger Admin notification for Follow-up task creation via centralized dispatcher
-    await notificationService.dispatchCrmEvent({
-      eventType: 'FOLLOW_UP_CREATED',
-      actor: { id: actor.id, name: actor.name, role: actor.role },
-      enquiry,
-      payload: {
-        purpose: input.purpose,
-        followUpDate: input.followUpDate,
-        followUpTime: input.followUpTime,
-        nextFollowUpDate: input.nextFollowUpDate,
-        nextFollowUpTime: input.nextFollowUpTime,
-        outcome,
-        followUpId: (followUp?._id || enquiry._id).toString(),
-      }
-    });
+    const nextDate = typeof input.nextFollowUpDate === 'string' ? input.nextFollowUpDate.trim() : '';
+    const nextTime = typeof input.nextFollowUpTime === 'string' ? input.nextFollowUpTime.trim() : '';
 
-    // If next follow-up date and time are provided and valid, dispatch Next Follow-up Scheduled notifications
-    if (input.nextFollowUpDate && input.nextFollowUpTime) {
-      const nextDate = typeof input.nextFollowUpDate === 'string' ? input.nextFollowUpDate.trim() : '';
-      const nextTime = typeof input.nextFollowUpTime === 'string' ? input.nextFollowUpTime.trim() : '';
-      if (nextDate && nextTime) {
-        await notificationService.notifyNextFollowUpScheduled({
-          actor: { id: actor.id, name: actor.name, role: actor.role },
-          enquiry,
-          followUpId: followUp?._id?.toString(),
-          purpose: input.purpose || 'CALL',
-          nextFollowUpDate: nextDate,
-          nextFollowUpTime: nextTime
-        });
-      }
+    // Dispatch a single centralized follow-up notification path (avoid duplicate alerts when next date/time is scheduled)
+    if (nextDate && nextTime) {
+      await notificationService.notifyNextFollowUpScheduled({
+        actor: { id: actor.id, name: actor.name, role: actor.role },
+        enquiry,
+        followUpId: followUp?._id?.toString(),
+        purpose: input.purpose || 'CALL',
+        nextFollowUpDate: nextDate,
+        nextFollowUpTime: nextTime
+      });
+    } else {
+      await notificationService.dispatchCrmEvent({
+        eventType: 'FOLLOW_UP_CREATED',
+        actor: { id: actor.id, name: actor.name, role: actor.role },
+        enquiry,
+        payload: {
+          purpose: input.purpose,
+          followUpDate: input.followUpDate,
+          followUpTime: input.followUpTime,
+          nextFollowUpDate: input.nextFollowUpDate,
+          nextFollowUpTime: input.nextFollowUpTime,
+          outcome,
+          followUpId: (followUp?._id || enquiry._id).toString()
+        }
+      });
     }
 
     // Optional status update if requested and different from current
@@ -5962,6 +6223,22 @@ export class EnquiryService {
 
     await activity.save();
 
+    if (newStatus === 'COMPLETED') {
+      await notificationService
+        .dispatchCrmEvent({
+          eventType: 'TASK_COMPLETED',
+          actor: { id: actor.id, name: actor.name, role: actor.role },
+          enquiry,
+          payload: {
+            taskId: task._id.toString(),
+            purpose: task.purpose
+          }
+        })
+        .catch((notifErr) => {
+          console.warn('[EnquiryService] TASK_COMPLETED notification warning:', sanitizeErrorMessage(notifErr));
+        });
+    }
+
     return {
       success: true,
       task,
@@ -6038,12 +6315,24 @@ export class EnquiryService {
       filter.$and = andConditions;
     }
 
+    const useLeanCompletedDeals =
+      hasRealDb &&
+      (Enquiry as any).find === (mongoose.Model as any).find &&
+      hasNativeUserDirectoryDb();
+
     const [deals, total] = await Promise.all([
-      Enquiry.find(filter)
-        .populate(buildAssignedHierarchyPopulateOptions(mongoose.connection.readyState === 1))
-        .sort({ 'dealDone.confirmedAt': -1, updatedAt: -1 })
-        .skip(skip)
-        .limit(validatedLimit),
+      useLeanCompletedDeals
+        ? Enquiry.find(filter)
+            .select('-__v')
+            .sort({ 'dealDone.confirmedAt': -1, updatedAt: -1 })
+            .skip(skip)
+            .limit(validatedLimit)
+            .lean()
+        : Enquiry.find(filter)
+            .populate(buildAssignedHierarchyPopulateOptions(mongoose.connection.readyState === 1))
+            .sort({ 'dealDone.confirmedAt': -1, updatedAt: -1 })
+            .skip(skip)
+            .limit(validatedLimit),
       Enquiry.countDocuments(filter)
     ]);
 
@@ -6361,94 +6650,298 @@ export class EnquiryService {
         return true;
       };
 
+      const isNativeEnquiryCounts =
+        isNativeEnquiryFind &&
+        (Enquiry as any).countDocuments === (mongoose.Model as any).countDocuments &&
+        (Enquiry as any).aggregate === (mongoose.Model as any).aggregate;
+
       const runTaskQuery = async (filterObj: Record<string, any>): Promise<any[]> => {
-        const taskQuery = FollowUpTask.find(filterObj);
-        const queryWithSort =
-          typeof (taskQuery as any)?.sort === 'function'
-            ? (taskQuery as any).sort({ followUpDate: 1 })
-            : taskQuery;
-        const queryWithPopulate =
-          typeof (queryWithSort as any)?.populate === 'function'
-            ? (queryWithSort as any).populate(
-                'enquiryId',
-                'currentStage status meetingPlan siteVisitPlan dealDone assignedTo managerId createdById rejection isDoNotContact'
-              )
-            : queryWithSort;
+        let taskQuery: any = FollowUpTask.find(filterObj);
+        if (typeof taskQuery?.sort === 'function') {
+          taskQuery = taskQuery.sort({ followUpDate: 1 });
+        }
+        if (isNativeTaskFind && isNativeEnquiryFind && typeof taskQuery?.select === 'function') {
+          taskQuery = taskQuery.select(
+            'enquiryId assignedTo followUpDate purpose status statusChangedAt updatedAt createdAt'
+          );
+        } else if (typeof taskQuery?.populate === 'function') {
+          taskQuery = taskQuery.populate(
+            'enquiryId',
+            'currentStage status meetingPlan siteVisitPlan dealDone assignedTo managerId createdById rejection isDoNotContact'
+          );
+        }
         const rows =
-          typeof (queryWithPopulate as any)?.lean === 'function'
-            ? await (queryWithPopulate as any).lean()
-            : await queryWithPopulate;
+          typeof taskQuery?.lean === 'function' ? await taskQuery.lean() : await taskQuery;
         return Array.isArray(rows) ? rows : [];
       };
 
-      // 1-4. Execute pipeline counts, active enquiries (for milestones + qualification), and task status counts concurrently
-      const countsPromise = Promise.all([
-        Enquiry.countDocuments({ ...enquiryFilter, createdAt: { $gte: startOfDay } }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'ACTIVE',
-          'dealDone.isConfirmed': { $ne: true },
-          currentStage: { $ne: 'DEAL_DONE' }
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'ACTIVE',
-          'dealDone.isConfirmed': { $ne: true },
-          currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] }
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'ACTIVE',
-          'dealDone.isConfirmed': { $ne: true },
-          currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] }
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'ACTIVE',
-          'dealDone.isConfirmed': { $ne: true },
-          currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] }
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] },
-          'dealDone.isConfirmed': true,
-          status: { $ne: 'CLOSED' },
-          'rejection.reason': { $exists: false }
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          $or: [
-            { 'rejection.reason': { $exists: true, $ne: null } },
-            { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }
-          ]
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'CLOSED',
-          'rejection.closureType': 'DEAL_LOST'
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'CLOSED',
-          'rejection.closureType': 'REJECTED'
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'CLOSED',
-          'rejection.closureType': 'BOOKED_OUTER_SIDE'
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'CLOSED',
-          'rejection.closureType': 'JUNK'
-        }),
-        Enquiry.countDocuments({
-          ...enquiryFilter,
-          status: 'ACTIVE',
-          'dealDone.isConfirmed': { $ne: true },
-          lastFollowUpOutcome: 'NEGOTIATION'
-        })
-      ]);
+      // 1-4. Execute pipeline counts (single $group aggregation on native MongoDB), active enquiries, and task status counts concurrently
+      const countsPromise: Promise<number[]> = isNativeEnquiryCounts
+        ? Enquiry.aggregate([
+            { $match: enquiryFilter },
+            {
+              $group: {
+                _id: null,
+                todayCount: {
+                  $sum: { $cond: [{ $gte: ['$createdAt', startOfDay] }, 1, 0] }
+                },
+                totalActiveCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'ACTIVE'] },
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $ne: ['$currentStage', 'DEAL_DONE'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                stage1Count: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'ACTIVE'] },
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['FOLLOW_UP', '01. Follow-up']] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                stage2Count: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'ACTIVE'] },
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['MEETING_PLAN', '02. Meeting Plan']] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                stage3Count: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'ACTIVE'] },
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $in: ['$currentStage', ['SITE_VISIT_PLAN', '03. Site Visit Plan']] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                completedDealsCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $in: ['$currentStage', ['DEAL_DONE', '04. Deal Done']] },
+                          { $eq: ['$dealDone.isConfirmed', true] },
+                          { $ne: ['$status', 'CLOSED'] },
+                          { $eq: [{ $type: '$rejection.reason' }, 'missing'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                totalClosedCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $or: [
+                          {
+                            $and: [
+                              { $ne: [{ $type: '$rejection.reason' }, 'missing'] },
+                              { $ne: ['$rejection.reason', null] }
+                            ]
+                          },
+                          {
+                            $and: [
+                              { $eq: ['$status', 'CLOSED'] },
+                              { $ne: ['$dealDone.isConfirmed', true] }
+                            ]
+                          }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                dealLostCountDoc: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'CLOSED'] },
+                          { $eq: ['$rejection.closureType', 'DEAL_LOST'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                explicitRejectedCountDoc: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'CLOSED'] },
+                          { $eq: ['$rejection.closureType', 'REJECTED'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                bookedOuterSideCountDoc: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'CLOSED'] },
+                          { $eq: ['$rejection.closureType', 'BOOKED_OUTER_SIDE'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                junkCountDoc: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'CLOSED'] },
+                          { $eq: ['$rejection.closureType', 'JUNK'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                },
+                negotiationCountDoc: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $eq: ['$status', 'ACTIVE'] },
+                          { $ne: ['$dealDone.isConfirmed', true] },
+                          { $eq: ['$lastFollowUpOutcome', 'NEGOTIATION'] }
+                        ]
+                      },
+                      1,
+                      0
+                    ]
+                  }
+                }
+              }
+            }
+          ]).then((rows) => {
+            const g = Array.isArray(rows) && rows.length > 0 ? rows[0] : {};
+            return [
+              g.todayCount || 0,
+              g.totalActiveCount || 0,
+              g.stage1Count || 0,
+              g.stage2Count || 0,
+              g.stage3Count || 0,
+              g.completedDealsCount || 0,
+              g.totalClosedCount || 0,
+              g.dealLostCountDoc || 0,
+              g.explicitRejectedCountDoc || 0,
+              g.bookedOuterSideCountDoc || 0,
+              g.junkCountDoc || 0,
+              g.negotiationCountDoc || 0
+            ];
+          })
+        : Promise.all([
+            Enquiry.countDocuments({ ...enquiryFilter, createdAt: { $gte: startOfDay } }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'ACTIVE',
+              'dealDone.isConfirmed': { $ne: true },
+              currentStage: { $ne: 'DEAL_DONE' }
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'ACTIVE',
+              'dealDone.isConfirmed': { $ne: true },
+              currentStage: { $in: ['FOLLOW_UP', '01. Follow-up'] }
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'ACTIVE',
+              'dealDone.isConfirmed': { $ne: true },
+              currentStage: { $in: ['MEETING_PLAN', '02. Meeting Plan'] }
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'ACTIVE',
+              'dealDone.isConfirmed': { $ne: true },
+              currentStage: { $in: ['SITE_VISIT_PLAN', '03. Site Visit Plan'] }
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              currentStage: { $in: ['DEAL_DONE', '04. Deal Done'] },
+              'dealDone.isConfirmed': true,
+              status: { $ne: 'CLOSED' },
+              'rejection.reason': { $exists: false }
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              $or: [
+                { 'rejection.reason': { $exists: true, $ne: null } },
+                { status: 'CLOSED', 'dealDone.isConfirmed': { $ne: true } }
+              ]
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'CLOSED',
+              'rejection.closureType': 'DEAL_LOST'
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'CLOSED',
+              'rejection.closureType': 'REJECTED'
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'CLOSED',
+              'rejection.closureType': 'BOOKED_OUTER_SIDE'
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'CLOSED',
+              'rejection.closureType': 'JUNK'
+            }),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              status: 'ACTIVE',
+              'dealDone.isConfirmed': { $ne: true },
+              lastFollowUpOutcome: 'NEGOTIATION'
+            })
+          ]);
 
       const activeEnquiriesPromise: Promise<any[]> = (async () => {
         try {
@@ -6570,19 +7063,29 @@ export class EnquiryService {
       // scoped by active enquiry ownership OR taskFilter (for backwards-compatible stub mocks).
       let incompleteTasks: any[] = [];
       if (isNativeTaskFind) {
-        const nativeTaskFilter: Record<string, any> =
-          isSales || managerAllowedAssigneeIdStrings
-            ? {
-                status: { $in: ACTIVE_TASK_STATUSES },
-                $or: [
-                  ...(activeEnquiryObjectIds.length > 0 ? [{ enquiryId: { $in: activeEnquiryObjectIds } }] : []),
-                  taskFilter
-                ]
-              }
-            : {
-                status: { $in: ACTIVE_TASK_STATUSES }
-              };
-        incompleteTasks = await runTaskQuery(nativeTaskFilter);
+        if (isNativeEnquiryFind) {
+          incompleteTasks =
+            activeEnquiryObjectIds.length > 0
+              ? await runTaskQuery({
+                  status: { $in: ACTIVE_TASK_STATUSES },
+                  enquiryId: { $in: activeEnquiryObjectIds }
+                })
+              : [];
+        } else {
+          const nativeTaskFilter: Record<string, any> =
+            isSales || managerAllowedAssigneeIdStrings
+              ? {
+                  status: { $in: ACTIVE_TASK_STATUSES },
+                  $or: [
+                    ...(activeEnquiryObjectIds.length > 0 ? [{ enquiryId: { $in: activeEnquiryObjectIds } }] : []),
+                    taskFilter
+                  ]
+                }
+              : {
+                  status: { $in: ACTIVE_TASK_STATUSES }
+                };
+          incompleteTasks = await runTaskQuery(nativeTaskFilter);
+        }
       } else {
         const baseMockFilter: Record<string, any> =
           activeEnquiryObjectIds.length > 0
@@ -6953,6 +7456,8 @@ export class EnquiryService {
       bucket?: FollowUpBucket;
       stageCategory?: FollowUpStageCategory;
       stageKey?: FollowUpSevenStageKey;
+      outcomeStageKey?: FollowUpTenCategoryKey;
+      stageMode?: 'categories';
       activityKey?: FutureFollowUpActivityKey;
       countsOnly?: boolean;
       includeQualification?: boolean;
@@ -6977,6 +7482,7 @@ export class EnquiryService {
         today: createEmptySevenStageCounts(),
         future: createEmptySevenStageCounts()
       };
+      const emptyOutcomeStageCounts = createEmptyOutcomeStageCounts();
 
       if (mongoose.connection.readyState !== 1) {
         return {
@@ -6987,6 +7493,7 @@ export class EnquiryService {
             counts: { pending: 0, today: 0, future: 0 },
             stageCounts: emptyStageCounts,
             sevenStageCounts: emptySevenStageCounts,
+            outcomeStageCounts: emptyOutcomeStageCounts,
             futureStageMatrix: createEmptyFutureStageMatrix(),
             futureMatrixTotal: 0,
             outcomesSummary: createEmptyOutcomesSummary(),
@@ -7049,7 +7556,7 @@ export class EnquiryService {
       let enqQuery: any = Enquiry.find(enquiryBaseQuery);
       if (typeof enqQuery?.select === 'function') {
         enqQuery = enqQuery.select(
-          'name mobile normalizedMobile projectName preferredContactTiming requirement currentStage status isActive qualification negotiation journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime nextFollowUpAt description updatedAt createdAt'
+          'name mobile normalizedMobile projectName preferredContactMethod preferredContactTiming requirement currentStage status isActive qualification negotiation journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime nextFollowUpAt description updatedAt createdAt'
         );
       }
       if (typeof enqQuery?.lean === 'function') {
@@ -7355,6 +7862,25 @@ export class EnquiryService {
           createdAt: Date;
         }
       >();
+      const latestNonDealOutcomeByEnq = new Map<
+        string,
+        { outcome?: FollowUpOutcome; outcomeStageKey: FollowUpNineCategoryKey }
+      >();
+      const todayLatestOutcomeWorkByEnq = new Map<
+        string,
+        {
+          act: any;
+          outcome?: FollowUpOutcome;
+          outcomeStageKey: FollowUpTenCategoryKey;
+          stageCategory: FollowUpStageCategory;
+          createdAt: Date;
+        }
+      >();
+
+      const isNativeActivityAggregate =
+        mongoose.connection.readyState === 1 &&
+        (EnquiryActivity as any).find === (mongoose.Model as any).find &&
+        (EnquiryActivity as any).aggregate === (mongoose.Model as any).aggregate;
 
       if (
         isManagerActivityMode &&
@@ -7362,24 +7888,96 @@ export class EnquiryService {
         typeof (EnquiryActivity as any).find === 'function'
       ) {
         try {
-          let actQuery: any = EnquiryActivity.find({
-            enquiryId: { $in: activeEnquiryIds },
-            type: { $in: MANAGER_INTERACTION_TYPES }
-          });
-          if (typeof actQuery?.sort === 'function') actQuery = actQuery.sort({ createdAt: -1 });
-          if (typeof actQuery?.select === 'function') {
-            actQuery = actQuery.select('enquiryId type note outcome purpose createdAt');
+          if (options?.countsOnly && isNativeActivityAggregate) {
+            const groupedActs = await EnquiryActivity.aggregate([
+              {
+                $match: {
+                  enquiryId: { $in: activeEnquiryIds },
+                  type: { $in: MANAGER_INTERACTION_TYPES }
+                }
+              },
+              { $sort: { createdAt: -1 } },
+              {
+                $project: {
+                  enquiryId: 1,
+                  type: 1,
+                  note: 1,
+                  outcome: 1,
+                  purpose: 1,
+                  createdAt: 1
+                }
+              },
+              {
+                $group: {
+                  _id: '$enquiryId',
+                  docs: {
+                    $push: {
+                      enquiryId: '$enquiryId',
+                      type: '$type',
+                      note: '$note',
+                      outcome: '$outcome',
+                      purpose: '$purpose',
+                      createdAt: '$createdAt'
+                    }
+                  }
+                }
+              },
+              { $project: { docs: { $slice: ['$docs', 20] } } }
+            ]);
+            prefetchedActivityRows = [];
+            for (const g of groupedActs || []) {
+              if (Array.isArray(g?.docs)) {
+                for (const d of g.docs) {
+                  prefetchedActivityRows.push(d);
+                }
+              }
+            }
+            prefetchedActivityRows.sort(
+              (a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime()
+            );
+          } else {
+            let actQuery: any = EnquiryActivity.find({
+              enquiryId: { $in: activeEnquiryIds },
+              type: { $in: MANAGER_INTERACTION_TYPES }
+            });
+            if (typeof actQuery?.sort === 'function') actQuery = actQuery.sort({ createdAt: -1 });
+            if (typeof actQuery?.select === 'function') {
+              actQuery = actQuery.select('enquiryId type note outcome purpose createdAt');
+            }
+            if (typeof actQuery?.lean === 'function') actQuery = actQuery.lean();
+            const rawActs: any[] = (await actQuery) || [];
+            prefetchedActivityRows = [...rawActs].sort(
+              (a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime()
+            );
           }
-          if (typeof actQuery?.lean === 'function') actQuery = actQuery.lean();
-          const rawActs: any[] = (await actQuery) || [];
-          prefetchedActivityRows = [...rawActs].sort(
-            (a, b) => new Date(b?.createdAt || 0).getTime() - new Date(a?.createdAt || 0).getTime()
-          );
 
           for (const act of prefetchedActivityRows) {
             const eid = extractRefId(act?.enquiryId);
             if (!eid) continue;
             enquiriesWithInteraction.add(eid);
+
+            const outcomeRel = resolveActivityOutcomeTenInteraction(act);
+            if (outcomeRel) {
+              if (!latestNonDealOutcomeByEnq.has(eid) && outcomeRel.outcomeStageKey !== 'DEAL_DONE') {
+                latestNonDealOutcomeByEnq.set(eid, {
+                  outcome: outcomeRel.outcome,
+                  outcomeStageKey: outcomeRel.outcomeStageKey
+                });
+              }
+              const actDateForOutcome = act?.createdAt ? new Date(act.createdAt) : null;
+              if (actDateForOutcome && !isNaN(actDateForOutcome.getTime())) {
+                const actDateKeyOut = getZonedDateTimeParts(actDateForOutcome, timeZone).dateKey;
+                if (actDateKeyOut === todayKey && !todayLatestOutcomeWorkByEnq.has(eid)) {
+                  todayLatestOutcomeWorkByEnq.set(eid, {
+                    act,
+                    outcome: outcomeRel.outcome,
+                    outcomeStageKey: outcomeRel.outcomeStageKey,
+                    stageCategory: outcomeRel.stageCategory,
+                    createdAt: actDateForOutcome
+                  });
+                }
+              }
+            }
 
             const relevant = resolveActivitySevenStageInteraction(act);
             if (!relevant) continue;
@@ -7417,19 +8015,30 @@ export class EnquiryService {
               : null);
           const confirmedDateKey = extractScheduleDateKey(confirmedRaw, timeZone);
           if (confirmedDateKey === todayKey) {
+            const dt = confirmedRaw ? new Date(confirmedRaw) : now;
+            const safeDt = !isNaN(dt.getTime()) ? dt : now;
+            const dealSyntheticAct = {
+              type: 'DEAL_COMPLETED',
+              outcome: 'DEAL_DONE',
+              note: enq.dealDone?.remarks || 'Deal confirmed',
+              createdAt: safeDt
+            };
             const existingToday = todayLatestWorkByEnq.get(eid);
             if (!existingToday || existingToday.stageKey !== 'DEAL_DONE') {
-              const dt = confirmedRaw ? new Date(confirmedRaw) : now;
-              const safeDt = !isNaN(dt.getTime()) ? dt : now;
               todayLatestWorkByEnq.set(eid, {
-                act: {
-                  type: 'DEAL_COMPLETED',
-                  outcome: 'DEAL_DONE',
-                  note: enq.dealDone?.remarks || 'Deal confirmed',
-                  createdAt: safeDt
-                },
+                act: dealSyntheticAct,
                 outcome: 'DEAL_DONE',
                 stageKey: 'DEAL_DONE',
+                stageCategory: 'SITE_VISIT',
+                createdAt: safeDt
+              });
+            }
+            const existingOutcomeToday = todayLatestOutcomeWorkByEnq.get(eid);
+            if (!existingOutcomeToday || existingOutcomeToday.outcomeStageKey !== 'DEAL_DONE') {
+              todayLatestOutcomeWorkByEnq.set(eid, {
+                act: dealSyntheticAct,
+                outcome: 'DEAL_DONE',
+                outcomeStageKey: 'DEAL_DONE',
                 stageCategory: 'SITE_VISIT',
                 createdAt: safeDt
               });
@@ -7439,12 +8048,16 @@ export class EnquiryService {
       }
 
       // Deduplicate per enquiry: select primary next/due scheduled follow-up cleanly
+      const useCategoriesMode =
+        options?.stageMode === 'categories' || Boolean(options?.outcomeStageKey);
       const selectedByEnquiry: Array<
         CandidateSchedule & {
           bucket: FollowUpBucket;
           canonicalStage: WorkflowStage;
           stageCategory: FollowUpStageCategory;
           stageKey: FollowUpSevenStageKey;
+          outcomeStageKey: FollowUpTenCategoryKey;
+          excludedFromNineCategories?: boolean;
           activityKey?: FutureFollowUpActivityKey;
           futureStageKey?: FollowUpSevenStageKey;
           futureStageLabel?: string;
@@ -7464,6 +8077,19 @@ export class EnquiryService {
         today: createEmptySevenStageCounts(),
         future: createEmptySevenStageCounts()
       };
+      const outcomeStageCounts = createEmptyOutcomeStageCounts();
+      const nineCategoryFieldByKey = new Map<
+        FollowUpNineCategoryKey,
+        keyof SalesFollowUpNineStageCounts
+      >(
+        FOLLOW_UP_NINE_CATEGORY_DEFINITIONS.map((d) => [
+          d.stageKey,
+          d.field as keyof SalesFollowUpNineStageCounts
+        ])
+      );
+      const tenCategoryFieldByKey = new Map(
+        FOLLOW_UP_TEN_CATEGORY_DEFINITIONS.map((d) => [d.stageKey, d.field])
+      );
       const futureStageMatrix: FutureFollowUpMatrixRow[] = createEmptyFutureStageMatrix();
       const futureMatrixByStageKey = new Map<FollowUpSevenStageKey, FutureFollowUpMatrixRow>(
         futureStageMatrix.map((row) => [row.stageKey, row])
@@ -7586,6 +8212,19 @@ export class EnquiryService {
 
         const canonicalStage: WorkflowStage =
           resolveWorkflowStageFilter(chosen.enq.currentStage)?.canonical || 'FOLLOW_UP';
+        const isDealDoneLead = isDealDoneEnquiry(chosen.enq);
+        const resolveNineCategoryForEntry = () =>
+          resolveScheduleOutcomeCategory({
+            taskPurpose: chosen.purpose,
+            taskOutcome: chosen.taskOutcome,
+            latestInteractionOutcome: latestNonDealOutcomeByEnq.get(chosen.enquiryId)?.outcome,
+            lastFollowUpOutcome: chosen.enq?.lastFollowUpOutcome,
+            canonicalLeadStage: canonicalStage,
+            meetingCompleted:
+              isPlanCompleted(chosen.enq?.meetingPlan) && !isPlanCancelled(chosen.enq?.meetingPlan),
+            siteVisitCompleted:
+              isPlanCompleted(chosen.enq?.siteVisitPlan) && !isPlanCancelled(chosen.enq?.siteVisitPlan)
+          });
 
         if (isManagerActivityMode) {
           if (bucket === 'TODAY') {
@@ -7597,10 +8236,21 @@ export class EnquiryService {
               !chosen.isInitialTask ||
               enquiriesWithInteraction.has(chosen.enquiryId) ||
               Boolean(chosen.enq?.lastFollowUpOutcome || chosen.enq?.lastFollowUpAt) ||
-              isDealDoneEnquiry(chosen.enq);
+              isDealDoneLead;
             if (!hasCustomerInteraction) continue;
           }
           const resolved = resolveManagerScheduleStage(chosen, canonicalStage);
+          const nineDef = resolveNineCategoryForEntry();
+          if (!isDealDoneLead) {
+            const nineField = nineCategoryFieldByKey.get(nineDef.stageKey) || 'connected';
+            if (bucket === 'PENDING') {
+              outcomeStageCounts.pending[nineField]++;
+              outcomeStageCounts.totals.pending++;
+            } else {
+              outcomeStageCounts.future[nineField]++;
+              outcomeStageCounts.totals.future++;
+            }
+          }
           const futureProgression =
             bucket === 'FUTURE'
               ? resolveFutureStageProgression({
@@ -7608,7 +8258,7 @@ export class EnquiryService {
                   canonicalLeadStage: canonicalStage,
                   latestRelevantOutcome: latestRelevantByEnq.get(chosen.enquiryId)?.outcome,
                   taskOutcome: chosen.taskOutcome,
-                  isDealDone: isDealDoneEnquiry(chosen.enq),
+                  isDealDone: isDealDoneLead,
                   isInitialTask: chosen.isInitialTask
                 })
               : null;
@@ -7625,6 +8275,8 @@ export class EnquiryService {
             canonicalStage,
             stageCategory: resolved.stageCategory,
             stageKey: resolved.stageKey,
+            outcomeStageKey: isDealDoneLead ? 'DEAL_DONE' : nineDef.stageKey,
+            excludedFromNineCategories: isDealDoneLead,
             activityKey: futureProgression?.nextActivityKey,
             futureStageKey: futureProgression?.currentStageKey,
             futureStageLabel: futureProgression?.currentStageLabel,
@@ -7643,10 +8295,26 @@ export class EnquiryService {
           taskPurpose: chosen.purpose,
           lastFollowUpOutcome: chosen.enq.lastFollowUpOutcome,
           canonicalLeadStage: canonicalStage,
-          isDealDone: isDealDoneEnquiry(chosen.enq),
+          isDealDone: isDealDoneLead,
           meetingCompleted: isPlanCompleted(chosen.enq?.meetingPlan) && !isPlanCancelled(chosen.enq?.meetingPlan),
           siteVisitCompleted: isPlanCompleted(chosen.enq?.siteVisitPlan) && !isPlanCancelled(chosen.enq?.siteVisitPlan)
         });
+        const defaultNineDef = resolveNineCategoryForEntry();
+        if (!isDealDoneLead && (bucket === 'PENDING' || bucket === 'FUTURE')) {
+          const nineField = nineCategoryFieldByKey.get(defaultNineDef.stageKey) || 'connected';
+          if (bucket === 'PENDING') {
+            outcomeStageCounts.pending[nineField]++;
+            outcomeStageCounts.totals.pending++;
+          } else {
+            outcomeStageCounts.future[nineField]++;
+            outcomeStageCounts.totals.future++;
+          }
+        } else if (bucket === 'TODAY') {
+          const tenKey: FollowUpTenCategoryKey = isDealDoneLead ? 'DEAL_DONE' : defaultNineDef.stageKey;
+          const tenField = tenCategoryFieldByKey.get(tenKey) || 'connected';
+          outcomeStageCounts.today[tenField]++;
+          outcomeStageCounts.totals.today++;
+        }
         const futureProgression =
           bucket === 'FUTURE'
             ? resolveFutureStageProgression({
@@ -7654,7 +8322,7 @@ export class EnquiryService {
                 canonicalLeadStage: canonicalStage,
                 latestRelevantOutcome: latestRelevantByEnq.get(chosen.enquiryId)?.outcome,
                 taskOutcome: chosen.taskOutcome,
-                isDealDone: isDealDoneEnquiry(chosen.enq),
+                isDealDone: isDealDoneLead,
                 isInitialTask: chosen.isInitialTask
               })
             : null;
@@ -7673,6 +8341,8 @@ export class EnquiryService {
           canonicalStage,
           stageCategory,
           stageKey: defaultSevenDef.stageKey,
+          outcomeStageKey: isDealDoneLead && bucket === 'TODAY' ? 'DEAL_DONE' : defaultNineDef.stageKey,
+          excludedFromNineCategories: isDealDoneLead && bucket !== 'TODAY',
           activityKey: futureProgression?.nextActivityKey,
           futureStageKey: futureProgression?.currentStageKey,
           futureStageLabel: futureProgression?.currentStageLabel,
@@ -7688,7 +8358,7 @@ export class EnquiryService {
             resolveWorkflowStageFilter(enq.currentStage)?.canonical || 'FOLLOW_UP';
           incrementBucketStageCount('TODAY', work.stageCategory, work.stageKey);
 
-          if (!options?.countsOnly) {
+          if (!options?.countsOnly && !useCategoriesMode) {
             const linkedTask = firstCandidateByEnquiry.get(eid);
             const actPurpose = (String(work.act?.purpose || '').toUpperCase() ||
               (work.stageKey === 'MEETING_SCHEDULED' || work.stageKey === 'MEETING_DONE'
@@ -7712,11 +8382,56 @@ export class EnquiryService {
               canonicalStage,
               stageCategory: work.stageCategory,
               stageKey: work.stageKey,
+              outcomeStageKey: work.stageKey as FollowUpTenCategoryKey,
               effectiveOutcome: work.outcome,
               isTodayActivityEntry: true
             });
           }
         }
+
+        for (const [eid, work] of todayLatestOutcomeWorkByEnq.entries()) {
+          const enq = enquiryMap.get(eid);
+          if (!enq) continue;
+          const canonicalStage: WorkflowStage =
+            resolveWorkflowStageFilter(enq.currentStage)?.canonical || 'FOLLOW_UP';
+          const tenField = tenCategoryFieldByKey.get(work.outcomeStageKey) || 'connected';
+          outcomeStageCounts.today[tenField]++;
+          outcomeStageCounts.totals.today++;
+
+          if (!options?.countsOnly && useCategoriesMode) {
+            const linkedTask = firstCandidateByEnquiry.get(eid);
+            const actPurpose = (String(work.act?.purpose || '').toUpperCase() ||
+              (work.outcomeStageKey === 'MEETING_SCHEDULED' || work.outcomeStageKey === 'MEETING_DONE'
+                ? 'MEETING'
+                : work.outcomeStageKey === 'SITE_VISIT_PLANNED' || work.outcomeStageKey === 'SITE_VISIT_COMPLETED'
+                ? 'SITE_VISIT'
+                : 'CALL')) as CandidateSchedule['purpose'];
+
+            selectedByEnquiry.push({
+              enquiryId: eid,
+              taskId: linkedTask?.taskId,
+              enq,
+              purpose: actPurpose,
+              followUpDate: work.createdAt,
+              dateKey: todayKey,
+              followUpTime: formatZonedTime12Hour(work.createdAt, timeZone),
+              taskStatus: linkedTask?.taskStatus || 'COMPLETED',
+              taskNotes: typeof work.act?.note === 'string' ? work.act.note.trim() : undefined,
+              sortMs: -work.createdAt.getTime(),
+              bucket: 'TODAY',
+              canonicalStage,
+              stageCategory: work.stageCategory,
+              stageKey: (mapOutcomeToSevenStageKey(work.outcomeStageKey) || 'CONNECTED') as FollowUpSevenStageKey,
+              outcomeStageKey: work.outcomeStageKey,
+              effectiveOutcome: work.outcome,
+              isTodayActivityEntry: true
+            });
+          }
+        }
+
+        // Ensure schedule.counts.today reflects all 10 approved Today outcomes
+        // (including NO_ANSWER, CALL_BACK_REQUESTED, and NEGOTIATION) rather than omitting non-7-stage interactions.
+        bucketCounts.today = outcomeStageCounts.totals.today;
       }
 
       const outcomesSummary = createEmptyOutcomesSummary();
@@ -7728,28 +8443,45 @@ export class EnquiryService {
         (mongoose.connection.readyState === 1 && Boolean((mongoose.connection as any).db)) ||
         (Enquiry as any).countDocuments !== (mongoose.Model as any).countDocuments;
 
+      const isNativeOutcomeAgg =
+        hasRealDbForOutcomeCounts &&
+        (Enquiry as any).countDocuments === (mongoose.Model as any).countDocuments &&
+        (Enquiry as any).aggregate === (mongoose.Model as any).aggregate;
+
       if (hasRealDbForOutcomeCounts && typeof (Enquiry as any).countDocuments === 'function') {
         try {
-          const [dealLostCountVal, bookedOuterCountVal, junkCountVal, totalClosedCheck] =
-            await Promise.all([
-              Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'DEAL_LOST' }),
-              Enquiry.countDocuments({
-                ...enquiryFilter,
-                status: 'CLOSED',
-                'rejection.closureType': 'BOOKED_OUTER_SIDE'
-              }),
-              Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'JUNK' }),
-              Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED' })
+          if (isNativeOutcomeAgg) {
+            const closedGroups = await Enquiry.aggregate([
+              { $match: { ...enquiryFilter, status: 'CLOSED' } },
+              { $group: { _id: '$rejection.closureType', count: { $sum: 1 } } }
             ]);
-          const isStubConstant =
-            totalClosedCheck > 0 &&
-            dealLostCountVal === totalClosedCheck &&
-            bookedOuterCountVal === totalClosedCheck &&
-            junkCountVal === totalClosedCheck;
-          if (!isStubConstant) {
-            outcomesSummary.dealLost = typeof dealLostCountVal === 'number' ? dealLostCountVal : 0;
-            outcomesSummary.bookedOuterSide = typeof bookedOuterCountVal === 'number' ? bookedOuterCountVal : 0;
-            outcomesSummary.junk = typeof junkCountVal === 'number' ? junkCountVal : 0;
+            for (const cg of closedGroups || []) {
+              if (cg?._id === 'DEAL_LOST') outcomesSummary.dealLost = cg.count || 0;
+              else if (cg?._id === 'BOOKED_OUTER_SIDE') outcomesSummary.bookedOuterSide = cg.count || 0;
+              else if (cg?._id === 'JUNK') outcomesSummary.junk = cg.count || 0;
+            }
+          } else {
+            const [dealLostCountVal, bookedOuterCountVal, junkCountVal, totalClosedCheck] =
+              await Promise.all([
+                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'DEAL_LOST' }),
+                Enquiry.countDocuments({
+                  ...enquiryFilter,
+                  status: 'CLOSED',
+                  'rejection.closureType': 'BOOKED_OUTER_SIDE'
+                }),
+                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED', 'rejection.closureType': 'JUNK' }),
+                Enquiry.countDocuments({ ...enquiryFilter, status: 'CLOSED' })
+              ]);
+            const isStubConstant =
+              totalClosedCheck > 0 &&
+              dealLostCountVal === totalClosedCheck &&
+              bookedOuterCountVal === totalClosedCheck &&
+              junkCountVal === totalClosedCheck;
+            if (!isStubConstant) {
+              outcomesSummary.dealLost = typeof dealLostCountVal === 'number' ? dealLostCountVal : 0;
+              outcomesSummary.bookedOuterSide = typeof bookedOuterCountVal === 'number' ? bookedOuterCountVal : 0;
+              outcomesSummary.junk = typeof junkCountVal === 'number' ? junkCountVal : 0;
+            }
           }
         } catch {
           // Optional closed outcome counters
@@ -7765,6 +8497,7 @@ export class EnquiryService {
             counts: bucketCounts,
             stageCounts,
             sevenStageCounts,
+            outcomeStageCounts,
             futureStageMatrix,
             futureMatrixTotal,
             outcomesSummary,
@@ -7787,6 +8520,18 @@ export class EnquiryService {
       const itemsToHydrate = selectedByEnquiry
         .filter((entry) => {
           if (options?.bucket && entry.bucket !== options.bucket) return false;
+          if (useCategoriesMode) {
+            if ((entry.bucket === 'PENDING' || entry.bucket === 'FUTURE') && entry.excludedFromNineCategories) {
+              return false;
+            }
+            if (options?.outcomeStageKey) {
+              if ((entry.bucket === 'PENDING' || entry.bucket === 'FUTURE') && options.outcomeStageKey === 'DEAL_DONE') {
+                return false;
+              }
+              if (entry.outcomeStageKey !== options.outcomeStageKey) return false;
+            }
+            return true;
+          }
           if (options?.stageCategory && entry.stageCategory !== options.stageCategory) return false;
           if (options?.activityKey) {
             if (!entry.futureStageKey || entry.activityKey !== options.activityKey) return false;
@@ -7963,13 +8708,17 @@ export class EnquiryService {
           taskId: entry.taskId,
           customerName: enq.name || 'Unnamed Lead',
           mobile: enq.mobile || enq.normalizedMobile || '',
+          normalizedMobile: enq.normalizedMobile || undefined,
           projectName: enq.projectName || enq.siteVisitPlan?.projectName || enq.meetingPlan?.projectDetails || undefined,
+          preferredContactMethod: enq.preferredContactMethod || undefined,
+          isDoNotContact: Boolean(enq.isDoNotContact),
           followUpDate: entry.dateKey,
           followUpTime: entry.followUpTime,
           scheduledAt: scheduledIso,
           bucket: entry.bucket,
           stageCategory: entry.stageCategory,
           stageKey: entry.stageKey,
+          outcomeStageKey: entry.outcomeStageKey,
           activityKey: entry.activityKey,
           futureStageKey: entry.futureStageKey,
           futureStageLabel: entry.futureStageLabel,
@@ -7981,6 +8730,7 @@ export class EnquiryService {
           assignedAgentName,
           journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
           journeyProgressStage: enq.journeyProgressStage || undefined,
+          journeyMilestones: Array.isArray(enq.journeyMilestones) ? enq.journeyMilestones : undefined,
           negotiation: enq.negotiation
             ? {
                 quotedPrice: enq.negotiation.quotedPrice,
@@ -7993,6 +8743,9 @@ export class EnquiryService {
                 updatedAt: enq.negotiation.updatedAt
               }
             : undefined,
+          dealDone: enq.dealDone,
+          meetingPlan: enq.meetingPlan,
+          siteVisitPlan: enq.siteVisitPlan,
           lastActivity,
           lastActivityAt,
           lastFollowUpOutcome: entry.effectiveOutcome || enq.lastFollowUpOutcome,
@@ -8018,6 +8771,7 @@ export class EnquiryService {
           counts: bucketCounts,
           stageCounts,
           sevenStageCounts,
+          outcomeStageCounts,
           futureStageMatrix,
           futureMatrixTotal,
           outcomesSummary,
@@ -8149,7 +8903,7 @@ export class EnquiryService {
       });
       if (typeof enqQuery?.select === 'function') {
         enqQuery = enqQuery.select(
-          'name mobile normalizedMobile projectName budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage meetingPlan siteVisitPlan dealDone rejection negotiation isDoNotContact lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage requirement description updatedAt createdAt'
+          'name mobile normalizedMobile projectName preferredContactMethod budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage meetingPlan siteVisitPlan dealDone rejection negotiation isDoNotContact lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage journeyMilestones requirement description updatedAt createdAt'
         );
       }
       if (typeof enqQuery?.lean === 'function') {
@@ -8527,7 +9281,9 @@ export class EnquiryService {
           taskId: entry.taskId,
           customerName: enq.name || 'Unnamed Lead',
           mobile: enq.mobile || enq.normalizedMobile || '',
+          normalizedMobile: enq.normalizedMobile || undefined,
           projectName: enq.projectName || enq.siteVisitPlan?.projectName || enq.meetingPlan?.projectDetails || undefined,
+          preferredContactMethod: enq.preferredContactMethod || undefined,
           price: budgetStr,
           assignedAgentId,
           assignedAgentName,
@@ -8552,7 +9308,11 @@ export class EnquiryService {
           isDoNotContact: Boolean(enq.isDoNotContact),
           journeyProgress: typeof enq.journeyProgress === 'number' ? enq.journeyProgress : undefined,
           journeyProgressStage: enq.journeyProgressStage || undefined,
-          negotiation: enq.negotiation
+          journeyMilestones: Array.isArray(enq.journeyMilestones) ? enq.journeyMilestones : undefined,
+          negotiation: enq.negotiation,
+          dealDone: enq.dealDone,
+          meetingPlan: enq.meetingPlan,
+          siteVisitPlan: enq.siteVisitPlan
         };
 
         allOverdueItems.push(item);
@@ -8715,6 +9475,14 @@ export class EnquiryService {
     extractUserRef: (item: any) => any = (item) => item?.assignedTo
   ): Promise<Map<string, any>> {
     const userMap = new Map<string, any>();
+    const cachedDir = await getCachedUserDirectory();
+    if (cachedDir) {
+      for (const [uid, entry] of cachedDir.byId.entries()) {
+        userMap.set(uid, entry);
+      }
+      return userMap;
+    }
+
     const canQueryUsers =
       typeof (User as any).find === 'function' &&
       (mongoose.connection.readyState === 1 || (User as any).find !== (mongoose.Model as any).find);
@@ -8909,6 +9677,17 @@ export class EnquiryService {
     }
 
     if (unresolvedAgentIds.size > 0 && typeof (User as any).find === 'function') {
+      const cachedDir = await getCachedUserDirectory();
+      if (cachedDir) {
+        for (const aid of unresolvedAgentIds) {
+          const entry = cachedDir.byId.get(aid);
+          if (entry?.name) {
+            agentNameMap.set(aid, entry.name.trim());
+          }
+        }
+        return agentNameMap;
+      }
+
       const canQueryUsers =
         mongoose.connection.readyState === 1 || (User as any).find !== (mongoose.Model as any).find;
       if (canQueryUsers) {
@@ -8962,29 +9741,8 @@ export class EnquiryService {
       const page = Math.max(1, Math.floor(Number(query?.page) || 1));
       const limit = Math.min(100, Math.max(1, Math.floor(Number(query?.limit) || 20)));
       const percentages = [...JOURNEY_QUALIFICATION_PERCENTAGES] as JourneyQualificationPercentageLabel[];
-      const matrixPercentValues = [10, 20, 30, 40, 50, 60, 80, 100] as const;
-      const matrixPercentages = matrixPercentValues.map((v) => `${v}%`) as Array<
-        '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%'
-      >;
-      const resolveLeadMatrixPercentage = (
-        journeyProgress: number,
-        bantScore: number
-      ): (typeof matrixPercentValues)[number] | 0 => {
-        if (journeyProgress > 0 && (matrixPercentValues as readonly number[]).includes(journeyProgress)) {
-          return journeyProgress as (typeof matrixPercentValues)[number];
-        }
-        if (bantScore > 0) {
-          if (bantScore >= 90) return 100;
-          if (bantScore >= 75) return 80;
-          if (bantScore >= 60) return 60;
-          if (bantScore >= 50) return 50;
-          if (bantScore >= 40) return 40;
-          if (bantScore >= 30) return 30;
-          if (bantScore >= 20) return 20;
-          return 10;
-        }
-        return 0;
-      };
+      const matrixPercentValues = [...MATRIX_QUALIFICATION_PERCENT_VALUES] as number[];
+      const matrixPercentages = [...MATRIX_QUALIFICATION_PERCENTAGES] as unknown as MatrixQualificationPercentageLabel[];
       const buildStageRows = (hots: number[], poss: number[]) =>
         JOURNEY_QUALIFICATION_STAGES.map((def, idx) => ({
           percentage: def.percentage,
@@ -8995,6 +9753,9 @@ export class EnquiryService {
           possibleCount: poss[idx] || 0
         }));
 
+      const zeroStageRow = () => new Array(JOURNEY_QUALIFICATION_STAGES.length).fill(0);
+      const zeroMatrixRow = () => new Array(matrixPercentValues.length).fill(0);
+
       const emptyResult: LeadQualificationOverviewResult = {
         success: true,
         data: {
@@ -9002,15 +9763,20 @@ export class EnquiryService {
           evaluatedAt: now.toISOString(),
           isPopulated: false,
           percentages,
-          stages: buildStageRows([0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]),
-          hotRow: { values: [0, 0, 0, 0, 0, 0] },
-          possRow: { values: [0, 0, 0, 0, 0, 0] },
+          stages: buildStageRows(zeroStageRow(), zeroStageRow()),
+          hotRow: { values: zeroStageRow() },
+          possRow: { values: zeroStageRow() },
           matrixPercentages,
-          matrixPercentValues: [...matrixPercentValues],
-          matrixHotRow: { values: [0, 0, 0, 0, 0, 0, 0, 0] },
-          matrixPossRow: { values: [0, 0, 0, 0, 0, 0, 0, 0] },
+          matrixPercentValues,
+          matrixHotRow: { values: zeroMatrixRow() },
+          matrixWarmRow: { values: zeroMatrixRow() },
+          matrixColdRow: { values: zeroMatrixRow() },
+          matrixPossRow: { values: zeroMatrixRow() },
           matrixHotCount: 0,
+          matrixWarmCount: 0,
+          matrixColdCount: 0,
           matrixPossCount: 0,
+          completedDealsCount: 0,
           matrixTotalLeads: 0,
           totalActiveLeads: 0,
           progressedLeadsCount: 0,
@@ -9044,7 +9810,7 @@ export class EnquiryService {
       });
       if (typeof enqQuery?.select === 'function') {
         enqQuery = enqQuery.select(
-          'name mobile normalizedMobile projectName requirement budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage qualification meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones updatedAt createdAt'
+          'name mobile normalizedMobile projectName requirement budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage qualification meetingPlan siteVisitPlan negotiation dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones updatedAt createdAt'
         );
       }
       if (typeof enqQuery?.lean === 'function') {
@@ -9095,7 +9861,7 @@ export class EnquiryService {
           let actQ: any = EnquiryActivity.find({ enquiryId: { $in: enquiryObjectIds } });
           if (typeof actQ?.sort === 'function') actQ = actQ.sort({ createdAt: -1 });
           if (typeof actQ?.select === 'function') {
-            actQ = actQ.select('enquiryId type outcome purpose note performedBy performedByName createdByName metadata createdAt');
+            actQ = actQ.select('enquiryId type outcome purpose note performedBy performedByName createdByName metadata.outcome createdAt');
           }
           if (typeof actQ?.lean === 'function') actQ = actQ.lean();
           const rawActs: any[] = (await actQ) || [];
@@ -9168,14 +9934,19 @@ export class EnquiryService {
         DEAL_DONE: '04. Deal Done'
       };
 
-      const hotValues = [0, 0, 0, 0, 0, 0];
-      const possValues = [0, 0, 0, 0, 0, 0];
-      const matrixHotValues = [0, 0, 0, 0, 0, 0, 0, 0];
-      const matrixPossValues = [0, 0, 0, 0, 0, 0, 0, 0];
+      const hotValues = new Array(JOURNEY_QUALIFICATION_STAGES.length).fill(0);
+      const possValues = new Array(JOURNEY_QUALIFICATION_STAGES.length).fill(0);
+      const matrixHotValues = new Array(matrixPercentValues.length).fill(0);
+      const matrixWarmValues = new Array(matrixPercentValues.length).fill(0);
+      const matrixColdValues = new Array(matrixPercentValues.length).fill(0);
+      const matrixPossValues = new Array(matrixPercentValues.length).fill(0);
       let hotCount = 0;
       let possCount = 0;
       let matrixHotCount = 0;
+      let matrixWarmCount = 0;
+      let matrixColdCount = 0;
       let matrixPossCount = 0;
+      let completedDealsCount = 0;
       let bantQualifiedCount = 0;
       const allProspects: QualifiedJourneyProspectItem[] = [];
       const activeLeadOptions: NonNullable<LeadQualificationOverviewResult['data']>['activeLeadOptions'] = [];
@@ -9195,7 +9966,7 @@ export class EnquiryService {
             currentStage: canonicalStage,
             projectName: enq.projectName || undefined,
             lastFollowUpOutcome: enq.lastFollowUpOutcome || undefined,
-            journeyProgress: journeySnapshot.journeyProgress || undefined,
+            journeyProgress: journeySnapshot.hasValidQualification ? journeySnapshot.journeyProgress : undefined,
             journeyProgressStage: journeySnapshot.journeyProgressStage || undefined
           });
         }
@@ -9206,37 +9977,35 @@ export class EnquiryService {
           bantQualifiedCount += 1;
         }
 
-        // Preserve existing BANT Hot / Possible priority rules without modifying BANT scores
+        // Preserve existing BANT priority read-only without overriding follow-up journey classification
         let priority: 'HOT' | 'POSSIBLE' = 'POSSIBLE';
-        let effectiveBantScore = typeof q?.calculatedScore === 'number' ? q.calculatedScore : 0;
         if (q?.priority === 'HOT' || q?.priority === 'POSSIBLE') {
           priority = q.priority;
         } else if (hasBant) {
-          const computed = computeLeadQualification(q);
-          priority = computed.priority;
-          if (!effectiveBantScore) {
-            effectiveBantScore = computed.calculatedScore;
-          }
+          priority = computeLeadQualification(q).priority;
         }
 
-        const pctIndex = JOURNEY_QUALIFICATION_PERCENT_VALUES.indexOf(
-          journeySnapshot.journeyProgress as (typeof JOURNEY_QUALIFICATION_PERCENT_VALUES)[number]
-        );
-        const matrixPct = resolveLeadMatrixPercentage(
-          journeySnapshot.journeyProgress,
-          hasBant ? effectiveBantScore : 0
-        );
-        const matrixIndex =
-          matrixPct > 0
-            ? (matrixPercentValues as readonly number[]).indexOf(matrixPct)
-            : -1;
-
-        if (pctIndex < 0 && matrixIndex < 0) {
+        if (!journeySnapshot.hasValidQualification && !isConfirmedDeal) {
           continue;
         }
 
-        if (pctIndex >= 0) {
-          if (priority === 'HOT') {
+        const effectiveProgress = isConfirmedDeal ? 100 : journeySnapshot.journeyProgress;
+        const qualificationCategory: QualificationCategory | null = resolveMatrixCategoryForProgress(
+          effectiveProgress,
+          isConfirmedDeal
+        );
+        if (!qualificationCategory) {
+          continue;
+        }
+
+        const pctIndex = JOURNEY_QUALIFICATION_PERCENT_VALUES.indexOf(
+          effectiveProgress as (typeof JOURNEY_QUALIFICATION_PERCENT_VALUES)[number]
+        );
+        const matrixIndex =
+          qualificationCategory !== 'COMPLETED' ? matrixPercentValues.indexOf(effectiveProgress) : -1;
+
+        if (pctIndex >= 0 && qualificationCategory !== 'COMPLETED') {
+          if (qualificationCategory === 'HOT') {
             hotValues[pctIndex] += 1;
             hotCount += 1;
           } else {
@@ -9245,11 +10014,20 @@ export class EnquiryService {
           }
         }
 
-        if (matrixIndex >= 0) {
-          if (priority === 'HOT') {
+        if (qualificationCategory === 'COMPLETED') {
+          completedDealsCount += 1;
+        } else if (matrixIndex >= 0) {
+          if (qualificationCategory === 'HOT') {
             matrixHotValues[matrixIndex] += 1;
             matrixHotCount += 1;
+          } else if (qualificationCategory === 'WARM') {
+            matrixWarmValues[matrixIndex] += 1;
+            matrixWarmCount += 1;
+            matrixPossValues[matrixIndex] += 1;
+            matrixPossCount += 1;
           } else {
+            matrixColdValues[matrixIndex] += 1;
+            matrixColdCount += 1;
             matrixPossValues[matrixIndex] += 1;
             matrixPossCount += 1;
           }
@@ -9284,6 +10062,9 @@ export class EnquiryService {
             )
           : null;
 
+        const resolvedProgressLabel = `${effectiveProgress}%` as JourneyQualificationPercentageLabel;
+        const resolvedMatrixLabel = `${effectiveProgress}%` as MatrixQualificationPercentageLabel;
+
         allProspects.push({
           enquiryId: eid,
           customerName: enq.name || 'Unnamed Lead',
@@ -9298,12 +10079,14 @@ export class EnquiryService {
           assignedAgentName,
           currentInteractionOutcome: rawOutcome,
           currentInteractionOutcomeLabel: outcomeLabel,
-          journeyProgress: pctIndex >= 0 ? journeySnapshot.journeyProgress : 0,
-          journeyProgressLabel: pctIndex >= 0 ? JOURNEY_QUALIFICATION_PERCENTAGES[pctIndex] : '10%',
-          journeyProgressStage: journeySnapshot.journeyProgressStage || '',
-          matrixPercentage: matrixIndex >= 0 ? matrixPct : undefined,
-          matrixPercentageLabel: matrixIndex >= 0 ? matrixPercentages[matrixIndex] : undefined,
-          priority,
+          journeyProgress: effectiveProgress,
+          journeyProgressLabel: resolvedProgressLabel,
+          journeyProgressStage:
+            journeySnapshot.journeyProgressStage || (qualificationCategory === 'COMPLETED' ? 'Deal Done' : ''),
+          matrixPercentage: effectiveProgress,
+          matrixPercentageLabel: resolvedMatrixLabel,
+          qualificationCategory: qualificationCategory as MatrixQualificationCategory,
+          priority: qualificationCategory === 'HOT' || priority === 'HOT' ? 'HOT' : 'POSSIBLE',
           isBantQualified: hasBant,
           calculatedScore: typeof q?.calculatedScore === 'number' ? q.calculatedScore : undefined,
           scoreLabel: q?.scoreLabel || undefined,
@@ -9327,25 +10110,39 @@ export class EnquiryService {
         Array.from(enquiryMap.values())
       );
 
-      // Order by highest journey/matrix milestone first, then Hot before Possible, then most recent activity
+      // Order by highest journey/matrix milestone first, then Hot > Warm > Cold > Completed, then most recent activity
+      const categoryRank: Record<MatrixQualificationCategory, number> = {
+        HOT: 0,
+        WARM: 1,
+        COLD: 2,
+        COMPLETED: 3
+      };
       allProspects.sort((a, b) => {
-        const aPct = typeof query?.matrixProgress === 'number' ? (a.matrixPercentage || 0) : a.journeyProgress;
-        const bPct = typeof query?.matrixProgress === 'number' ? (b.matrixPercentage || 0) : b.journeyProgress;
+        const aPct = typeof query?.matrixProgress === 'number' ? (a.matrixPercentage ?? 0) : a.journeyProgress;
+        const bPct = typeof query?.matrixProgress === 'number' ? (b.matrixPercentage ?? 0) : b.journeyProgress;
         if (bPct !== aPct) return bPct - aPct;
-        if (a.priority !== b.priority) return a.priority === 'HOT' ? -1 : 1;
+        const aCat = a.qualificationCategory ? categoryRank[a.qualificationCategory] : 9;
+        const bCat = b.qualificationCategory ? categoryRank[b.qualificationCategory] : 9;
+        if (aCat !== bCat) return aCat - bCat;
         return new Date(b.lastActivityAt || 0).getTime() - new Date(a.lastActivityAt || 0).getTime();
       });
 
       const searchLower = query?.search?.trim().toLowerCase() || '';
-      const useMatrixFilter = typeof query?.matrixProgress === 'number';
+      const hasMatrixFilter = typeof query?.matrixProgress === 'number';
+      const hasJourneyFilter = typeof query?.journeyProgress === 'number';
+      const requestedCategory = query?.category;
       const filteredProspects = allProspects.filter((item) => {
-        if (useMatrixFilter) {
+        if (requestedCategory) {
+          if (item.qualificationCategory !== requestedCategory) return false;
+        } else if (!hasMatrixFilter && !hasJourneyFilter) {
+          // Keep default qualified matrix view strictly focused on active Hot/Warm/Cold prospects;
+          // Completed Deals (100%) are filtered explicitly via category=COMPLETED or 100%.
+          if (item.qualificationCategory === 'COMPLETED') return false;
+        }
+        if (hasMatrixFilter) {
           if (item.matrixPercentage !== query?.matrixProgress) return false;
-        } else {
-          if (item.journeyProgress <= 0) return false;
-          if (typeof query?.journeyProgress === 'number' && item.journeyProgress !== query.journeyProgress) {
-            return false;
-          }
+        } else if (hasJourneyFilter) {
+          if (item.journeyProgress !== query.journeyProgress) return false;
         }
         if (query?.priority && item.priority !== query.priority) return false;
         if (searchLower) {
@@ -9369,31 +10166,36 @@ export class EnquiryService {
       const safePage = Math.min(page, totalPages);
       const startIndex = (safePage - 1) * limit;
       const pagedProspects = filteredProspects.slice(startIndex, startIndex + limit);
-      const progressedLeadsCount = hotCount + possCount;
-      const matrixTotalLeads = matrixHotCount + matrixPossCount;
+      const matrixTotalLeads = matrixHotCount + matrixWarmCount + matrixColdCount;
+      const progressedLeadsCount = matrixTotalLeads;
 
       return {
         success: true,
         data: {
           businessTimezone: timeZone,
           evaluatedAt: now.toISOString(),
-          isPopulated: progressedLeadsCount > 0 || matrixTotalLeads > 0,
+          isPopulated: matrixTotalLeads > 0 || completedDealsCount > 0,
           percentages,
           stages: buildStageRows(hotValues, possValues),
           hotRow: { values: hotValues },
           possRow: { values: possValues },
           matrixPercentages,
-          matrixPercentValues: [...matrixPercentValues],
+          matrixPercentValues,
           matrixHotRow: { values: matrixHotValues },
+          matrixWarmRow: { values: matrixWarmValues },
+          matrixColdRow: { values: matrixColdValues },
           matrixPossRow: { values: matrixPossValues },
           matrixHotCount,
+          matrixWarmCount,
+          matrixColdCount,
           matrixPossCount,
+          completedDealsCount,
           matrixTotalLeads,
           totalActiveLeads: activeLeadOptions.length,
           progressedLeadsCount,
           bantQualifiedCount,
-          hotCount,
-          possCount,
+          hotCount: matrixHotCount,
+          possCount: matrixWarmCount + matrixColdCount,
           activeLeadOptions,
           prospects: pagedProspects,
           pagination: {
@@ -9432,9 +10234,19 @@ export class EnquiryService {
       };
     }
 
-    const enquiry = await Enquiry.findById(enquiryId).populate(
-      buildAssignedHierarchyPopulateOptions(mongoose.connection.readyState === 1)
-    );
+    const useLeanSingleEnquiry =
+      mongoose.connection.readyState === 1 &&
+      (Enquiry as any).findById === (mongoose.Model as any).findById &&
+      hasNativeUserDirectoryDb();
+
+    let enquiry: any;
+    if (useLeanSingleEnquiry) {
+      enquiry = await Enquiry.findById(enquiryId).select('-__v').lean();
+    } else {
+      enquiry = await Enquiry.findById(enquiryId).populate(
+        buildAssignedHierarchyPopulateOptions(mongoose.connection.readyState === 1)
+      );
+    }
     if (!enquiry) {
       return {
         success: false,
@@ -9467,14 +10279,20 @@ export class EnquiryService {
 
     if (!enquiry.lastFollowUpOutcome && typeof (FollowUpTask as any).findOne === 'function') {
       try {
-        const query = FollowUpTask.findOne({
+        let taskLookupQuery: any = FollowUpTask.findOne({
           enquiryId: enquiry._id,
           status: 'COMPLETED'
         });
-        const latestCompleted =
-          typeof (query as any)?.sort === 'function'
-            ? await (query as any).sort({ followUpDate: -1, createdAt: -1 })
-            : await query;
+        if (typeof taskLookupQuery?.sort === 'function') {
+          taskLookupQuery = taskLookupQuery.sort({ followUpDate: -1, createdAt: -1 });
+        }
+        if (typeof taskLookupQuery?.select === 'function') {
+          taskLookupQuery = taskLookupQuery.select('outcome followUpDate updatedAt createdAt');
+        }
+        if (typeof taskLookupQuery?.lean === 'function') {
+          taskLookupQuery = taskLookupQuery.lean();
+        }
+        const latestCompleted = await taskLookupQuery;
         if (latestCompleted?.outcome) {
           enquiry.lastFollowUpOutcome = latestCompleted.outcome;
           enquiry.lastFollowUpAt = latestCompleted.followUpDate || latestCompleted.updatedAt || latestCompleted.createdAt;
@@ -10947,8 +11765,31 @@ export class EnquiryService {
     options?: { referenceNow?: Date }
   ): Promise<GetTeamPerformanceResult> {
     try {
+      const cachedDir = await getCachedUserDirectory();
       let agents: any[] = [];
-      if (actor.role === 'SALES') {
+      if (cachedDir) {
+        if (actor.role === 'SALES') {
+          const self = cachedDir.byId.get(actor.id);
+          if (self && self.role === 'SALES' && self.isActive) {
+            agents = [self];
+          }
+        } else if (this.isSupervisorRole(actor.role)) {
+          const teamMemberIds = await this.getManagerTeamMemberIds(actor, false);
+          if (teamMemberIds.length === 0) {
+            return { success: true, team: [] };
+          }
+          const teamMemberIdStrings = new Set(teamMemberIds.map((id) => id.toString()));
+          for (const u of cachedDir.users) {
+            if (!u.isActive || u.isTeamActive === false) continue;
+            if (!teamMemberIdStrings.has(u.id)) continue;
+            if (u.role === 'SALES' || (actor.role === 'MANAGER' && u.role === 'TEAM_LEADER')) {
+              agents.push(u);
+            }
+          }
+        } else {
+          agents = cachedDir.users.filter((u) => u.role === 'SALES' && u.isActive);
+        }
+      } else if (actor.role === 'SALES') {
         // Sales users see only their own authorized performance metrics, never cross-agent team data
         const selfId = new Types.ObjectId(actor.id);
         agents = await User.find({
@@ -11011,25 +11852,37 @@ export class EnquiryService {
           teamSupervisorInfoMap.set(a._id.toString(), { name: a.name, role: a.role });
         }
       }
-      const missingSupIds = Array.from(
-        new Set(
-          agents
-            .map((a) => extractRefId(a?.managerId))
-            .filter((id) => Boolean(id) && !teamSupervisorInfoMap.has(id) && Types.ObjectId.isValid(id))
-        )
-      );
-      if (missingSupIds.length > 0 && typeof (User as any).find === 'function') {
-        try {
-          const supDocs = await this.resolveQueryDocs(
-            User.find({ _id: { $in: missingSupIds.map((id) => new Types.ObjectId(id)) } }).select('_id name role')
-          );
-          for (const s of supDocs) {
-            if (s?._id) {
-              teamSupervisorInfoMap.set(s._id.toString(), { name: s.name, role: s.role });
+      if (cachedDir) {
+        for (const a of agents) {
+          const supId = extractRefId(a?.managerId);
+          if (supId && !teamSupervisorInfoMap.has(supId)) {
+            const supNode = cachedDir.byId.get(supId);
+            if (supNode) {
+              teamSupervisorInfoMap.set(supId, { name: supNode.name, role: supNode.role });
             }
           }
-        } catch {
-          // Non-fatal fallback
+        }
+      } else {
+        const missingSupIds = Array.from(
+          new Set(
+            agents
+              .map((a) => extractRefId(a?.managerId))
+              .filter((id) => Boolean(id) && !teamSupervisorInfoMap.has(id) && Types.ObjectId.isValid(id))
+          )
+        );
+        if (missingSupIds.length > 0 && typeof (User as any).find === 'function') {
+          try {
+            const supDocs = await this.resolveQueryDocs(
+              User.find({ _id: { $in: missingSupIds.map((id) => new Types.ObjectId(id)) } }).select('_id name role')
+            );
+            for (const s of supDocs) {
+              if (s?._id) {
+                teamSupervisorInfoMap.set(s._id.toString(), { name: s.name, role: s.role });
+              }
+            }
+          } catch {
+            // Non-fatal fallback
+          }
         }
       }
 
@@ -11888,7 +12741,7 @@ export class EnquiryService {
         string,
         {
           enquiry: any;
-          todayStageKey: FollowUpSevenStageKey;
+          todayStageKey: FollowUpTenCategoryKey;
           todayStageLabel: string;
           todayActivityNote: string;
           todayActivityAt: string;
@@ -11902,7 +12755,7 @@ export class EnquiryService {
         string,
         {
           enquiry: any;
-          todayStageKey: FollowUpSevenStageKey;
+          todayStageKey: FollowUpTenCategoryKey;
           todayStageLabel: string;
           todayActivityNote: string;
           todayActivityAt: string;
@@ -11937,13 +12790,20 @@ export class EnquiryService {
     ];
     const MANAGER_TODAY_INTERACTION_SET = new Set(MANAGER_TODAY_INTERACTION_TYPES);
 
-    const candidateEnquiriesRaw = await this.resolveQueryDocs(
-      Enquiry.find({
-        assignedTo: agentObjectIds.length === 1 ? agentObjectIds[0] : { $in: agentObjectIds },
-        status: 'ACTIVE',
-        isDoNotContact: { $ne: true }
-      })
-    );
+    let candTodayQ: any = Enquiry.find({
+      assignedTo: agentObjectIds.length === 1 ? agentObjectIds[0] : { $in: agentObjectIds },
+      status: 'ACTIVE',
+      isDoNotContact: { $ne: true }
+    });
+    if (typeof candTodayQ?.select === 'function') {
+      candTodayQ = candTodayQ.select(
+        '_id name mobile normalizedMobile projectName currentStage status assignedTo isDoNotContact rejection lastFollowUpOutcome dealDone lastFollowUpAt updatedAt'
+      );
+    }
+    if (typeof candTodayQ?.lean === 'function') {
+      candTodayQ = candTodayQ.lean();
+    }
+    const candidateEnquiriesRaw = await this.resolveQueryDocs(candTodayQ);
 
     const candidateById = new Map<string, { enquiry: any; agentId: string }>();
     const candidateObjectIds: Types.ObjectId[] = [];
@@ -11967,19 +12827,24 @@ export class EnquiryService {
 
     if (candidateById.size === 0) return resultByAgent;
 
-    const activitiesRaw = await this.resolveQueryDocs(
-      EnquiryActivity.find({
-        enquiryId:
-          candidateObjectIds.length === 1 ? candidateObjectIds[0] : { $in: candidateObjectIds },
-        type: { $in: MANAGER_TODAY_INTERACTION_TYPES },
-        createdAt: { $gte: windowStart, $lte: windowEnd }
-      })
-    );
+    let actTodayQ: any = EnquiryActivity.find({
+      enquiryId:
+        candidateObjectIds.length === 1 ? candidateObjectIds[0] : { $in: candidateObjectIds },
+      type: { $in: MANAGER_TODAY_INTERACTION_TYPES },
+      createdAt: { $gte: windowStart, $lte: windowEnd }
+    });
+    if (typeof actTodayQ?.select === 'function') {
+      actTodayQ = actTodayQ.select('enquiryId type outcome purpose note createdAt');
+    }
+    if (typeof actTodayQ?.lean === 'function') {
+      actTodayQ = actTodayQ.lean();
+    }
+    const activitiesRaw = await this.resolveQueryDocs(actTodayQ);
 
     const latestQualifyingActivityByEnq = new Map<
       string,
       {
-        stageKey: FollowUpSevenStageKey;
+        stageKey: FollowUpTenCategoryKey;
         note: string;
         atMs: number;
         atIso: string;
@@ -11997,14 +12862,14 @@ export class EnquiryService {
       if (!actDate || Number.isNaN(actDate.getTime())) continue;
       if (getZonedDateTimeParts(actDate, businessTz).dateKey !== todayKey) continue;
 
-      const resolved = resolveActivitySevenStageInteraction(act);
+      const resolved = resolveActivityOutcomeTenInteraction(act);
       if (!resolved) continue;
 
       const atMs = actDate.getTime();
       const existing = latestQualifyingActivityByEnq.get(eid);
       if (!existing || atMs > existing.atMs) {
         latestQualifyingActivityByEnq.set(eid, {
-          stageKey: resolved.stageKey,
+          stageKey: resolved.outcomeStageKey,
           note: String(act.note || '').trim(),
           atMs,
           atIso: actDate.toISOString()
@@ -12037,7 +12902,7 @@ export class EnquiryService {
 
       if (!latestAct && confirmedTodayMs < 0) continue;
 
-      let chosenStageKey: FollowUpSevenStageKey;
+      let chosenStageKey: FollowUpTenCategoryKey;
       let chosenNote = '';
       let chosenAt = '';
 
@@ -12053,7 +12918,7 @@ export class EnquiryService {
         chosenAt = latestAct!.atIso;
       }
 
-      const stageDef = FOLLOW_UP_SEVEN_STAGE_DEFINITIONS.find((d) => d.stageKey === chosenStageKey);
+      const stageDef = FOLLOW_UP_TEN_CATEGORY_DEFINITIONS.find((d) => d.stageKey === chosenStageKey);
       const agentBucket = resultByAgent.get(agentId);
       if (agentBucket) {
         agentBucket.set(eid, {
@@ -13476,6 +14341,7 @@ export class EnquiryService {
       agent.managerId = resolvedTargetParentId;
       agent.isTeamActive = true;
       await agent.save();
+      invalidateUserDirectoryCache();
 
       let assignedLeadsCount = 0;
       let failedLeadsCount = 0;
@@ -13589,6 +14455,7 @@ export class EnquiryService {
 
       agent.isTeamActive = Boolean(isTeamActive);
       await agent.save();
+      invalidateUserDirectoryCache();
 
       const statusLabel = agent.isTeamActive ? 'Assigned to your team' : 'Deactivated in your team';
 
@@ -13925,6 +14792,7 @@ export class EnquiryService {
         agent.managerId = null;
         await agent.save(sessionOpt);
       });
+      invalidateUserDirectoryCache();
 
       if (reassignedCount > 0 && targetMode === 'SALES_AGENT') {
         try {
@@ -15578,7 +16446,8 @@ export class EnquiryService {
           : undefined;
 
       const now = new Date();
-      const timeStr = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+      const zonedNow = getZonedDateTimeParts(now, getBusinessTimezone());
+      const timeStr = `${String(zonedNow.hour).padStart(2, '0')}:${String(zonedNow.minute).padStart(2, '0')}`;
       const shouldMarkCompleted =
         typeof input.markCompleted === 'boolean'
           ? input.markCompleted
@@ -15928,6 +16797,7 @@ export class EnquiryService {
       const period = query.period || 'today';
       const { rangeStart, rangeEnd } = this.resolvePeriodRange(period, query.startDate, query.endDate);
 
+      const cachedDir = await getCachedUserDirectory();
       let scopedUsers: any[] = [];
       let managerOptions: Array<{ id: string; name: string }> = [];
 
@@ -15939,7 +16809,9 @@ export class EnquiryService {
             message: 'Access denied: Sales agents can only view their own work report.'
           };
         }
-        const selfUser = await User.findById(actor.id).select('_id name email role isActive managerId');
+        const selfUser = cachedDir
+          ? cachedDir.byId.get(actor.id)
+          : await User.findById(actor.id).select('_id name email role isActive managerId');
         scopedUsers = selfUser ? [selfUser] : [{ _id: new Types.ObjectId(actor.id), name: actor.name, email: actor.email, role: 'SALES', isActive: true }];
       } else if (this.isSupervisorRole(actor.role)) {
         const teamIds = await this.getManagerTeamMemberIds(actor, true);
@@ -15952,30 +16824,59 @@ export class EnquiryService {
           };
         }
 
-        const userFilter: Record<string, any> = {
-          _id: { $in: query.employeeId ? [new Types.ObjectId(query.employeeId)] : teamIds },
-          isActive: true
-        };
-        scopedUsers = await User.find(userFilter).select('_id name email role isActive managerId');
+        if (cachedDir) {
+          const targetIds = query.employeeId ? [query.employeeId] : Array.from(allowedIdSet);
+          scopedUsers = targetIds
+            .map((id) => cachedDir.byId.get(id))
+            .filter((u): u is NonNullable<typeof u> => Boolean(u && u.isActive));
+        } else {
+          const userFilter: Record<string, any> = {
+            _id: { $in: query.employeeId ? [new Types.ObjectId(query.employeeId)] : teamIds },
+            isActive: true
+          };
+          scopedUsers = await User.find(userFilter).select('_id name email role isActive managerId');
+        }
       } else {
         // ADMIN: full visibility across Managers, Team Leaders, and Sales Agents
-        const allManagers = await User.find({ role: 'MANAGER', isActive: true }).select('_id name');
-        managerOptions = allManagers.map((m: any) => ({
-          id: (m._id || m.id).toString(),
-          name: m.name
-        }));
+        if (cachedDir) {
+          managerOptions = cachedDir.users
+            .filter((u) => u.role === 'MANAGER' && u.isActive)
+            .map((m) => ({ id: m.id, name: m.name }));
 
-        const staffFilter: Record<string, any> = {
-          role: { $in: ['MANAGER', 'TEAM_LEADER', 'SALES'] },
-          isActive: true
-        };
-        if (query.employeeId && Types.ObjectId.isValid(query.employeeId)) {
-          staffFilter._id = new Types.ObjectId(query.employeeId);
-        } else if (query.managerId && Types.ObjectId.isValid(query.managerId)) {
-          const teamMemberIds = await this.resolveSupervisorTeamIds(query.managerId);
-          staffFilter._id = { $in: teamMemberIds.length > 0 ? teamMemberIds : [new Types.ObjectId(query.managerId)] };
+          let filteredStaff = cachedDir.users.filter(
+            (u) => u.isActive && (u.role === 'MANAGER' || u.role === 'TEAM_LEADER' || u.role === 'SALES')
+          );
+          if (query.employeeId && Types.ObjectId.isValid(query.employeeId)) {
+            filteredStaff = filteredStaff.filter((u) => u.id === query.employeeId);
+          } else if (query.managerId && Types.ObjectId.isValid(query.managerId)) {
+            const teamMemberIds = await this.resolveSupervisorTeamIds(query.managerId);
+            const allowedSet = new Set(
+              (teamMemberIds.length > 0 ? teamMemberIds : [new Types.ObjectId(query.managerId)]).map((id) =>
+                id.toString()
+              )
+            );
+            filteredStaff = filteredStaff.filter((u) => allowedSet.has(u.id));
+          }
+          scopedUsers = filteredStaff;
+        } else {
+          const allManagers = await User.find({ role: 'MANAGER', isActive: true }).select('_id name');
+          managerOptions = allManagers.map((m: any) => ({
+            id: (m._id || m.id).toString(),
+            name: m.name
+          }));
+
+          const staffFilter: Record<string, any> = {
+            role: { $in: ['MANAGER', 'TEAM_LEADER', 'SALES'] },
+            isActive: true
+          };
+          if (query.employeeId && Types.ObjectId.isValid(query.employeeId)) {
+            staffFilter._id = new Types.ObjectId(query.employeeId);
+          } else if (query.managerId && Types.ObjectId.isValid(query.managerId)) {
+            const teamMemberIds = await this.resolveSupervisorTeamIds(query.managerId);
+            staffFilter._id = { $in: teamMemberIds.length > 0 ? teamMemberIds : [new Types.ObjectId(query.managerId)] };
+          }
+          scopedUsers = await User.find(staffFilter).select('_id name email role isActive managerId');
         }
-        scopedUsers = await User.find(staffFilter).select('_id name email role isActive managerId');
       }
 
       if (scopedUsers.length === 0) {
@@ -16021,13 +16922,22 @@ export class EnquiryService {
       }
       const missingMgrIds = managerIdsToLookup.filter((id) => !managerNameMap.has(id) && Types.ObjectId.isValid(id));
       if (missingMgrIds.length > 0) {
-        try {
-          const mgrDocs = await User.find({ _id: { $in: missingMgrIds.map((id) => new Types.ObjectId(id)) } }).select('_id name');
-          for (const md of mgrDocs || []) {
-            managerNameMap.set(md._id.toString(), md.name);
+        if (cachedDir) {
+          for (const mid of missingMgrIds) {
+            const mgrNode = cachedDir.byId.get(mid);
+            if (mgrNode) {
+              managerNameMap.set(mid, mgrNode.name);
+            }
           }
-        } catch {
-          // Ignore lookup error in test stubs
+        } else {
+          try {
+            const mgrDocs = await User.find({ _id: { $in: missingMgrIds.map((id) => new Types.ObjectId(id)) } }).select('_id name');
+            for (const md of mgrDocs || []) {
+              managerNameMap.set(md._id.toString(), md.name);
+            }
+          } catch {
+            // Ignore lookup error in test stubs
+          }
         }
       }
 
@@ -16721,6 +17631,21 @@ export class EnquiryService {
       Enquiry.prototype.save === (mongoose.Model as any).prototype.save;
 
     if (!hasRealEnquiryDb || !enquiry._id) {
+      if (!Array.isArray(enquiry.journeyMilestones) || enquiry.journeyMilestones.length === 0) {
+        const snap = resolveLeadJourneySnapshot(
+          {
+            ...enquiry,
+            lastFollowUpOutcome:
+              enquiry.lastFollowUpOutcome === outcome ? undefined : enquiry.lastFollowUpOutcome
+          },
+          []
+        );
+        if (snap.hasValidQualification && snap.journeyMilestones.length > 0) {
+          enquiry.journeyProgress = Math.max(Number(enquiry.journeyProgress || 0), snap.journeyProgress);
+          enquiry.journeyProgressStage = snap.journeyProgressStage;
+          enquiry.journeyMilestones = snap.journeyMilestones;
+        }
+      }
       if (outcome) {
         const nextState = computeNextForwardJourneyState(
           {
@@ -16752,14 +17677,68 @@ export class EnquiryService {
       return;
     }
 
+    // Inspect pre-save DB state so legacy enquiries lacking journeyMilestones[] or scalar journeyProgress
+    // never lose previously achieved milestone progress (e.g., MEETING_SCHEDULED -> later NO_ANSWER).
+    let preSaveLegacySnapshot: ReturnType<typeof resolveLeadJourneySnapshot> | null = null;
+    if (!Array.isArray(enquiry.journeyMilestones) || enquiry.journeyMilestones.length === 0) {
+      try {
+        const preSaveDoc: any = await Enquiry.findById(enquiry._id)
+          .select(
+            'status currentStage lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones negotiation meetingPlan siteVisitPlan dealDone assignedTo assignedToName createdAt updatedAt'
+          )
+          .lean();
+        if (preSaveDoc && (!Array.isArray(preSaveDoc.journeyMilestones) || preSaveDoc.journeyMilestones.length === 0)) {
+          let preSaveActs: any[] = [];
+          try {
+            if (typeof (EnquiryActivity as any).find === 'function') {
+              preSaveActs = await EnquiryActivity.find({ enquiryId: enquiry._id })
+                .select('outcome type performedBy performedByName createdByName metadata createdAt')
+                .sort({ createdAt: 1 })
+                .lean();
+            }
+          } catch {
+            preSaveActs = [];
+          }
+          const snap = resolveLeadJourneySnapshot(preSaveDoc, Array.isArray(preSaveActs) ? preSaveActs : []);
+          if (snap.hasValidQualification && snap.journeyMilestones.length > 0) {
+            preSaveLegacySnapshot = snap;
+          }
+        }
+      } catch {
+        preSaveLegacySnapshot = null;
+      }
+    }
+
     // Persist non-journey enquiry updates first so Mongoose dirty tracking does not overwrite
     // any concurrent journey milestone updates that commit before our atomic findOneAndUpdate.
     if (typeof (enquiry as any).save === 'function') {
       await enquiry.save();
     }
 
-    // Real MongoDB path: backfill any legacy scalar journeyProgress without overwriting existing arrays
-    if (
+    // Real MongoDB path: backfill any legacy milestone / scalar journeyProgress without overwriting existing arrays
+    if (preSaveLegacySnapshot) {
+      await Enquiry.findOneAndUpdate(
+        {
+          _id: enquiry._id,
+          'journeyMilestones.0': { $exists: false },
+          $or: [
+            { journeyProgress: { $exists: false } },
+            { journeyProgress: null },
+            { journeyProgress: { $lte: preSaveLegacySnapshot.journeyProgress } }
+          ]
+        },
+        {
+          $max: { journeyProgress: preSaveLegacySnapshot.journeyProgress },
+          $set: {
+            ...(preSaveLegacySnapshot.journeyProgressStage
+              ? { journeyProgressStage: preSaveLegacySnapshot.journeyProgressStage }
+              : {}),
+            journeyMilestones: preSaveLegacySnapshot.journeyMilestones
+          }
+        },
+        { new: true }
+      );
+    } else if (
       (!Array.isArray(enquiry.journeyMilestones) || enquiry.journeyMilestones.length === 0) &&
       typeof enquiry.journeyProgress === 'number' &&
       enquiry.journeyProgress > 0
@@ -16773,7 +17752,11 @@ export class EnquiryService {
             journeyProgress: { $gt: 0 }
           },
           {
+            $max: { journeyProgress: legacy.percentage },
             $set: {
+              ...(legacy.percentage > (enquiry.journeyProgress || 0)
+                ? { journeyProgressStage: legacy.label }
+                : {}),
               journeyMilestones: [
                 {
                   key: legacy.key,

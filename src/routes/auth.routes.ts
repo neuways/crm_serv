@@ -13,7 +13,10 @@ authRouter.post('/google', authController.googleLogin);
 // GET /api/v1/auth/me - Verify session and restore authenticated user (supports cookie and Bearer token)
 authRouter.get('/me', requireAuth, authController.getCurrentUser);
 
-// POST /api/v1/auth/logout - Terminate session and clear authentication cookie
+// POST /api/v1/auth/refresh - Rotate HttpOnly refresh token and issue fresh short-lived access token
+authRouter.post('/refresh', authController.refresh);
+
+// POST /api/v1/auth/logout - Terminate session and clear authentication cookies
 authRouter.post('/logout', authController.logout);
 
 // POST /api/v1/auth/change-password - Change current employee password (requires authentication)

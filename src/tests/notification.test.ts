@@ -407,14 +407,18 @@ async function runAllTests() {
   assert.strictEqual(agent1NotifsAfter1[0].metadata.assignedByRole, 'ADMIN');
   assert.strictEqual(agent1NotifsAfter1[0].metadata.projectName, 'Sobha Dream Acres');
 
-  // Verify Admin received ZERO notifications
-  assert.strictEqual(countNotifsFor(adminId), 0, 'Admin received 0 notifications');
-  pass('Scenario 1: Admin manual assignment notification sent exclusively to Sales Agent with full metadata');
+  // Verify Admin & supervising Manager also received notifications per centralized hierarchy
+  assert.strictEqual(countNotifsFor(adminId), 1, 'Admin received 1 hierarchical notification');
+  assert.strictEqual(countNotifsFor(managerId), 1, 'Supervising Manager received 1 hierarchical notification');
+  const adminNotif1 = notificationStore.find((n) => n.recipient.toString() === adminId.toString() && n.relatedEnquiryId?.toString() === enq1Id.toString());
+  assert.strictEqual(adminNotif1?.link, `/admin/leads/${enq1Id}/workflow`, 'Admin notification links to /admin/leads/:id/workflow');
+  pass('Scenario 1: Admin manual assignment notifies Sales Agent + Manager + Admin with full metadata');
 
   // =============================================================
-  // TEST SCENARIO 2: Admin Round Robin assignment notification to Sales Agent
+  // TEST SCENARIO 2: Admin Round Robin assignment notification to Sales Agent hierarchy
   // =============================================================
-  console.log('\n--- Scenario 2: Admin Round Robin assignment notification to Sales Agent ---');
+  console.log('\n--- Scenario 2: Admin Round Robin assignment notification to Sales Agent hierarchy ---');
+  const adminBefore2 = countNotifsFor(adminId);
   const createLeadRes = await enquiryService.createEnquiry(
     {
       name: 'Sunil Kumar',
@@ -431,16 +435,16 @@ async function runAllTests() {
 
   const sunilLead = createLeadRes.enquiry;
   assert(sunilLead.assignedTo, 'Round Robin assigned lead to a sales agent');
-  const assignedAgentId = sunilLead.assignedTo.toString();
+  const assignedAgentId = (sunilLead.assignedTo._id || sunilLead.assignedTo.id || sunilLead.assignedTo).toString();
 
   const rrNotifs = notificationStore.filter((n) => n.recipient.toString() === assignedAgentId && n.relatedCustomerName === 'Sunil Kumar');
   assert.strictEqual(rrNotifs.length, 1, 'Assigned agent received 1 notification for round-robin lead');
   assert.strictEqual(rrNotifs[0].type, 'NEW_LEAD_ASSIGNED');
   assert.strictEqual(rrNotifs[0].metadata.assignmentType, 'ROUND_ROBIN');
 
-  // Verify Admin received ZERO notifications
-  assert.strictEqual(countNotifsFor(adminId), 0, 'Admin received 0 notifications for round robin');
-  pass('Scenario 2: Admin Round Robin assignment notification created with Round Robin metadata and no Admin alert');
+  // Verify Admin received hierarchical notification for Round Robin lead creation
+  assert.strictEqual(countNotifsFor(adminId), adminBefore2 + 1, 'Admin received 1 notification for round robin');
+  pass('Scenario 2: Admin Round Robin assignment notifies Sales Agent hierarchy and active Admins');
 
   // =============================================================
   // TEST SCENARIO 3: Manager reassignment blocked on cross-team lead & allowed on intra-team / Manager-held lead
@@ -492,11 +496,13 @@ async function runAllTests() {
     updatedAt: new Date()
   });
 
+  const mgrBefore3 = countNotifsFor(managerId);
+  const adminBefore3 = countNotifsFor(adminId);
   const reassignRes = await enquiryService.assignEnquiry(enq3MgrId.toString(), salesAgent2Id.toString(), managerActor);
   assert.strictEqual(reassignRes.success, true, 'Manager assignment of manager-held lead succeeded');
 
   const ananyaReassignNotifs = notificationStore.filter(
-    (n) => n.recipient.toString() === salesAgent2Id.toString() && n.relatedCustomerName === 'Ananya Verma'
+    (n) => n.recipient.toString() === salesAgent2Id.toString() && n.relatedEnquiryId?.toString() === enq3MgrId.toString()
   );
   assert.strictEqual(ananyaReassignNotifs.length, 1, 'Sales Agent 2 received notification for manager-assigned lead');
   assert.strictEqual(ananyaReassignNotifs[0].type, 'LEAD_REASSIGNED');
@@ -505,18 +511,19 @@ async function runAllTests() {
   assert.strictEqual(ananyaReassignNotifs[0].metadata.assignedBy, 'Vikram Malhotra');
   assert.strictEqual(ananyaReassignNotifs[0].metadata.assignedByRole, 'MANAGER');
 
-  // Verify Manager received ZERO notifications
-  assert.strictEqual(countNotifsFor(managerId), 0, 'Manager received 0 notifications');
+  // Verify acting Manager received 1 self/team notification
+  assert.strictEqual(countNotifsFor(managerId), mgrBefore3 + 1, 'Acting Manager received 1 notification');
 
   // Verify Admin received 1 notification for Manager reassignment
   const adminReassignNotifs = notificationStore.filter(
-    (n) => n.recipient.toString() === adminId.toString() && n.relatedCustomerName === 'Ananya Verma'
+    (n) => n.recipient.toString() === adminId.toString() && n.relatedEnquiryId?.toString() === enq3MgrId.toString()
   );
   assert.strictEqual(adminReassignNotifs.length, 1, 'Admin received 1 notification for Manager reassignment');
+  assert.strictEqual(countNotifsFor(adminId), adminBefore3 + 1, 'Admin total incremented by 1');
   assert.strictEqual(adminReassignNotifs[0].type, 'LEAD_REASSIGNED');
   assert.strictEqual(adminReassignNotifs[0].metadata.assignedBy, 'Vikram Malhotra');
   assert.strictEqual(adminReassignNotifs[0].metadata.assignedByRole, 'MANAGER');
-  pass('Scenario 3: Manager reassignment notification sent to newly assigned Sales Agent and all active Admins');
+  pass('Scenario 3: Manager reassignment notification sent to Sales Agent 2, acting Manager, and all active Admins');
 
   // =============================================================
   // TEST SCENARIO 4: Unassigned lead assignment notification to Sales Agent
@@ -596,12 +603,12 @@ async function runAllTests() {
   pass('Scenario 7: Previous agent receives zero notifications on lead reassignment');
 
   // =============================================================
-  // TEST SCENARIO 8: Manager and Admin receive NO notification
+  // TEST SCENARIO 8: Centralized hierarchy includes Manager & Admin across team assignments
   // =============================================================
   console.log('\n--- Scenario 8: Assignment notification scoping for Manager and Admin ---');
-  assert.strictEqual(countNotifsFor(adminId), 1, 'Admin received exactly 1 notification across assignment workflows (Manager reassignment only)');
-  assert.strictEqual(countNotifsFor(managerId), 0, 'Manager received exactly 0 notifications throughout all workflows');
-  pass('Scenario 8: Manager excluded from all assignment notifications; Admin receives only Manager reassignment');
+  assert.strictEqual(countNotifsFor(adminId), 6, 'Admin received hierarchical notifications across all 6 assignment workflows');
+  assert.strictEqual(countNotifsFor(managerId), 6, 'Manager received hierarchical notifications across all 6 team assignment workflows');
+  pass('Scenario 8: Supervising Manager and active Admins both notified across team assignments');
 
   // =============================================================
   // TEST SCENARIO 9: Failed assignment creates NO notification
@@ -1141,14 +1148,31 @@ async function runAllTests() {
   pass('Scenario 27: Manager adds remark -> all active Admins receive NEW_ACTIVITY notification');
 
   // -------------------------------------------------------------
-  // TEST SCENARIO 28: Sales Agent creates follow-up task -> all active Admins receive notification
+  // TEST SCENARIO 28: Sales Agent creates follow-up task -> Sales + Manager + all active Admins notified
   // -------------------------------------------------------------
   console.log('\n--- Scenario 28: Sales Agent creates follow-up task -> all active Admins receive notification ---');
+  const followUpLead28Id = new Types.ObjectId();
+  enquiryStore.push({
+    _id: followUpLead28Id,
+    id: followUpLead28Id.toString(),
+    name: 'Meenakshi Sundaram',
+    mobile: '9888877728',
+    email: 'meenakshi@example.com',
+    projectName: 'Sobha Dream Acres',
+    status: 'ACTIVE',
+    isActive: true,
+    currentStage: 'FOLLOW_UP',
+    assignedTo: salesAgent2Id,
+    managerId,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  });
+
   const countAdmin1Before28 = countNotifsFor(adminId);
   const countAdmin2Before28 = countNotifsFor(admin2Id);
 
   const salesTaskRes = await enquiryService.createFollowUp(
-    targetLeadId,
+    followUpLead28Id.toString(),
     {
       purpose: 'CALL',
       followUpDate: '2026-11-18',
@@ -1166,16 +1190,33 @@ async function runAllTests() {
   );
   assert.ok(followUpNotif, 'NEW_FOLLOW_UP notification exists');
   assert.strictEqual(followUpNotif.metadata.purpose, 'CALL');
-  pass('Scenario 28: Sales Agent creates follow-up task -> all active Admins receive NEW_FOLLOW_UP notification');
+  pass('Scenario 28: Sales Agent creates follow-up task -> Sales + Manager + all active Admins receive NEW_FOLLOW_UP notification');
 
   // -------------------------------------------------------------
   // TEST SCENARIO 29: Manager creates follow-up task -> all active Admins receive notification
   // -------------------------------------------------------------
   console.log('\n--- Scenario 29: Manager creates follow-up task -> all active Admins receive notification ---');
+  const followUpLead29Id = new Types.ObjectId();
+  enquiryStore.push({
+    _id: followUpLead29Id,
+    id: followUpLead29Id.toString(),
+    name: 'Raghav Menon',
+    mobile: '9888877729',
+    email: 'raghav@example.com',
+    projectName: 'Prestige Lakeside',
+    status: 'ACTIVE',
+    isActive: true,
+    currentStage: 'FOLLOW_UP',
+    assignedTo: salesAgent2Id,
+    managerId,
+    createdAt: new Date(),
+    updatedAt: new Date()
+  });
+
   const countAdmin1Before29 = countNotifsFor(adminId);
 
   const mgrTaskRes = await enquiryService.createFollowUp(
-    targetLeadId,
+    followUpLead29Id.toString(),
     {
       purpose: 'MEETING',
       followUpDate: '2026-11-19',
@@ -1267,7 +1308,7 @@ async function runAllTests() {
   assert.strictEqual(admin1CreatedNotif.metadata.projectName, 'Prestige Lakeside Habitat');
   assert.strictEqual(admin1CreatedNotif.metadata.salesAgentName, salesAgent1.name);
   assert.ok(admin1CreatedNotif.metadata.creationDate, 'Metadata has creationDate');
-  assert.strictEqual(admin1CreatedNotif.link, `/sales/leads/${agentManualLeadRes.enquiry?._id}/workflow`);
+  assert.strictEqual(admin1CreatedNotif.link, `/admin/leads/${agentManualLeadRes.enquiry?._id}/workflow`);
   pass('Scenario 32: Sales Agent manual lead creation notifies all active Admins with required details');
 
   // -------------------------------------------------------------
@@ -1790,10 +1831,10 @@ async function runAllTests() {
   assert.strictEqual(countNotifsFor(salesAgent1Id), sales1Before45 + 1, 'Assigned Sales Agent received 1 notification');
   assert.strictEqual(countNotifsFor(managerId), mgrBefore45 + 1, 'Responsible Manager received 1 notification');
   assert.strictEqual(countNotifsFor(adminId), admin1Before45 + 1, 'Performing Admin received 1 notification');
-  assert.strictEqual(countNotifsFor(admin2Id), admin2Before45, 'Unrelated Admin received strictly ZERO notifications');
+  assert.strictEqual(countNotifsFor(admin2Id), admin2Before45 + 1, 'Second Active Admin also received 1 notification');
   assert.strictEqual(countNotifsFor(unrelatedManagerId), unrelatedMgrBefore43, 'Unrelated Manager received 0 notifications');
   assert.strictEqual(countNotifsFor(unrelatedAgentId), unrelatedAgentBefore43, 'Unrelated Sales Agent received 0 notifications');
-  pass('Scenario 45: Admin saves schedule -> Assigned Sales, responsible Manager, and performing Admin ONLY notified');
+  pass('Scenario 45: Admin saves schedule -> Assigned Sales, responsible Manager, and all active Admins notified');
 
   // -------------------------------------------------------------
   // TEST SCENARIO 46: Inactive users receive NO notifications

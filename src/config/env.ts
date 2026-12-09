@@ -47,6 +47,10 @@ const envSchema = z.object({
     .min(32, {
       message: "JWT_SECRET is required and must be at least 32 characters long",
     }),
+  ACCESS_TOKEN_EXPIRES_IN: z.string().trim().min(1).default("15m"),
+  REFRESH_TOKEN_EXPIRES_IN: z.string().trim().min(1).default("7d"),
+  COOKIE_SAME_SITE: z.enum(["lax", "strict", "none"]).optional(),
+  COOKIE_DOMAIN: z.string().trim().min(1).optional(),
   ACTIVE_ENQUIRY_STATUSES: z
     .string()
     .default("ACTIVE")
@@ -57,6 +61,19 @@ const envSchema = z.object({
         .filter(Boolean),
     ),
   GOOGLE_CLIENT_ID: z.string().optional(),
+  FIREBASE_PROJECT_ID: z.string().trim().min(1).optional(),
+  FIREBASE_CLIENT_EMAIL: z.string().trim().min(1).optional(),
+  FIREBASE_PRIVATE_KEY: z.string().trim().min(1).optional(),
+  FIREBASE_SERVICE_ACCOUNT_JSON: z.string().trim().min(1).optional(),
+  FIREBASE_SERVICE_ACCOUNT_PATH: z.string().trim().min(1).optional(),
+  NOTIFICATION_RETENTION_DAYS: z
+    .string()
+    .default("90")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed > 0 ? parsed : 90;
+    }),
+  NOTIFICATION_SCHEDULER_ENABLED: z.string().optional(),
 });
 
 const parseEnv = () => {

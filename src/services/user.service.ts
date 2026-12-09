@@ -5,10 +5,12 @@ import { Enquiry } from '../models/enquiry.model.js';
 import { EnquiryActivity } from '../models/enquiry-activity.model.js';
 import { notificationService } from './notification.service.js';
 import { authService } from './auth.service.js';
+import { fcmDispatchService } from './fcm-dispatch.service.js';
 import { normalizeEmail } from '../utils/normalization.js';
 import { AuthUser } from '../types/auth.types.js';
 import { CreateEmployeeInput, UpdateEmployeeInput, SafeEmployeeData, UpdateEmployeeStatusOptions } from '../types/user.types.js';
 import { sanitizeErrorMessage, withOptionalTransaction } from '../config/db.js';
+import { invalidateUserDirectoryCache } from '../utils/user-directory-cache.js';
 
 export class UserService {
   private parseAndValidatePhone(phone: string | null | undefined): string | null {
@@ -383,6 +385,7 @@ export class UserService {
     });
 
     await newEmployee.save();
+    invalidateUserDirectoryCache();
 
     // Bi-directionally sync PropertyMapping.agentIds
     if (validPropertyObjectIds.length > 0 && (mongoose.connection.readyState === 1 || (PropertyMapping as any)._isMocked)) {
@@ -633,6 +636,7 @@ export class UserService {
     }
 
     await user.save();
+    invalidateUserDirectoryCache();
 
     return {
       id: user._id.toString(),
@@ -823,6 +827,13 @@ export class UserService {
       user.isActive = isActive;
       await user.save();
     }
+
+    if (!isActive) {
+      await authService.revokeAllUserRefreshTokens(targetUserId, 'USER_DEACTIVATED').catch(() => undefined);
+      await fcmDispatchService.deactivateAllUserTokens(targetUserId, 'USER_DEACTIVATED').catch(() => undefined);
+    }
+
+    invalidateUserDirectoryCache();
 
     let assignedProperties: { id: string; name: string }[] | undefined = undefined;
     let assignedPropertyIds: string[] | undefined = undefined;

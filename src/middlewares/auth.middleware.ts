@@ -25,10 +25,27 @@ export const parseCookies = (cookieHeader?: string): Record<string, string> => {
   cookieHeader.split(';').forEach((part) => {
     const [rawKey, ...rawVal] = part.trim().split('=');
     if (rawKey) {
-      cookies[rawKey] = decodeURIComponent(rawVal.join('='));
+      const encodedValue = rawVal.join('=');
+      try {
+        cookies[rawKey] = decodeURIComponent(encodedValue);
+      } catch {
+        cookies[rawKey] = encodedValue;
+      }
     }
   });
   return cookies;
+};
+
+/**
+ * Safely extracts the origin from a Referer header without throwing on malformed input.
+ */
+export const extractRefererOrigin = (referer?: string): string | undefined => {
+  if (!referer) return undefined;
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return undefined;
+  }
 };
 
 /**
@@ -61,7 +78,10 @@ export const requireAuth = async (
   next: NextFunction
 ): Promise<Response | void> => {
   let token: string | undefined;
+  let bearerToken: string | undefined;
   let isFromCookie = false;
+  const cookies = req.cookies || parseCookies(req.headers.cookie);
+  const cookieToken = cookies[AUTH_COOKIE_NAME];
 
   const authHeader = req.headers.authorization;
 
@@ -73,23 +93,21 @@ export const requireAuth = async (
         message: 'Authentication required. Missing or malformed Bearer token.'
       });
     }
-    token = authHeader.slice(7).trim();
-    if (!token) {
+    bearerToken = authHeader.slice(7).trim();
+    if (!bearerToken) {
       return res.status(401).json({
         success: false,
         error: 'Unauthorized',
         message: 'Authentication required. Token missing.'
       });
     }
+    token = bearerToken;
   }
 
   // Fall back to HttpOnly session cookie if no Authorization header provided
-  if (!token) {
-    const cookies = req.cookies || parseCookies(req.headers.cookie);
-    token = cookies[AUTH_COOKIE_NAME];
-    if (token) {
-      isFromCookie = true;
-    }
+  if (!token && cookieToken) {
+    token = cookieToken;
+    isFromCookie = true;
   }
 
   if (!token) {
@@ -100,9 +118,40 @@ export const requireAuth = async (
     });
   }
 
+  // 1. Verify token signature and expiration (if a stale Bearer expired while a newer session cookie exists, recover safely via cookie)
+  let payload: any;
+  try {
+    payload = authService.verifyToken(token);
+  } catch (verifyErr: unknown) {
+    const errName = (verifyErr as { name?: string })?.name;
+    if (
+      !isFromCookie &&
+      errName === 'TokenExpiredError' &&
+      cookieToken &&
+      cookieToken !== bearerToken
+    ) {
+      try {
+        payload = authService.verifyToken(cookieToken);
+        isFromCookie = true;
+      } catch {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Invalid, expired, or tampered authentication token.'
+        });
+      }
+    } else {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized',
+        message: 'Invalid, expired, or tampered authentication token.'
+      });
+    }
+  }
+
   // CSRF Defense for cookie-authenticated mutating requests (POST, PUT, PATCH, DELETE)
   if (isFromCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
-    const origin = req.headers.origin || (req.headers.referer ? new URL(req.headers.referer).origin : undefined);
+    const origin = req.headers.origin || extractRefererOrigin(req.headers.referer);
     if (origin && !isAllowedOrigin(origin)) {
       return res.status(403).json({
         success: false,
@@ -110,18 +159,6 @@ export const requireAuth = async (
         message: 'CSRF validation failed: Unauthorized request origin.'
       });
     }
-  }
-
-  // 1. Verify token signature and expiration
-  let payload: any;
-  try {
-    payload = authService.verifyToken(token);
-  } catch (_err) {
-    return res.status(401).json({
-      success: false,
-      error: 'Unauthorized',
-      message: 'Invalid, expired, or tampered authentication token.'
-    });
   }
 
   // 2. Verify current user existence and active status in MongoDB
@@ -135,7 +172,10 @@ export const requireAuth = async (
       });
     }
 
-    const user = await User.findById(payload.sub).select('name email phone role isActive mustChangePassword');
+    const userQuery = User.findById(payload.sub).select('name email phone role isActive mustChangePassword') as unknown as {
+      lean?: () => Promise<any>;
+    } & Promise<any>;
+    const user = typeof userQuery?.lean === 'function' ? await userQuery.lean() : await userQuery;
 
     if (!user) {
       return res.status(401).json({

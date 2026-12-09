@@ -13,6 +13,7 @@ import { parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
   const app = express();
+  app.set('trust proxy', 1);
 
   // 1. CORS Middleware (Supports configured origins and all localhost/127.0.0.1 ports in development)
   const configuredOrigins = env.CLIENT_ORIGIN

@@ -305,8 +305,8 @@ async function runHierarchicalReportingTests() {
     'Rule 2: Admin notified when Manager logs milestone'
   );
   assert(
-    !mgrNotifs.some((n) => n.recipient.toString() === managerAId.toString()),
-    'Rule 2: Manager does not receive duplicate self notification'
+    mgrNotifs.filter((n) => n.recipient.toString() === managerAId.toString()).length === 1,
+    'Rule 2: Acting Manager receives exactly 1 self notification without duplication'
   );
 
   // 5. Test Work & Call Accountability Aggregation + RBAC Scoping

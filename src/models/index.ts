@@ -7,3 +7,6 @@ export * from './alert.model.js';
 export * from './property-mapping.model.js';
 export * from './bulk-import.model.js';
 export * from './do-not-contact.model.js';
+export * from './notification.model.js';
+export * from './device-token.model.js';
+export * from './notification-preference.model.js';

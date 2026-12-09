@@ -4,10 +4,16 @@ import {
   AuthService,
   authService,
   AUTH_COOKIE_NAME,
+  REFRESH_COOKIE_NAME,
   getAuthCookieOptions,
-  getClearCookieOptions
+  getRefreshCookieOptions,
+  getClearCookieOptions,
+  getClearRefreshCookieOptions
 } from '../services/auth.service.js';
-import { sanitizeErrorMessage } from '../config/db.js';
+import { isAllowedOrigin, extractRefererOrigin, parseCookies } from '../middlewares/auth.middleware.js';
+import { isDatabaseError, sanitizeErrorMessage } from '../config/db.js';
+import { fcmDispatchService } from '../services/fcm-dispatch.service.js';
+import { SessionMetadata } from '../types/auth.types.js';
 
 export const loginSchema = z.object({
   email: z
@@ -39,9 +45,36 @@ export const changePasswordSchema = z.object({
 export class AuthController {
   constructor(private service: AuthService = authService) {}
 
+  private getSessionMetadata(req: Request): SessionMetadata {
+    const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 300) : null;
+    return {
+      ipAddress: req.ip || null,
+      userAgent
+    };
+  }
+
+  private setSessionCookies(
+    req: Request,
+    res: Response,
+    token: string,
+    refreshToken?: string,
+    refreshExpiresAt?: Date
+  ): void {
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions(req));
+    if (refreshToken) {
+      const remainingMs = refreshExpiresAt ? Math.max(0, refreshExpiresAt.getTime() - Date.now()) : undefined;
+      res.cookie(REFRESH_COOKIE_NAME, refreshToken, getRefreshCookieOptions(req, remainingMs));
+    }
+  }
+
+  private clearSessionCookies(req: Request, res: Response): void {
+    res.clearCookie(AUTH_COOKIE_NAME, getClearCookieOptions(req));
+    res.clearCookie(REFRESH_COOKIE_NAME, getClearRefreshCookieOptions(req));
+  }
+
   /**
    * HTTP POST handler for employee login.
-   * Authenticates credentials and returns a signed 8-hour access token.
+   * Authenticates credentials and returns a short-lived access token with rotating refresh cookie.
    */
   login = async (req: Request, res: Response): Promise<Response> => {
     try {
@@ -55,15 +88,16 @@ export class AuthController {
         });
       }
 
-      const result = await this.service.login(parseResult.data);
+      const result = await this.service.login(parseResult.data, this.getSessionMetadata(req));
 
-      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions());
+      this.setSessionCookies(req, res, result.token, result.refreshToken);
 
       return res.status(200).json({
         success: true,
         message: 'Login successful.',
         data: {
           token: result.token,
+          ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
           user: result.user
         }
       });
@@ -79,6 +113,14 @@ export class AuthController {
           success: false,
           error: 'Unauthorized',
           message
+        });
+      }
+
+      if (isDatabaseError(err)) {
+        return res.status(503).json({
+          success: false,
+          error: 'DatabaseUnavailable',
+          message: 'Database service is temporarily unavailable. Please retry shortly.'
         });
       }
 
@@ -108,20 +150,21 @@ export class AuthController {
         });
       }
 
-      const result = await this.service.loginWithGoogle(parseResult.data);
+      const result = await this.service.loginWithGoogle(parseResult.data, this.getSessionMetadata(req));
 
-      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions());
+      this.setSessionCookies(req, res, result.token, result.refreshToken);
 
       return res.status(200).json({
         success: true,
         message: 'Google authentication successful.',
         data: {
           token: result.token,
+          ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
           user: result.user
         }
       });
     } catch (err: unknown) {
-      const statusCode = (err as any)?.statusCode || 500;
+      const statusCode = (err as { statusCode?: number })?.statusCode || 500;
       const message =
         (err as Error)?.message || 'An unexpected error occurred during Google authentication.';
 
@@ -146,6 +189,14 @@ export class AuthController {
           success: false,
           error: statusCode === 403 ? 'Forbidden' : 'Unauthorized',
           message
+        });
+      }
+
+      if (isDatabaseError(err)) {
+        return res.status(503).json({
+          success: false,
+          error: 'DatabaseUnavailable',
+          message: 'Database service is temporarily unavailable. Please retry shortly.'
         });
       }
 
@@ -222,15 +273,17 @@ export class AuthController {
         });
       }
 
-      const result = await this.service.skipPasswordChange(req.user.id);
+      const cookies = req.cookies || parseCookies(req.headers.cookie);
+      const result = await this.service.skipPasswordChange(req.user.id, cookies[REFRESH_COOKIE_NAME]);
 
-      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions());
+      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions(req));
 
       return res.status(200).json({
         success: true,
         message: 'Password setup skipped for now.',
         data: {
           token: result.token,
+          ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
           user: result.user
         }
       });
@@ -278,11 +331,116 @@ export class AuthController {
   };
 
   /**
-   * HTTP POST handler for voluntary user logout (/auth/logout).
-   * Clears the persistent HttpOnly session cookie.
+   * HTTP POST handler for rotating refresh tokens and issuing a fresh access token (/auth/refresh).
    */
-  logout = async (_req: Request, res: Response): Promise<Response> => {
-    res.clearCookie(AUTH_COOKIE_NAME, getClearCookieOptions());
+  refresh = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const origin = req.headers.origin || extractRefererOrigin(req.headers.referer);
+      if (origin && !isAllowedOrigin(origin)) {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'CSRF validation failed: Unauthorized request origin.'
+        });
+      }
+
+      const cookies = req.cookies || parseCookies(req.headers.cookie);
+      const rawRefreshToken = cookies[REFRESH_COOKIE_NAME];
+
+      if (!rawRefreshToken) {
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: 'Refresh session not found.'
+        });
+      }
+
+      const result = await this.service.refreshSession(rawRefreshToken, this.getSessionMetadata(req));
+      this.setSessionCookies(req, res, result.token, result.refreshToken, result.refreshTokenExpiresAt);
+
+      return res.status(200).json({
+        success: true,
+        message: 'Session refreshed.',
+        data: {
+          token: result.token,
+          ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
+          user: result.user
+        }
+      });
+    } catch (err: unknown) {
+      const typedErr = err as Error & { statusCode?: number; errorCode?: string };
+      if (typedErr.statusCode === 401) {
+        this.clearSessionCookies(req, res);
+        return res.status(401).json({
+          success: false,
+          error: 'Unauthorized',
+          message: typedErr.message || 'Session has expired or been revoked.'
+        });
+      }
+
+      if (typedErr.statusCode === 503 || isDatabaseError(err)) {
+        return res.status(503).json({
+          success: false,
+          error: 'DatabaseUnavailable',
+          message: typedErr.message || 'Database service is temporarily unavailable. Please retry shortly.'
+        });
+      }
+
+      console.error('[AuthController] Unexpected refresh error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while refreshing session.'
+      });
+    }
+  };
+
+  /**
+   * HTTP POST handler for voluntary user logout (/auth/logout).
+   * Revokes the current refresh token family and clears persistent HttpOnly cookies.
+   */
+  logout = async (req: Request, res: Response): Promise<Response> => {
+    const cookies = req.cookies || parseCookies(req.headers.cookie);
+    const deviceToken =
+      typeof req.body?.deviceToken === 'string'
+        ? req.body.deviceToken.trim()
+        : typeof req.body?.token === 'string'
+        ? req.body.token.trim()
+        : typeof req.headers['x-device-token'] === 'string'
+        ? req.headers['x-device-token'].trim()
+        : undefined;
+    const deviceId =
+      typeof req.body?.deviceId === 'string'
+        ? req.body.deviceId.trim()
+        : typeof req.headers['x-device-id'] === 'string'
+        ? req.headers['x-device-id'].trim()
+        : undefined;
+
+    if (deviceToken || deviceId) {
+      let verifiedUserId: string | undefined = req.user?.id;
+      if (!verifiedUserId) {
+        const authHeader = req.headers.authorization;
+        const bearerToken =
+          authHeader && authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : undefined;
+        const candidateToken = bearerToken || cookies[AUTH_COOKIE_NAME];
+        if (candidateToken) {
+          try {
+            verifiedUserId = this.service.verifyToken(candidateToken).sub;
+          } catch {
+            verifiedUserId = undefined;
+          }
+        }
+      }
+
+      if (verifiedUserId) {
+        await fcmDispatchService
+          .unregisterDeviceToken(verifiedUserId, { token: deviceToken, deviceId })
+          .catch(() => undefined);
+      }
+    }
+
+    await this.service.revokeRefreshTokenByRaw(cookies[REFRESH_COOKIE_NAME], 'LOGOUT').catch(() => undefined);
+    this.clearSessionCookies(req, res);
     return res.status(200).json({
       success: true,
       message: 'Logged out successfully.'
