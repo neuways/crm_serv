@@ -1157,14 +1157,7 @@ export interface CorrectJourneyProgressResult {
   activity?: IEnquiryActivity;
 }
 
-export type ManagerPendingStageKey =
-  | 'CONNECTED'
-  | 'DETAILS_SHARED'
-  | 'MEETING_SCHEDULED'
-  | 'MEETING_DONE'
-  | 'SITE_VISIT_PLANNED'
-  | 'SITE_VISIT_COMPLETED';
-
+export type ManagerPendingStageKey = FollowUpNineCategoryKey;
 export interface ManagerPendingOverdueLeadItem {
   enquiryId: string;
   taskId?: string;

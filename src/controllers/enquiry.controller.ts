@@ -907,6 +907,18 @@ export class EnquiryController {
       const outcomeStageKey = mapOutcomeToTenCategoryKey(rawOutcomeStageKey) || undefined;
       const rawStageMode = typeof req.query.stageMode === 'string' ? req.query.stageMode.trim().toLowerCase() : undefined;
       const stageMode = rawStageMode === 'categories' ? ('categories' as const) : undefined;
+      if (
+        bucket === 'FUTURE' &&
+        stageMode === 'categories' &&
+        req.query.outcomeStageKey !== undefined &&
+        (!outcomeStageKey || outcomeStageKey === 'DEAL_DONE')
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: 'Validation Error',
+          message: 'Invalid outcome stage for Future Follow-ups'
+        });
+      }
       const rawActivityKey = typeof req.query.activityKey === 'string' ? req.query.activityKey : undefined;
       const activityKey = normalizeFutureActivityKey(rawActivityKey);
       const countsOnly = req.query.countsOnly === 'true';
@@ -942,12 +954,15 @@ export class EnquiryController {
   private parsePendingOverdueQuery(rawQuery: Request['query']) {
     const rawStageKey = typeof rawQuery.stageKey === 'string' ? rawQuery.stageKey.trim().toUpperCase() : '';
     const validStageKeys = new Set([
+      'NO_ANSWER',
+      'CALL_BACK_REQUESTED',
       'CONNECTED',
       'DETAILS_SHARED',
       'MEETING_SCHEDULED',
       'MEETING_DONE',
       'SITE_VISIT_PLANNED',
-      'SITE_VISIT_COMPLETED'
+      'SITE_VISIT_COMPLETED',
+      'NEGOTIATION'
     ]);
     const stageKey = validStageKeys.has(rawStageKey) ? (rawStageKey as any) : undefined;
     const agentId = typeof rawQuery.agentId === 'string' && rawQuery.agentId.trim() ? rawQuery.agentId.trim() : undefined;
@@ -959,7 +974,7 @@ export class EnquiryController {
 
   /**
    * GET /api/v1/enquiries/follow-ups/manager-pending
-   * Returns overdue incomplete follow-ups (oldest missed first) plus 6-stage Sales Agent breakdown.
+   * Returns overdue incomplete follow-ups (oldest missed first) plus 9-stage Sales Agent breakdown.
    */
   getManagerPendingFollowUps = async (req: Request, res: Response): Promise<Response> => {
     try {

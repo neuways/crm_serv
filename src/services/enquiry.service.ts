@@ -63,7 +63,7 @@ import {
   JOURNEY_QUALIFICATION_PERCENTAGES,
   JOURNEY_QUALIFICATION_PERCENT_VALUES,
   JOURNEY_QUALIFICATION_STAGES,
-  MANAGER_PENDING_STAGE_DEFINITIONS,
+  MANAGER_PENDING_NINE_STAGE_DEFINITIONS,
   MATRIX_QUALIFICATION_PERCENTAGES,
   MATRIX_QUALIFICATION_PERCENT_VALUES,
   QualificationCategory,
@@ -75,7 +75,7 @@ import {
   resolveJourneyProgressForOutcome,
   resolveLeadJourneySnapshot,
   resolveLegacyJourneyMilestone,
-  resolveManagerPendingSixStage,
+  resolveManagerPendingNineStage,
   resolveMatrixCategoryForProgress,
   resolveScheduleOutcomeCategory,
   validateForwardJourneySequenceTransition,
@@ -9339,7 +9339,7 @@ export class EnquiryService {
       const todayEndUtc = zonedDateTimeToUtcDate(todayKey, '23:59', timeZone) || now;
 
       const buildEmptyStages = (): ManagerPendingStageGroup[] =>
-        MANAGER_PENDING_STAGE_DEFINITIONS.map((def) => ({
+        MANAGER_PENDING_NINE_STAGE_DEFINITIONS.map((def) => ({
           stageKey: def.stageKey,
           stageLabel: def.stageLabel,
           stageCategory: def.stageCategory,
@@ -9623,10 +9623,10 @@ export class EnquiryService {
         .filter((id) => Types.ObjectId.isValid(id))
         .map((id) => new Types.ObjectId(id));
 
-      const latestSixStageOutcomeByEnq = new Map<string, FollowUpOutcome>();
+      const latestNineStageOutcomeByEnq = new Map<string, FollowUpOutcome>();
       const latestAnyOutcomeByEnq = new Map<string, string>();
       const latestRemarkByEnq = new Map<string, string>();
-      const sixStageOutcomesSet = new Set(MANAGER_PENDING_STAGE_DEFINITIONS.map((d) => d.stageKey as string));
+
       const NON_REMARK_TYPES = new Set([
         'LEAD_ASSIGNED',
         'ENQUIRY_CREATED',
@@ -9657,11 +9657,11 @@ export class EnquiryService {
               latestAnyOutcomeByEnq.set(eid, String(act.outcome));
             }
 
-            if (!latestSixStageOutcomeByEnq.has(eid)) {
+            if (!latestNineStageOutcomeByEnq.has(eid)) {
               const rel = resolveActivityRelevantInteraction(act);
               const rawOut = rel?.outcome || (typeof act?.outcome === 'string' ? act.outcome.trim().toUpperCase() : undefined);
-              if (rawOut && sixStageOutcomesSet.has(rawOut)) {
-                latestSixStageOutcomeByEnq.set(eid, rawOut as FollowUpOutcome);
+              if (rawOut && mapOutcomeToNineCategoryKey(rawOut)) {
+                latestNineStageOutcomeByEnq.set(eid, rawOut as FollowUpOutcome);
               }
             }
 
@@ -9691,12 +9691,12 @@ export class EnquiryService {
       const stageBuckets = new Map<
         ManagerPendingStageKey,
         {
-          def: (typeof MANAGER_PENDING_STAGE_DEFINITIONS)[number];
+          def: (typeof MANAGER_PENDING_NINE_STAGE_DEFINITIONS)[number];
           totalPending: number;
           agentMap: Map<string, { agentId: string; agentName: string; pendingCount: number }>;
         }
       >();
-      for (const def of MANAGER_PENDING_STAGE_DEFINITIONS) {
+      for (const def of MANAGER_PENDING_NINE_STAGE_DEFINITIONS) {
         stageBuckets.set(def.stageKey, {
           def,
           totalPending: 0,
@@ -9710,11 +9710,11 @@ export class EnquiryService {
         const enq = entry.enq;
         const canonicalStage: WorkflowStage =
           resolveWorkflowStageFilter(enq.currentStage)?.canonical || 'FOLLOW_UP';
-        const latestRelSix = latestSixStageOutcomeByEnq.get(entry.enquiryId);
+        const latestRelNine = latestNineStageOutcomeByEnq.get(entry.enquiryId);
 
-        const stageDef = resolveManagerPendingSixStage({
+        const stageDef = resolveManagerPendingNineStage({
           taskPurpose: entry.purpose,
-          latestRelevantOutcome: latestRelSix,
+          latestRelevantOutcome: latestRelNine,
           lastFollowUpOutcome: enq.lastFollowUpOutcome,
           canonicalLeadStage: canonicalStage
         });
@@ -9754,7 +9754,7 @@ export class EnquiryService {
           'No previous remarks';
 
         const rawLatestOutcome =
-          latestRelSix ||
+          latestRelNine ||
           (enq.lastFollowUpOutcome as FollowUpOutcome | undefined) ||
           (latestAnyOutcomeByEnq.get(entry.enquiryId) as FollowUpOutcome | undefined);
 
@@ -9813,7 +9813,7 @@ export class EnquiryService {
         }
       }
 
-      const stages: ManagerPendingStageGroup[] = MANAGER_PENDING_STAGE_DEFINITIONS.map((def) => {
+      const stages: ManagerPendingStageGroup[] = MANAGER_PENDING_NINE_STAGE_DEFINITIONS.map((def) => {
         const grp = stageBuckets.get(def.stageKey)!;
         const agents = Array.from(grp.agentMap.values()).sort((a, b) => {
           if (b.pendingCount !== a.pendingCount) return b.pendingCount - a.pendingCount;
