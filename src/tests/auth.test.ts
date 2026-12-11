@@ -464,14 +464,15 @@ async function runAuthTests() {
       role: "ADMIN", // Claim in token is ADMIN
     });
 
-    const verifiedRole = await new Promise<string>((resolve) => {
-      const mockReq: any = {
-        headers: { authorization: `Bearer ${oldAdminToken}` },
-      };
-      const mockRes: any = { status: () => ({ json: () => {} }) };
-      requireAuth(mockReq, mockRes, () => {
-        resolve(mockReq.user.role);
-      });
+    const mockReq: any = {
+      method: "GET",
+      originalUrl: "/api/v1/auth/me",
+      headers: { authorization: `Bearer ${oldAdminToken}` },
+    };
+    const mockRes: any = { status: () => ({ json: () => {} }) };
+    let verifiedRole: string | undefined;
+    await requireAuth(mockReq, mockRes, () => {
+      verifiedRole = mockReq.user.role;
     });
 
     assert(
@@ -525,7 +526,9 @@ async function runAuthTests() {
     // ---------------------------------------------------------------
     // Suite 6: Persistent Cookie Session, /auth/me & /auth/logout
     // ---------------------------------------------------------------
-    console.log("\n--- Suite 6: Persistent Cookie Session, /auth/me & /auth/logout ---");
+    console.log(
+      "\n--- Suite 6: Persistent Cookie Session, /auth/me & /auth/logout ---",
+    );
 
     activeSalesUser.passwordHash = hash;
 
@@ -559,15 +562,31 @@ async function runAuthTests() {
 
     assert(loginRes.status === 200, "Login returns HTTP 200");
     const setCookieHeader = loginRes.headers.get("set-cookie") || "";
-    assert(setCookieHeader.includes("nueways_session="), "Login response sets 'nueways_session' cookie");
-    assert(setCookieHeader.toLowerCase().includes("httponly"), "Session cookie includes 'HttpOnly' flag");
-    assert(setCookieHeader.includes("Max-Age=604800") || setCookieHeader.includes("Expires="), "Session cookie includes 7-day Max-Age / Expires");
-    assert(setCookieHeader.toLowerCase().includes("samesite=lax"), "Session cookie sets 'SameSite=Lax'");
+    assert(
+      setCookieHeader.includes("nueways_session="),
+      "Login response sets 'nueways_session' cookie",
+    );
+    assert(
+      setCookieHeader.toLowerCase().includes("httponly"),
+      "Session cookie includes 'HttpOnly' flag",
+    );
+    assert(
+      setCookieHeader.includes("Max-Age=604800") ||
+        setCookieHeader.includes("Expires="),
+      "Session cookie includes 7-day Max-Age / Expires",
+    );
+    assert(
+      setCookieHeader.toLowerCase().includes("samesite=lax"),
+      "Session cookie sets 'SameSite=Lax'",
+    );
 
     // Extract cookie value
     const match = setCookieHeader.match(/nueways_session=([^;]+)/);
     const sessionCookieValue = match ? match[1] : "";
-    assert(sessionCookieValue.length > 0, "Extracted valid session cookie value");
+    assert(
+      sessionCookieValue.length > 0,
+      "Extracted valid session cookie value",
+    );
 
     // 6.2: GET /auth/me restores valid session from HttpOnly cookie
     const meRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
@@ -577,16 +596,31 @@ async function runAuthTests() {
       },
     });
     const meBody = (await meRes.json()) as any;
-    assert(meRes.status === 200, "GET /auth/me returns 200 with valid session cookie");
-    assert(meBody.success === true, "GET /auth/me response envelope indicates success");
-    assert(meBody.data?.user?.email === activeSalesUser.email, "GET /auth/me returns authenticated user email");
-    assert(meBody.data?.user?.role === "SALES", "GET /auth/me restores exact SALES role");
+    assert(
+      meRes.status === 200,
+      "GET /auth/me returns 200 with valid session cookie",
+    );
+    assert(
+      meBody.success === true,
+      "GET /auth/me response envelope indicates success",
+    );
+    assert(
+      meBody.data?.user?.email === activeSalesUser.email,
+      "GET /auth/me returns authenticated user email",
+    );
+    assert(
+      meBody.data?.user?.role === "SALES",
+      "GET /auth/me restores exact SALES role",
+    );
 
     // 6.3: GET /auth/me without cookie or header returns 401
     const unauthMeRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
       method: "GET",
     });
-    assert(unauthMeRes.status === 401, "GET /auth/me rejects unauthenticated request (HTTP 401)");
+    assert(
+      unauthMeRes.status === 401,
+      "GET /auth/me rejects unauthenticated request (HTTP 401)",
+    );
 
     // 6.4: GET /auth/me with invalid/tampered cookie returns 401
     const tamperedMeRes = await fetch(`${baseUrl}/api/v1/auth/me`, {
@@ -595,7 +629,10 @@ async function runAuthTests() {
         Cookie: "nueways_session=invalid.tampered.token",
       },
     });
-    assert(tamperedMeRes.status === 401, "GET /auth/me rejects tampered cookie (HTTP 401)");
+    assert(
+      tamperedMeRes.status === 401,
+      "GET /auth/me rejects tampered cookie (HTTP 401)",
+    );
 
     // 6.5: Role preservation for ADMIN via cookie
     const adminUser = createMockUser({
@@ -625,7 +662,10 @@ async function runAuthTests() {
     });
     const adminMeBody = (await adminMeRes.json()) as any;
     assert(adminMeRes.status === 200, "Admin session restored via cookie");
-    assert(adminMeBody.data?.user?.role === "ADMIN", "Admin role strictly preserved during session restoration");
+    assert(
+      adminMeBody.data?.user?.role === "ADMIN",
+      "Admin role strictly preserved during session restoration",
+    );
 
     // 6.6: CSRF protection on mutating cookie-authenticated request
     // Foreign/untrusted origin rejected
@@ -638,7 +678,10 @@ async function runAuthTests() {
       },
       body: JSON.stringify({ name: "CSRF lead", mobile: "9999999999" }),
     });
-    assert(csrfBlockedRes.status === 403, "Mutating cookie request from untrusted origin blocked by CSRF protection (HTTP 403)");
+    assert(
+      csrfBlockedRes.status === 403,
+      "Mutating cookie request from untrusted origin blocked by CSRF protection (HTTP 403)",
+    );
 
     // Allowed origin accepted
     User.findById = ((id: any) => {
@@ -657,7 +700,10 @@ async function runAuthTests() {
       },
       body: JSON.stringify({ name: "Safe lead", mobile: "9999999999" }),
     });
-    assert(csrfAllowedRes.status === 201, "Mutating cookie request from allowed origin accepted (HTTP 201)");
+    assert(
+      csrfAllowedRes.status === 201,
+      "Mutating cookie request from allowed origin accepted (HTTP 201)",
+    );
 
     // 6.7: POST /auth/logout clears cookie
     const logoutRes = await fetch(`${baseUrl}/api/v1/auth/logout`, {
@@ -670,8 +716,8 @@ async function runAuthTests() {
     const logoutCookieHeader = logoutRes.headers.get("set-cookie") || "";
     assert(
       logoutCookieHeader.includes("nueways_session=;") ||
-      logoutCookieHeader.includes("Max-Age=0") ||
-      logoutCookieHeader.includes("Expires=Thu, 01 Jan 1970"),
+        logoutCookieHeader.includes("Max-Age=0") ||
+        logoutCookieHeader.includes("Expires=Thu, 01 Jan 1970"),
       "POST /auth/logout clears 'nueways_session' cookie with zero max-age/expiration",
     );
 

@@ -1,10 +1,10 @@
-import { Request, Response, NextFunction } from 'express';
-import mongoose from 'mongoose';
-import { User, UserRole } from '../models/user.model.js';
-import { authService, AUTH_COOKIE_NAME } from '../services/auth.service.js';
-import { AuthUser } from '../types/auth.types.js';
-import { sanitizeErrorMessage } from '../config/db.js';
-import { env } from '../config/env.js';
+import { Request, Response, NextFunction } from "express";
+import mongoose from "mongoose";
+import { User, UserRole } from "../models/user.model.js";
+import { authService, AUTH_COOKIE_NAME } from "../services/auth.service.js";
+import { AuthUser } from "../types/auth.types.js";
+import { sanitizeErrorMessage } from "../config/db.js";
+import { env } from "../config/env.js";
 
 // Extend Express Request interface to include authenticated user and parsed cookies
 declare global {
@@ -22,10 +22,10 @@ declare global {
 export const parseCookies = (cookieHeader?: string): Record<string, string> => {
   if (!cookieHeader) return {};
   const cookies: Record<string, string> = {};
-  cookieHeader.split(';').forEach((part) => {
-    const [rawKey, ...rawVal] = part.trim().split('=');
+  cookieHeader.split(";").forEach((part) => {
+    const [rawKey, ...rawVal] = part.trim().split("=");
     if (rawKey) {
-      const encodedValue = rawVal.join('=');
+      const encodedValue = rawVal.join("=");
       try {
         cookies[rawKey] = decodeURIComponent(encodedValue);
       } catch {
@@ -54,12 +54,14 @@ export const extractRefererOrigin = (referer?: string): string | undefined => {
 export const isAllowedOrigin = (origin?: string): boolean => {
   if (!origin) return true;
   const configuredOrigins = env.CLIENT_ORIGIN
-    ? env.CLIENT_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
-    : ['http://localhost:5173'];
+    ? env.CLIENT_ORIGIN.split(",")
+        .map((o) => o.trim())
+        .filter(Boolean)
+    : ["http://localhost:5173"];
 
   if (configuredOrigins.includes(origin)) return true;
 
-  if (env.NODE_ENV === 'development') {
+  if (env.NODE_ENV === "development") {
     return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
   }
 
@@ -75,7 +77,7 @@ export const isAllowedOrigin = (origin?: string): boolean => {
 export const requireAuth = async (
   req: Request,
   res: Response,
-  next: NextFunction
+  next: NextFunction,
 ): Promise<Response | void> => {
   let token: string | undefined;
   let bearerToken: string | undefined;
@@ -86,19 +88,19 @@ export const requireAuth = async (
   const authHeader = req.headers.authorization;
 
   if (authHeader) {
-    if (!authHeader.startsWith('Bearer ')) {
+    if (!authHeader.startsWith("Bearer ")) {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'Authentication required. Missing or malformed Bearer token.'
+        error: "Unauthorized",
+        message: "Authentication required. Missing or malformed Bearer token.",
       });
     }
     bearerToken = authHeader.slice(7).trim();
     if (!bearerToken) {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'Authentication required. Token missing.'
+        error: "Unauthorized",
+        message: "Authentication required. Token missing.",
       });
     }
     token = bearerToken;
@@ -113,8 +115,8 @@ export const requireAuth = async (
   if (!token) {
     return res.status(401).json({
       success: false,
-      error: 'Unauthorized',
-      message: 'Authentication required. Missing or malformed Bearer token.'
+      error: "Unauthorized",
+      message: "Authentication required. Missing or malformed Bearer token.",
     });
   }
 
@@ -126,7 +128,7 @@ export const requireAuth = async (
     const errName = (verifyErr as { name?: string })?.name;
     if (
       !isFromCookie &&
-      errName === 'TokenExpiredError' &&
+      errName === "TokenExpiredError" &&
       cookieToken &&
       cookieToken !== bearerToken
     ) {
@@ -136,27 +138,31 @@ export const requireAuth = async (
       } catch {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Invalid, expired, or tampered authentication token.'
+          error: "Unauthorized",
+          message: "Invalid, expired, or tampered authentication token.",
         });
       }
     } else {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'Invalid, expired, or tampered authentication token.'
+        error: "Unauthorized",
+        message: "Invalid, expired, or tampered authentication token.",
       });
     }
   }
 
   // CSRF Defense for cookie-authenticated mutating requests (POST, PUT, PATCH, DELETE)
-  if (isFromCookie && ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
-    const origin = req.headers.origin || extractRefererOrigin(req.headers.referer);
+  if (
+    isFromCookie &&
+    ["POST", "PUT", "PATCH", "DELETE"].includes(req.method.toUpperCase())
+  ) {
+    const origin =
+      req.headers.origin || extractRefererOrigin(req.headers.referer);
     if (origin && !isAllowedOrigin(origin)) {
       return res.status(403).json({
         success: false,
-        error: 'Forbidden',
-        message: 'CSRF validation failed: Unauthorized request origin.'
+        error: "Forbidden",
+        message: "CSRF validation failed: Unauthorized request origin.",
       });
     }
   }
@@ -164,48 +170,75 @@ export const requireAuth = async (
   // 2. Verify current user existence and active status in MongoDB
   try {
     // If DB is disconnected, do NOT treat as 401 Unauthorized - return 503 so client preserves valid session
-    if (mongoose.connection.readyState !== 1 && (User.findById as any) === (mongoose.Model as any).findById) {
+    if (
+      mongoose.connection.readyState !== 1 &&
+      (User.findById as any) === (mongoose.Model as any).findById
+    ) {
       return res.status(503).json({
         success: false,
-        error: 'DatabaseUnavailable',
-        message: 'Database service is temporarily unavailable. Please retry shortly.'
+        error: "DatabaseUnavailable",
+        message:
+          "Database service is temporarily unavailable. Please retry shortly.",
       });
     }
 
-    const userQuery = User.findById(payload.sub).select('name email phone role isActive mustChangePassword') as unknown as {
+    const userQuery = User.findById(payload.sub).select(
+      "name email phone role isActive mustChangePassword",
+    ) as unknown as {
       lean?: () => Promise<any>;
     } & Promise<any>;
-    const user = typeof userQuery?.lean === 'function' ? await userQuery.lean() : await userQuery;
+    const user =
+      typeof userQuery?.lean === "function"
+        ? await userQuery.lean()
+        : await userQuery;
 
     if (!user) {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'User account no longer exists.'
+        error: "Unauthorized",
+        message: "User account no longer exists.",
       });
     }
 
     if (!user.isActive) {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'User account has been deactivated.'
+        error: "Unauthorized",
+        message: "User account has been deactivated.",
       });
     }
 
-    // Enforce mandatory password change on backend:
-    // Block all protected business APIs while mustChangePassword is true, permitting only password change or skip endpoints
-    const pathWithoutQuery = (req.originalUrl || req.url || '').split('?')[0];
-    const isPasswordSetupBypassEndpoint =
-      pathWithoutQuery.endsWith('/auth/change-password') ||
-      pathWithoutQuery.endsWith('/auth/skip-password-change');
-    const isPasswordChangeSkippedForSession = Boolean(payload?.skipPasswordChange);
+    // Enforce mandatory password change on backend.
+    // Allow session verification and password setup endpoints,
+    // while keeping all protected CRM business APIs restricted.
+    const pathWithoutQuery = (req.originalUrl || req.url || "")
+      .split("?")[0]
+      .replace(/\/+$/, "");
 
-    if (user.mustChangePassword && !isPasswordChangeSkippedForSession && !isPasswordSetupBypassEndpoint) {
+    const requestMethod = req.method.toUpperCase();
+
+    const isSessionVerificationEndpoint =
+      requestMethod === "GET" && pathWithoutQuery === "/api/v1/auth/me";
+
+    const isPasswordSetupBypassEndpoint =
+      isSessionVerificationEndpoint ||
+      pathWithoutQuery.endsWith("/auth/change-password") ||
+      pathWithoutQuery.endsWith("/auth/skip-password-change");
+
+    const isPasswordChangeSkippedForSession = Boolean(
+      payload?.skipPasswordChange,
+    );
+
+    if (
+      user.mustChangePassword &&
+      !isPasswordChangeSkippedForSession &&
+      !isPasswordSetupBypassEndpoint
+    ) {
       return res.status(403).json({
         success: false,
-        error: 'PasswordChangeRequired',
-        message: 'Temporary password change required. You must change your temporary password before accessing CRM operations.'
+        error: "PasswordChangeRequired",
+        message:
+          "Temporary password change required. You must change your temporary password before accessing CRM operations.",
       });
     }
 
@@ -216,16 +249,20 @@ export const requireAuth = async (
       email: user.email,
       phone: user.phone || null,
       role: user.role,
-      mustChangePassword: Boolean(user.mustChangePassword) && !isPasswordChangeSkippedForSession
+      mustChangePassword:
+        Boolean(user.mustChangePassword) && !isPasswordChangeSkippedForSession,
     };
 
     return next();
   } catch (dbErr: unknown) {
-    console.error('[requireAuth] Database verification error:', sanitizeErrorMessage(dbErr));
+    console.error(
+      "[requireAuth] Database verification error:",
+      sanitizeErrorMessage(dbErr),
+    );
     return res.status(503).json({
       success: false,
-      error: 'DatabaseUnavailable',
-      message: 'Database connection failed. Please retry shortly.'
+      error: "DatabaseUnavailable",
+      message: "Database connection failed. Please retry shortly.",
     });
   }
 };
@@ -239,16 +276,16 @@ export const requireRole = (...allowedRoles: UserRole[]) => {
     if (!req.user) {
       return res.status(401).json({
         success: false,
-        error: 'Unauthorized',
-        message: 'Authentication required.'
+        error: "Unauthorized",
+        message: "Authentication required.",
       });
     }
 
     if (!allowedRoles.includes(req.user.role)) {
       return res.status(403).json({
         success: false,
-        error: 'Forbidden',
-        message: `Access denied. Requires one of the following roles: ${allowedRoles.join(', ')}.`
+        error: "Forbidden",
+        message: `Access denied. Requires one of the following roles: ${allowedRoles.join(", ")}.`,
       });
     }
 
