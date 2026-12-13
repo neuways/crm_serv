@@ -1,15 +1,15 @@
-import { Request, Response } from 'express';
-import { Types } from 'mongoose';
-import { z } from 'zod';
-import { EnquiryService, enquiryService } from '../services/enquiry.service.js';
-import { CreateEnquiryInput } from '../types/enquiry.types.js';
-import { sanitizeErrorMessage } from '../config/db.js';
+import { Request, Response } from "express";
+import { Types } from "mongoose";
+import { z } from "zod";
+import { EnquiryService, enquiryService } from "../services/enquiry.service.js";
+import { CreateEnquiryInput } from "../types/enquiry.types.js";
+import { sanitizeErrorMessage } from "../config/db.js";
 import {
   mapOutcomeToSevenStageKey,
   mapOutcomeToTenCategoryKey,
   normalizeDashboardDatePeriod,
-  normalizeFutureActivityKey
-} from '../utils/followUpSchedule.js';
+  normalizeFutureActivityKey,
+} from "../utils/followUpSchedule.js";
 
 /**
  * Zod schema for enquiry assignment payload validation.
@@ -22,24 +22,25 @@ export const assignEnquirySchema = z
     reassignmentReason: z.string().trim().max(500).optional(),
   })
   .transform((data, ctx) => {
-    const resolvedId = (data.assignedToId || data.assignedTo || '').trim();
+    const resolvedId = (data.assignedToId || data.assignedTo || "").trim();
     if (!resolvedId) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'assignedToId is required',
+        message: "assignedToId is required",
       });
       return z.NEVER;
     }
     if (!Types.ObjectId.isValid(resolvedId)) {
       ctx.addIssue({
         code: z.ZodIssueCode.custom,
-        message: 'assignedToId must be a valid MongoDB ObjectId',
+        message: "assignedToId must be a valid MongoDB ObjectId",
       });
       return z.NEVER;
     }
     return {
       assignedToId: resolvedId,
-      reason: (data.reason || data.reassignmentReason || '').trim() || undefined,
+      reason:
+        (data.reason || data.reassignmentReason || "").trim() || undefined,
     };
   });
 
@@ -48,21 +49,21 @@ export const assignEnquirySchema = z
  */
 export const addRemarkSchema = z.object({
   remark: z
-    .string({ required_error: 'Remark content is required' })
+    .string({ required_error: "Remark content is required" })
     .trim()
-    .min(1, { message: 'Remark cannot be empty' })
-    .max(2000, { message: 'Remark cannot exceed 2000 characters' }),
-  confirmContactDetails: z.boolean().optional().default(false)
+    .min(1, { message: "Remark cannot be empty" })
+    .max(2000, { message: "Remark cannot exceed 2000 characters" }),
+  confirmContactDetails: z.boolean().optional().default(false),
 });
 
 /**
  * Zod schema for updating enquiry status (ACTIVE <-> CLOSED).
  */
 export const changeStatusSchema = z.object({
-  status: z.enum(['ACTIVE', 'CLOSED'], {
-    errorMap: () => ({ message: "Status must be 'ACTIVE' or 'CLOSED'" })
+  status: z.enum(["ACTIVE", "CLOSED"], {
+    errorMap: () => ({ message: "Status must be 'ACTIVE' or 'CLOSED'" }),
   }),
-  reason: z.string().trim().optional()
+  reason: z.string().trim().optional(),
 });
 
 /**
@@ -70,75 +71,90 @@ export const changeStatusSchema = z.object({
  */
 export const createFollowUpSchema = z
   .object({
-    purpose: z.enum(['CALL', 'WHATSAPP', 'EMAIL', 'MEETING', 'SITE_VISIT', 'OTHER'], {
-      errorMap: () => ({ message: 'Purpose must be CALL, WHATSAPP, EMAIL, MEETING, SITE_VISIT, or OTHER' })
-    }),
+    purpose: z.enum(
+      ["CALL", "WHATSAPP", "EMAIL", "MEETING", "SITE_VISIT", "OTHER"],
+      {
+        errorMap: () => ({
+          message:
+            "Purpose must be CALL, WHATSAPP, EMAIL, MEETING, SITE_VISIT, or OTHER",
+        }),
+      },
+    ),
     followUpDate: z
-      .string({ required_error: 'Follow-up date is required' })
+      .string({ required_error: "Follow-up date is required" })
       .trim()
-      .min(1, { message: 'Follow-up date is required' }),
+      .min(1, { message: "Follow-up date is required" }),
     followUpTime: z
-      .string({ required_error: 'Follow-up time is required' })
+      .string({ required_error: "Follow-up time is required" })
       .trim()
-      .min(1, { message: 'Follow-up time is required' }),
+      .min(1, { message: "Follow-up time is required" }),
     notes: z
-      .string({ required_error: 'Follow-up remark/notes cannot be empty' })
+      .string({ required_error: "Follow-up remark/notes cannot be empty" })
       .trim()
-      .min(1, { message: 'Follow-up remark/notes cannot be empty' })
-      .max(2000, { message: 'Follow-up notes cannot exceed 2000 characters' }),
-    status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'RESCHEDULED']).optional(),
+      .min(1, { message: "Follow-up remark/notes cannot be empty" })
+      .max(2000, { message: "Follow-up notes cannot exceed 2000 characters" }),
+    status: z
+      .enum(["PENDING", "IN_PROGRESS", "COMPLETED", "CANCELLED", "RESCHEDULED"])
+      .optional(),
     outcome: z
-      .enum([
-        'CONNECTED',
-        'DETAILS_SHARED',
-        'NO_ANSWER',
-        'SWITCHED_OFF',
-        'CALL_BACK_REQUESTED',
-        'MEETING_SCHEDULED',
-        'SITE_VISIT_PLANNED',
-        'MEETING_DONE',
-        'SITE_VISIT_COMPLETED',
-        'NEGOTIATION',
-        'DEAL_DONE',
-        'NOT_INTERESTED',
-        'JUNK',
-        'DEAL_LOST',
-        'BOOKED_OUTER_SIDE',
-        'OTHER'
-      ], {
-        errorMap: () => ({ message: 'Invalid follow-up outcome' })
-      })
+      .enum(
+        [
+          "CONNECTED",
+          "DETAILS_SHARED",
+          "NO_ANSWER",
+          "SWITCHED_OFF",
+          "CALL_BACK_REQUESTED",
+          "MEETING_SCHEDULED",
+          "SITE_VISIT_PLANNED",
+          "MEETING_DONE",
+          "SITE_VISIT_COMPLETED",
+          "NEGOTIATION",
+          "DEAL_DONE",
+          "NOT_INTERESTED",
+          "JUNK",
+          "DEAL_LOST",
+          "BOOKED_OUTER_SIDE",
+          "OTHER",
+        ],
+        {
+          errorMap: () => ({ message: "Invalid follow-up outcome" }),
+        },
+      )
       .optional(),
     nextFollowUpDate: z.string().trim().optional(),
     nextFollowUpTime: z.string().trim().optional(),
     taskId: z.string().trim().optional(),
     markCompleted: z.boolean().optional(),
-    leadStatus: z.enum(['ACTIVE', 'CLOSED']).optional(),
-    closingReason: z.string().trim().optional()
+    leadStatus: z.enum(["ACTIVE", "CLOSED"]).optional(),
+    closingReason: z.string().trim().optional(),
   })
   .refine(
     (data) => {
-      if (data.outcome === 'CALL_BACK_REQUESTED') {
-        return Boolean(data.nextFollowUpDate && data.nextFollowUpDate.trim()) && Boolean(data.nextFollowUpTime && data.nextFollowUpTime.trim());
+      if (data.outcome === "CALL_BACK_REQUESTED") {
+        return (
+          Boolean(data.nextFollowUpDate && data.nextFollowUpDate.trim()) &&
+          Boolean(data.nextFollowUpTime && data.nextFollowUpTime.trim())
+        );
       }
       return true;
     },
     {
-      message: 'Next follow-up date and time are required when outcome is CALL_BACK_REQUESTED',
-      path: ['nextFollowUpDate']
-    }
+      message:
+        "Next follow-up date and time are required when outcome is CALL_BACK_REQUESTED",
+      path: ["nextFollowUpDate"],
+    },
   )
   .refine(
     (data) => {
-      if (data.leadStatus === 'CLOSED') {
+      if (data.leadStatus === "CLOSED") {
         return Boolean(data.closingReason && data.closingReason.trim());
       }
       return true;
     },
     {
-      message: 'Closing reason is required when setting lead status to CLOSED',
-      path: ['closingReason']
-    }
+      message: "Closing reason is required when setting lead status to CLOSED",
+      path: ["closingReason"],
+    },
   );
 
 /**
@@ -149,31 +165,43 @@ export const createFollowUpSchema = z
  */
 export const updateTaskStatusSchema = z
   .object({
-    status: z.enum(['PENDING', 'IN_PROGRESS', 'COMPLETED', 'CANCELLED', 'RESCHEDULED'], {
-      errorMap: () => ({ message: 'Status must be PENDING, IN_PROGRESS, COMPLETED, CANCELLED, or RESCHEDULED' })
-    }),
-    notes: z.string().trim().max(2000, { message: 'Notes cannot exceed 2000 characters' }).optional(),
+    status: z.enum(
+      ["PENDING", "IN_PROGRESS", "COMPLETED", "CANCELLED", "RESCHEDULED"],
+      {
+        errorMap: () => ({
+          message:
+            "Status must be PENDING, IN_PROGRESS, COMPLETED, CANCELLED, or RESCHEDULED",
+        }),
+      },
+    ),
+    notes: z
+      .string()
+      .trim()
+      .max(2000, { message: "Notes cannot exceed 2000 characters" })
+      .optional(),
     cancellationReason: z.string().trim().optional(),
     followUpDate: z.string().trim().optional(),
     followUpTime: z.string().trim().optional(),
     rescheduledDate: z.string().trim().optional(),
-    rescheduledTime: z.string().trim().optional()
+    rescheduledTime: z.string().trim().optional(),
   })
   .refine(
     (data) => {
-      if (data.status === 'CANCELLED') {
-        return Boolean(data.cancellationReason && data.cancellationReason.trim());
+      if (data.status === "CANCELLED") {
+        return Boolean(
+          data.cancellationReason && data.cancellationReason.trim(),
+        );
       }
       return true;
     },
     {
-      message: 'Cancellation reason is mandatory when cancelling a task',
-      path: ['cancellationReason']
-    }
+      message: "Cancellation reason is mandatory when cancelling a task",
+      path: ["cancellationReason"],
+    },
   )
   .refine(
     (data) => {
-      if (data.status === 'RESCHEDULED') {
+      if (data.status === "RESCHEDULED") {
         const date = data.rescheduledDate || data.followUpDate;
         const time = data.rescheduledTime || data.followUpTime;
         return Boolean(date && date.trim()) && Boolean(time && time.trim());
@@ -181,56 +209,84 @@ export const updateTaskStatusSchema = z
       return true;
     },
     {
-      message: 'A valid rescheduled date and time are required when rescheduling a task',
-      path: ['rescheduledDate']
-    }
+      message:
+        "A valid rescheduled date and time are required when rescheduling a task",
+      path: ["rescheduledDate"],
+    },
   );
 
 export const createEnquirySchema = z
   .object({
-    name: z.string({ required_error: 'Enquiry name is required' }).trim().min(1, { message: 'Enquiry name is required' }),
-    mobile: z.string({ required_error: 'Enquiry mobile number is required' }).trim().min(1, { message: 'Enquiry mobile number is required' }),
+    name: z
+      .string({ required_error: "Enquiry name is required" })
+      .trim()
+      .min(1, { message: "Enquiry name is required" }),
+    mobile: z
+      .string({ required_error: "Enquiry mobile number is required" })
+      .trim()
+      .min(1, { message: "Enquiry mobile number is required" }),
     email: z
       .string()
       .trim()
-      .email({ message: 'Invalid email address format' })
+      .email({ message: "Invalid email address format" })
       .optional()
-      .or(z.literal('')),
+      .or(z.literal("")),
     projectName: z.string().trim().optional(),
     requirement: z.string().trim().optional(),
-    budgetMin: z.number({ invalid_type_error: 'Minimum budget must be a number' }).min(0, { message: 'Minimum budget cannot be negative' }).optional(),
-    budgetMax: z.number({ invalid_type_error: 'Maximum budget must be a number' }).min(0, { message: 'Maximum budget cannot be negative' }).optional(),
+    budgetMin: z
+      .number({ invalid_type_error: "Minimum budget must be a number" })
+      .min(0, { message: "Minimum budget cannot be negative" })
+      .optional(),
+    budgetMax: z
+      .number({ invalid_type_error: "Maximum budget must be a number" })
+      .min(0, { message: "Maximum budget cannot be negative" })
+      .optional(),
     description: z.string().trim().optional(),
-    remark: z.string().trim().max(2000, { message: 'Remark cannot exceed 2000 characters' }).optional(),
+    remark: z
+      .string()
+      .trim()
+      .max(2000, { message: "Remark cannot exceed 2000 characters" })
+      .optional(),
     source: z.string().trim().optional(),
     preferredContactMethod: z
-      .enum(['CALL', 'WHATSAPP', 'EMAIL'], {
-        errorMap: () => ({ message: 'Preferred contact method must be CALL, WHATSAPP, or EMAIL' })
+      .enum(["CALL", "WHATSAPP", "EMAIL"], {
+        errorMap: () => ({
+          message: "Preferred contact method must be CALL, WHATSAPP, or EMAIL",
+        }),
       })
       .optional(),
     preferredContactTiming: z.string().trim().optional(),
-    assignedToId: z.string().trim().optional()
+    assignedToId: z.string().trim().optional(),
   })
   .refine(
     (data) => {
-      if (typeof data.budgetMin === 'number' && typeof data.budgetMax === 'number') {
+      if (
+        typeof data.budgetMin === "number" &&
+        typeof data.budgetMax === "number"
+      ) {
         return data.budgetMin <= data.budgetMax;
       }
       return true;
     },
     {
-      message: 'Minimum budget cannot exceed maximum budget',
-      path: ['budgetMin']
-    }
+      message: "Minimum budget cannot exceed maximum budget",
+      path: ["budgetMin"],
+    },
   );
 
 export const updateEnquirySchema = z.object({
+  projectName: z.string().trim().nullish(),
+  requirement: z.string().trim().nullish(),
+  preferredLocation: z.string().trim().nullish(),
+  preferredContactTiming: z.string().trim().nullish(),
+  budgetMin: z.number().finite().min(0).nullish(),
+  budgetMax: z.number().finite().min(0).nullish(),
   remark: z
     .string()
     .trim()
-    .max(2000, { message: 'Remark cannot exceed 2000 characters' })
+    .max(2000, { message: "Remark cannot exceed 2000 characters" })
     .optional()
-    .nullable()
+    .nullable(),
 });
 
 export class EnquiryController {
@@ -248,8 +304,8 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
@@ -257,7 +313,7 @@ export class EnquiryController {
       const validatedData = parseResult.data;
       const input: CreateEnquiryInput = {
         ...validatedData,
-        email: validatedData.email ? validatedData.email : undefined
+        email: validatedData.email ? validatedData.email : undefined,
       };
 
       // 2. Delegate to Enquiry Service
@@ -272,52 +328,56 @@ export class EnquiryController {
           message: result.message,
           data: {
             matches: result.matches,
-            matchedEnquiries: result.matchedEnquiries
-          }
+            matchedEnquiries: result.matchedEnquiries,
+          },
         });
       }
 
       // 4. Handle Success Result (HTTP 201 Created)
       return res.status(201).json({
         success: true,
-        message: 'Enquiry created successfully.',
+        message: "Enquiry created successfully.",
         data: {
-          enquiry: result.enquiry
-        }
+          enquiry: result.enquiry,
+        },
       });
     } catch (err: unknown) {
       // 5. Handle Business & Domain Validation Errors from Service (HTTP 400)
-      const errorMessage = (err as Error)?.message || 'An error occurred';
+      const errorMessage = (err as Error)?.message || "An error occurred";
       const statusCode = (err as any)?.statusCode;
-      if (statusCode === 403 || errorMessage.includes('Access denied') || errorMessage.includes('Forbidden')) {
+      if (
+        statusCode === 403 ||
+        errorMessage.includes("Access denied") ||
+        errorMessage.includes("Forbidden")
+      ) {
         return res.status(403).json({
           success: false,
-          error: 'Forbidden',
-          message: errorMessage
+          error: "Forbidden",
+          message: errorMessage,
         });
       }
       if (
-        errorMessage.includes('required') ||
-        errorMessage.includes('Invalid') ||
-        errorMessage.includes('cannot exceed') ||
-        errorMessage.includes('not a valid')
+        errorMessage.includes("required") ||
+        errorMessage.includes("Invalid") ||
+        errorMessage.includes("cannot exceed") ||
+        errorMessage.includes("not a valid")
       ) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: errorMessage
+          error: "Validation Error",
+          message: errorMessage,
         });
       }
 
       // 6. Safe 500 Internal Server Error (Never exposes stack traces, credentials, or internal details)
       console.error(
-        '[EnquiryController] Unexpected error during enquiry creation:',
-        sanitizeErrorMessage(err)
+        "[EnquiryController] Unexpected error during enquiry creation:",
+        sanitizeErrorMessage(err),
       );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while processing the enquiry.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while processing the enquiry.",
       });
     }
   };
@@ -331,19 +391,20 @@ export class EnquiryController {
    */
   update = async (req: Request, res: Response): Promise<Response> => {
     try {
+      res.setHeader?.("X-Lead-Update", "profile-v2");
       const { id: enquiryId } = req.params;
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const parseResult = updateEnquirySchema.safeParse(req.body);
@@ -351,37 +412,83 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
-      const result = await this.service.updateEnquiry(enquiryId, parseResult.data, req.user);
+      if (
+        !Object.values(parseResult.data).some((value) => value !== undefined)
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message:
+            "No editable enquiry fields received. Check the request payload.",
+        });
+      }
+      const result = await this.service.updateEnquiry(
+        enquiryId,
+        parseResult.data,
+        req.user,
+      );
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
+      }
+      let saved = result.enquiry;
+      const changes = Object.entries(parseResult.data).filter(
+        ([key, value]) => key !== "remark" && value !== undefined,
+      );
+      if (changes.length) {
+        const latest = await this.service.getEnquiryById(enquiryId, req.user);
+        if (!latest.success || !latest.enquiry) {
+          return res.status(latest.statusCode || 500).json({
+            success: false,
+            error: "Verification failed",
+            message: latest.message || "Unable to verify the saved enquiry.",
+          });
+        }
+        const record = latest.enquiry;
+        const mismatches = changes.filter(([key, value]) => {
+          const expected = value === "" ? null : value;
+          return (record[key as keyof typeof record] ?? null) !== expected;
+        });
+        if (mismatches.length) {
+          return res.status(409).json({
+            success: false,
+            error: "Update mismatch",
+            message:
+              "Saved values differ for: " +
+              mismatches.map(([key]) => key).join(", "),
+          });
+        }
+        saved = record;
       }
       return res.status(200).json({
         success: true,
-        message: result.message || 'Enquiry updated successfully.',
+        message: result.message || "Enquiry updated successfully.",
         data: {
-          enquiry: result.enquiry
-        }
+          enquiry: saved,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] update error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] update error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while updating the enquiry.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while updating the enquiry.",
       });
     }
   };
@@ -393,8 +500,8 @@ export class EnquiryController {
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
@@ -403,8 +510,8 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
@@ -412,39 +519,41 @@ export class EnquiryController {
         enquiryId,
         parseResult.data.assignedToId,
         req.user,
-        parseResult.data.reason ? { reason: parseResult.data.reason } : undefined
+        parseResult.data.reason
+          ? { reason: parseResult.data.reason }
+          : undefined,
       );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 500
-            ? 'Internal Server Error'
-            : 'Validation Error';
+              ? "Internal Server Error"
+              : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Enquiry successfully assigned.',
+        message: "Enquiry successfully assigned.",
         data: {
-          enquiry: result.enquiry
-        }
+          enquiry: result.enquiry,
+        },
       });
     } catch (err: unknown) {
       console.error(
-        '[EnquiryController] Unexpected error during enquiry assignment:',
-        sanitizeErrorMessage(err)
+        "[EnquiryController] Unexpected error during enquiry assignment:",
+        sanitizeErrorMessage(err),
       );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while assigning the enquiry.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while assigning the enquiry.",
       });
     }
   };
@@ -460,16 +569,16 @@ export class EnquiryController {
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
@@ -478,15 +587,15 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
       const result = await this.service.addRemark(
         enquiryId,
         parseResult.data,
-        req.user
+        req.user,
       );
 
       if (!result.success) {
@@ -494,43 +603,43 @@ export class EnquiryController {
           return res.status(400).json({
             success: false,
             requiresConfirmation: true,
-            error: 'Contact Details Detected',
+            error: "Contact Details Detected",
             message: result.message,
             data: {
-              detectedTypes: result.detectedTypes
-            }
+              detectedTypes: result.detectedTypes,
+            },
           });
         }
 
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 500
-            ? 'Internal Server Error'
-            : 'Validation Error';
+              ? "Internal Server Error"
+              : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(201).json({
         success: true,
-        message: 'Remark added successfully.',
+        message: "Remark added successfully.",
         data: {
-          activity: result.activity
-        }
+          activity: result.activity,
+        },
       });
     } catch (err: unknown) {
       console.error(
-        '[EnquiryController] Unexpected error during remark creation:',
-        sanitizeErrorMessage(err)
+        "[EnquiryController] Unexpected error during remark creation:",
+        sanitizeErrorMessage(err),
       );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while adding the remark.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while adding the remark.",
       });
     }
   };
@@ -546,16 +655,16 @@ export class EnquiryController {
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
@@ -564,49 +673,51 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
       const result = await this.service.changeStatus(
         enquiryId,
         parseResult.data,
-        req.user
+        req.user,
       );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: result.statusChanged ? 'Enquiry status updated successfully.' : 'Status unchanged.',
+        message: result.statusChanged
+          ? "Enquiry status updated successfully."
+          : "Status unchanged.",
         data: {
           enquiry: result.enquiry,
           statusChanged: result.statusChanged,
-          ...(result.activity ? { activity: result.activity } : {})
-        }
+          ...(result.activity ? { activity: result.activity } : {}),
+        },
       });
     } catch (err: unknown) {
       console.error(
-        '[EnquiryController] Unexpected error during status update:',
-        sanitizeErrorMessage(err)
+        "[EnquiryController] Unexpected error during status update:",
+        sanitizeErrorMessage(err),
       );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while updating enquiry status.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while updating enquiry status.",
       });
     }
   };
@@ -622,38 +733,45 @@ export class EnquiryController {
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+      const limit = req.query.limit
+        ? parseInt(req.query.limit as string, 10)
+        : 20;
 
       if (isNaN(page) || page < 1) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Page must be a positive integer'
+          error: "Validation Error",
+          message: "Page must be a positive integer",
         });
       }
 
       if (isNaN(limit) || limit < 1) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Limit must be a positive integer'
+          error: "Validation Error",
+          message: "Limit must be a positive integer",
         });
       }
 
-      const result = await this.service.getActivityHistory(enquiryId, page, limit);
+      const result = await this.service.getActivityHistory(
+        enquiryId,
+        page,
+        limit,
+      );
 
       if (!result.success) {
-        const errorTitle = result.statusCode === 404 ? 'Not Found' : 'Validation Error';
+        const errorTitle =
+          result.statusCode === 404 ? "Not Found" : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
@@ -661,18 +779,19 @@ export class EnquiryController {
         success: true,
         data: {
           activities: result.activities,
-          pagination: result.pagination
-        }
+          pagination: result.pagination,
+        },
       });
     } catch (err: unknown) {
       console.error(
-        '[EnquiryController] Unexpected error during activity history retrieval:',
-        sanitizeErrorMessage(err)
+        "[EnquiryController] Unexpected error during activity history retrieval:",
+        sanitizeErrorMessage(err),
       );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving enquiry activity history.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving enquiry activity history.",
       });
     }
   };
@@ -686,68 +805,106 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
-      const rawPage = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-      const rawLimit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+      const rawPage = req.query.page
+        ? parseInt(req.query.page as string, 10)
+        : 1;
+      const rawLimit = req.query.limit
+        ? parseInt(req.query.limit as string, 10)
+        : 20;
       const page = !isNaN(rawPage) && rawPage > 0 ? rawPage : 1;
       const limit = !isNaN(rawLimit) && rawLimit > 0 ? rawLimit : 20;
-      const status = req.query.status as 'ACTIVE' | 'CLOSED' | undefined;
+      const status = req.query.status as "ACTIVE" | "CLOSED" | undefined;
       const search = req.query.search as string | undefined;
       const completedDeals = req.query.completedDeals as string | undefined;
-      const excludeCompletedDeals = req.query.excludeCompletedDeals as string | undefined;
+      const excludeCompletedDeals = req.query.excludeCompletedDeals as
+        | string
+        | undefined;
       const rejected = req.query.rejected as string | undefined;
       const dealLost = req.query.dealLost as string | undefined;
       const closureType = req.query.closureType as string | undefined;
-      const lastFollowUpOutcome = typeof req.query.lastFollowUpOutcome === 'string' && req.query.lastFollowUpOutcome.trim()
-        ? req.query.lastFollowUpOutcome.trim().toUpperCase()
-        : undefined;
-      const unassigned = req.query.unassigned === 'true' ? true : req.query.unassigned === 'false' ? false : undefined;
-      const assignedOnly = req.query.assignedOnly === 'true' ? true : req.query.assignedOnly === 'false' ? false : undefined;
-      const includeSelf = req.query.includeSelf === 'true' ? true : undefined;
-      const createdByMe = req.query.createdByMe === 'true' ? true : undefined;
-      const managerLeadsOnly = req.query.managerLeadsOnly === 'true' ? true : undefined;
-      const newLeadsOnly = req.query.newLeadsOnly === 'true' ? true : undefined;
+      const lastFollowUpOutcome =
+        typeof req.query.lastFollowUpOutcome === "string" &&
+        req.query.lastFollowUpOutcome.trim()
+          ? req.query.lastFollowUpOutcome.trim().toUpperCase()
+          : undefined;
+      const unassigned =
+        req.query.unassigned === "true"
+          ? true
+          : req.query.unassigned === "false"
+            ? false
+            : undefined;
+      const assignedOnly =
+        req.query.assignedOnly === "true"
+          ? true
+          : req.query.assignedOnly === "false"
+            ? false
+            : undefined;
+      const includeSelf = req.query.includeSelf === "true" ? true : undefined;
+      const createdByMe = req.query.createdByMe === "true" ? true : undefined;
+      const managerLeadsOnly =
+        req.query.managerLeadsOnly === "true" ? true : undefined;
+      const newLeadsOnly = req.query.newLeadsOnly === "true" ? true : undefined;
       const unassignedReason = req.query.unassignedReason as string | undefined;
       const assignedTo = req.query.assignedTo as string | undefined;
-      const excludeAssignedTo = req.query.excludeAssignedTo as string | undefined;
+      const excludeAssignedTo = req.query.excludeAssignedTo as
+        | string
+        | undefined;
       const managerId = req.query.managerId as string | undefined;
       const project = req.query.project as string | undefined;
-      const includeProjects = req.query.includeProjects === 'true' ? true : undefined;
-      const compact = typeof req.query.compact === 'string' && req.query.compact.trim() ? req.query.compact.trim() : undefined;
+      const includeProjects =
+        req.query.includeProjects === "true" ? true : undefined;
+      const compact =
+        typeof req.query.compact === "string" && req.query.compact.trim()
+          ? req.query.compact.trim()
+          : undefined;
       const rawStage =
-        typeof req.query.currentStage === 'string'
+        typeof req.query.currentStage === "string"
           ? req.query.currentStage.trim()
-          : typeof req.query.stage === 'string'
+          : typeof req.query.stage === "string"
             ? req.query.stage.trim()
             : undefined;
       const currentStage =
-        rawStage && rawStage.toUpperCase() !== 'ALL' ? rawStage : undefined;
-      const rawSortBy = typeof req.query.sortBy === 'string' ? req.query.sortBy.trim() : undefined;
+        rawStage && rawStage.toUpperCase() !== "ALL" ? rawStage : undefined;
+      const rawSortBy =
+        typeof req.query.sortBy === "string"
+          ? req.query.sortBy.trim()
+          : undefined;
       const sortBy =
-        rawSortBy === 'updatedAt' ||
-        rawSortBy === 'createdAt' ||
-        rawSortBy === 'lastFollowUpAt' ||
-        rawSortBy === 'importRowNumber'
+        rawSortBy === "updatedAt" ||
+        rawSortBy === "createdAt" ||
+        rawSortBy === "lastFollowUpAt" ||
+        rawSortBy === "importRowNumber"
           ? rawSortBy
           : undefined;
       const rawSortOrder =
-        typeof req.query.sortOrder === 'string' ? req.query.sortOrder.trim().toLowerCase() : undefined;
-      const sortOrder = rawSortOrder === 'asc' || rawSortOrder === 'desc' ? rawSortOrder : undefined;
-      const rawDateField = typeof req.query.dateField === 'string' ? req.query.dateField.trim() : undefined;
+        typeof req.query.sortOrder === "string"
+          ? req.query.sortOrder.trim().toLowerCase()
+          : undefined;
+      const sortOrder =
+        rawSortOrder === "asc" || rawSortOrder === "desc"
+          ? rawSortOrder
+          : undefined;
+      const rawDateField =
+        typeof req.query.dateField === "string"
+          ? req.query.dateField.trim()
+          : undefined;
       const dateField =
-        rawDateField === 'createdAt' || rawDateField === 'updatedAt' || rawDateField === 'nextFollowUpDate'
+        rawDateField === "createdAt" ||
+        rawDateField === "updatedAt" ||
+        rawDateField === "nextFollowUpDate"
           ? rawDateField
           : undefined;
       const startDate =
-        typeof req.query.startDate === 'string' && req.query.startDate.trim()
+        typeof req.query.startDate === "string" && req.query.startDate.trim()
           ? req.query.startDate.trim()
           : undefined;
       const endDate =
-        typeof req.query.endDate === 'string' && req.query.endDate.trim()
+        typeof req.query.endDate === "string" && req.query.endDate.trim()
           ? req.query.endDate.trim()
           : undefined;
 
@@ -785,24 +942,29 @@ export class EnquiryController {
           startDate,
           endDate,
         },
-        req.user
+        req.user,
       );
 
       return res.status(200).json({
         success: true,
-        message: 'Enquiries retrieved successfully.',
+        message: "Enquiries retrieved successfully.",
         data: {
           enquiries: result.enquiries,
           pagination: result.pagination,
-          ...(result.availableProjects ? { availableProjects: result.availableProjects } : {})
-        }
+          ...(result.availableProjects
+            ? { availableProjects: result.availableProjects }
+            : {}),
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] list error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] list error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while listing enquiries.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while listing enquiries.",
       });
     }
   };
@@ -816,16 +978,16 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
@@ -834,49 +996,56 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
-      const result = await this.service.createFollowUp(enquiryId, parseResult.data, req.user);
+      const result = await this.service.createFollowUp(
+        enquiryId,
+        parseResult.data,
+        req.user,
+      );
       if (!result.success && result.statusCode === 409) {
         return res.status(409).json({
           success: false,
-          error: 'Conflict',
-          message: result.message
+          error: "Conflict",
+          message: result.message,
         });
       }
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(201).json({
         success: true,
-        message: 'Follow-up recorded successfully.',
+        message: "Follow-up recorded successfully.",
         data: {
           followUp: result.followUp,
           activity: result.activity,
-          enquiry: result.enquiry
-        }
+          enquiry: result.enquiry,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] createFollowUp error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] createFollowUp error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while recording the follow-up.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while recording the follow-up.",
       });
     }
   };
@@ -886,48 +1055,86 @@ export class EnquiryController {
    * Scoped by role: SALES agents receive data for their assigned enquiries,
    * while ADMIN and MANAGER receive organization-wide aggregated metrics.
    */
-  getFollowUpSchedule = async (req: Request, res: Response): Promise<Response> => {
+  getFollowUpSchedule = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+        return res
+          .status(401)
+          .json({
+            success: false,
+            error: "Unauthorized",
+            message: "Authentication required",
+          });
       }
-      const rawBucket = typeof req.query.bucket === 'string' ? req.query.bucket.trim().toUpperCase() : undefined;
-      const bucket = rawBucket === 'PENDING' || rawBucket === 'TODAY' || rawBucket === 'FUTURE' ? rawBucket : undefined;
-      const rawStageCategory = typeof req.query.stageCategory === 'string' ? req.query.stageCategory.trim().toUpperCase() : undefined;
+      const rawBucket =
+        typeof req.query.bucket === "string"
+          ? req.query.bucket.trim().toUpperCase()
+          : undefined;
+      const bucket =
+        rawBucket === "PENDING" ||
+        rawBucket === "TODAY" ||
+        rawBucket === "FUTURE"
+          ? rawBucket
+          : undefined;
+      const rawStageCategory =
+        typeof req.query.stageCategory === "string"
+          ? req.query.stageCategory.trim().toUpperCase()
+          : undefined;
       const stageCategory =
-        rawStageCategory === 'CONNECTED' ||
-        rawStageCategory === 'DETAILS' ||
-        rawStageCategory === 'MEETING' ||
-        rawStageCategory === 'SITE_VISIT'
+        rawStageCategory === "CONNECTED" ||
+        rawStageCategory === "DETAILS" ||
+        rawStageCategory === "MEETING" ||
+        rawStageCategory === "SITE_VISIT"
           ? rawStageCategory
           : undefined;
-      const rawStageKey = typeof req.query.stageKey === 'string' ? req.query.stageKey.trim().toUpperCase() : undefined;
+      const rawStageKey =
+        typeof req.query.stageKey === "string"
+          ? req.query.stageKey.trim().toUpperCase()
+          : undefined;
       const stageKey = mapOutcomeToSevenStageKey(rawStageKey) || undefined;
-      const rawOutcomeStageKey = typeof req.query.outcomeStageKey === 'string' ? req.query.outcomeStageKey.trim().toUpperCase() : undefined;
-      const outcomeStageKey = mapOutcomeToTenCategoryKey(rawOutcomeStageKey) || undefined;
-      const rawStageMode = typeof req.query.stageMode === 'string' ? req.query.stageMode.trim().toLowerCase() : undefined;
-      const stageMode = rawStageMode === 'categories' ? ('categories' as const) : undefined;
+      const rawOutcomeStageKey =
+        typeof req.query.outcomeStageKey === "string"
+          ? req.query.outcomeStageKey.trim().toUpperCase()
+          : undefined;
+      const outcomeStageKey =
+        mapOutcomeToTenCategoryKey(rawOutcomeStageKey) || undefined;
+      const rawStageMode =
+        typeof req.query.stageMode === "string"
+          ? req.query.stageMode.trim().toLowerCase()
+          : undefined;
+      const stageMode =
+        rawStageMode === "categories" ? ("categories" as const) : undefined;
       if (
-        bucket === 'FUTURE' &&
-        stageMode === 'categories' &&
+        bucket === "FUTURE" &&
+        stageMode === "categories" &&
         req.query.outcomeStageKey !== undefined &&
-        (!outcomeStageKey || outcomeStageKey === 'DEAL_DONE')
+        (!outcomeStageKey || outcomeStageKey === "DEAL_DONE")
       ) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid outcome stage for Future Follow-ups'
+          error: "Validation Error",
+          message: "Invalid outcome stage for Future Follow-ups",
         });
       }
-      const rawActivityKey = typeof req.query.activityKey === 'string' ? req.query.activityKey : undefined;
+      const rawActivityKey =
+        typeof req.query.activityKey === "string"
+          ? req.query.activityKey
+          : undefined;
       const activityKey = normalizeFutureActivityKey(rawActivityKey);
-      const countsOnly = req.query.countsOnly === 'true';
-      const includeQualification = req.query.includeQualification === 'true';
-      const rawClassificationMode = typeof req.query.classificationMode === 'string' ? req.query.classificationMode.trim().toLowerCase() : undefined;
+      const countsOnly = req.query.countsOnly === "true";
+      const includeQualification = req.query.includeQualification === "true";
+      const rawClassificationMode =
+        typeof req.query.classificationMode === "string"
+          ? req.query.classificationMode.trim().toLowerCase()
+          : undefined;
       const classificationMode =
-        rawClassificationMode === 'manager_activity' || rawClassificationMode === 'activity'
-          ? 'manager_activity'
-          : 'default';
+        rawClassificationMode === "manager_activity" ||
+        rawClassificationMode === "activity"
+          ? "manager_activity"
+          : "default";
       const period = normalizeDashboardDatePeriod(req.query.period);
       const result = await this.service.getFollowUpSchedule(req.user, {
         ...(period ? { period } : {}),
@@ -939,34 +1146,67 @@ export class EnquiryController {
         activityKey,
         countsOnly,
         includeQualification,
-        classificationMode
+        classificationMode,
       });
       if (!result.success) {
-        return res.status(result.statusCode || 500).json({ success: false, error: 'Schedule Error', message: result.message || 'Failed to retrieve follow-up schedule' });
+        return res
+          .status(result.statusCode || 500)
+          .json({
+            success: false,
+            error: "Schedule Error",
+            message: result.message || "Failed to retrieve follow-up schedule",
+          });
       }
-      return res.status(200).json({ success: true, message: 'Follow-up schedule retrieved successfully.', data: result.data });
+      return res
+        .status(200)
+        .json({
+          success: true,
+          message: "Follow-up schedule retrieved successfully.",
+          data: result.data,
+        });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getFollowUpSchedule error:', sanitizeErrorMessage(err));
-      return res.status(500).json({ success: false, error: 'Internal Server Error', message: 'An unexpected error occurred while retrieving follow-up schedule.' });
+      console.error(
+        "[EnquiryController] getFollowUpSchedule error:",
+        sanitizeErrorMessage(err),
+      );
+      return res
+        .status(500)
+        .json({
+          success: false,
+          error: "Internal Server Error",
+          message:
+            "An unexpected error occurred while retrieving follow-up schedule.",
+        });
     }
   };
 
-  private parsePendingOverdueQuery(rawQuery: Request['query']) {
-    const rawStageKey = typeof rawQuery.stageKey === 'string' ? rawQuery.stageKey.trim().toUpperCase() : '';
+  private parsePendingOverdueQuery(rawQuery: Request["query"]) {
+    const rawStageKey =
+      typeof rawQuery.stageKey === "string"
+        ? rawQuery.stageKey.trim().toUpperCase()
+        : "";
     const validStageKeys = new Set([
-      'NO_ANSWER',
-      'CALL_BACK_REQUESTED',
-      'CONNECTED',
-      'DETAILS_SHARED',
-      'MEETING_SCHEDULED',
-      'MEETING_DONE',
-      'SITE_VISIT_PLANNED',
-      'SITE_VISIT_COMPLETED',
-      'NEGOTIATION'
+      "NO_ANSWER",
+      "CALL_BACK_REQUESTED",
+      "CONNECTED",
+      "DETAILS_SHARED",
+      "MEETING_SCHEDULED",
+      "MEETING_DONE",
+      "SITE_VISIT_PLANNED",
+      "SITE_VISIT_COMPLETED",
+      "NEGOTIATION",
     ]);
-    const stageKey = validStageKeys.has(rawStageKey) ? (rawStageKey as any) : undefined;
-    const agentId = typeof rawQuery.agentId === 'string' && rawQuery.agentId.trim() ? rawQuery.agentId.trim() : undefined;
-    const search = typeof rawQuery.search === 'string' && rawQuery.search.trim() ? rawQuery.search.trim() : undefined;
+    const stageKey = validStageKeys.has(rawStageKey)
+      ? (rawStageKey as any)
+      : undefined;
+    const agentId =
+      typeof rawQuery.agentId === "string" && rawQuery.agentId.trim()
+        ? rawQuery.agentId.trim()
+        : undefined;
+    const search =
+      typeof rawQuery.search === "string" && rawQuery.search.trim()
+        ? rawQuery.search.trim()
+        : undefined;
     const page = rawQuery.page ? parseInt(rawQuery.page as string, 10) : 1;
     const limit = rawQuery.limit ? parseInt(rawQuery.limit as string, 10) : 20;
     return { stageKey, agentId, search, page, limit };
@@ -976,41 +1216,63 @@ export class EnquiryController {
    * GET /api/v1/enquiries/follow-ups/manager-pending
    * Returns overdue incomplete follow-ups (oldest missed first) plus 9-stage Sales Agent breakdown.
    */
-  getManagerPendingFollowUps = async (req: Request, res: Response): Promise<Response> => {
+  getManagerPendingFollowUps = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+        return res
+          .status(401)
+          .json({
+            success: false,
+            error: "Unauthorized",
+            message: "Authentication required",
+          });
       }
-      if (req.user.role !== 'MANAGER' && req.user.role !== 'TEAM_LEADER' && req.user.role !== 'ADMIN') {
+      if (
+        req.user.role !== "MANAGER" &&
+        req.user.role !== "TEAM_LEADER" &&
+        req.user.role !== "ADMIN"
+      ) {
         return res.status(403).json({
           success: false,
-          error: 'Forbidden',
-          message: 'Access denied: Pending Follow-ups breakdown is restricted to Managers, Team Leaders, and Admins'
+          error: "Forbidden",
+          message:
+            "Access denied: Pending Follow-ups breakdown is restricted to Managers, Team Leaders, and Admins",
         });
       }
 
       const parsedQuery = this.parsePendingOverdueQuery(req.query);
-      const result = await this.service.getManagerPendingFollowUps(req.user, parsedQuery);
+      const result = await this.service.getManagerPendingFollowUps(
+        req.user,
+        parsedQuery,
+      );
 
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Schedule Error',
-          message: result.message || 'Failed to retrieve manager pending follow-ups'
+          error: result.statusCode === 403 ? "Forbidden" : "Schedule Error",
+          message:
+            result.message || "Failed to retrieve manager pending follow-ups",
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Manager pending follow-ups retrieved successfully.',
-        data: result.data
+        message: "Manager pending follow-ups retrieved successfully.",
+        data: result.data,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getManagerPendingFollowUps error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getManagerPendingFollowUps error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving manager pending follow-ups.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving manager pending follow-ups.",
       });
     }
   };
@@ -1019,46 +1281,62 @@ export class EnquiryController {
    * GET /api/v1/enquiries/follow-ups/pending-overdue
    * Shared role-scoped endpoint for SALES, MANAGER, and ADMIN using identical classification rules.
    */
-  getPendingOverdueFollowUps = async (req: Request, res: Response): Promise<Response> => {
+  getPendingOverdueFollowUps = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+        return res
+          .status(401)
+          .json({
+            success: false,
+            error: "Unauthorized",
+            message: "Authentication required",
+          });
       }
       if (
-        req.user.role !== 'ADMIN' &&
-        req.user.role !== 'MANAGER' &&
-        req.user.role !== 'TEAM_LEADER' &&
-        req.user.role !== 'SALES'
+        req.user.role !== "ADMIN" &&
+        req.user.role !== "MANAGER" &&
+        req.user.role !== "TEAM_LEADER" &&
+        req.user.role !== "SALES"
       ) {
         return res.status(403).json({
           success: false,
-          error: 'Forbidden',
-          message: 'Access denied: Unauthorized role for Pending Follow-ups'
+          error: "Forbidden",
+          message: "Access denied: Unauthorized role for Pending Follow-ups",
         });
       }
 
       const parsedQuery = this.parsePendingOverdueQuery(req.query);
-      const result = await this.service.getPendingOverdueFollowUps(req.user, parsedQuery);
+      const result = await this.service.getPendingOverdueFollowUps(
+        req.user,
+        parsedQuery,
+      );
 
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Schedule Error',
-          message: result.message || 'Failed to retrieve pending follow-ups'
+          error: result.statusCode === 403 ? "Forbidden" : "Schedule Error",
+          message: result.message || "Failed to retrieve pending follow-ups",
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Pending overdue follow-ups retrieved successfully.',
-        data: result.data
+        message: "Pending overdue follow-ups retrieved successfully.",
+        data: result.data,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getPendingOverdueFollowUps error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getPendingOverdueFollowUps error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving pending follow-ups.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving pending follow-ups.",
       });
     }
   };
@@ -1068,42 +1346,79 @@ export class EnquiryController {
    * Returns Customer Journey milestone distribution (10%, 20%, 30%, 40%, 60%, 100%)
    * by Hot / Possible classification plus role-scoped paginated active qualified prospects.
    */
-  getLeadQualificationOverview = async (req: Request, res: Response): Promise<Response> => {
+  getLeadQualificationOverview = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res.status(401).json({ success: false, error: 'Unauthorized', message: 'Authentication required' });
+        return res
+          .status(401)
+          .json({
+            success: false,
+            error: "Unauthorized",
+            message: "Authentication required",
+          });
       }
       if (
-        req.user.role !== 'ADMIN' &&
-        req.user.role !== 'MANAGER' &&
-        req.user.role !== 'TEAM_LEADER' &&
-        req.user.role !== 'SALES'
+        req.user.role !== "ADMIN" &&
+        req.user.role !== "MANAGER" &&
+        req.user.role !== "TEAM_LEADER" &&
+        req.user.role !== "SALES"
       ) {
         return res.status(403).json({
           success: false,
-          error: 'Forbidden',
-          message: 'Access denied: Unauthorized role for Lead Qualification'
+          error: "Forbidden",
+          message: "Access denied: Unauthorized role for Lead Qualification",
         });
       }
 
-      const rawCategory = typeof req.query.category === 'string' ? req.query.category.trim().toUpperCase() : '';
+      const rawCategory =
+        typeof req.query.category === "string"
+          ? req.query.category.trim().toUpperCase()
+          : "";
       const category =
-        rawCategory === 'HOT' || rawCategory === 'WARM' || rawCategory === 'COLD' || rawCategory === 'COMPLETED'
-          ? (rawCategory as 'HOT' | 'WARM' | 'COLD' | 'COMPLETED')
+        rawCategory === "HOT" ||
+        rawCategory === "WARM" ||
+        rawCategory === "COLD" ||
+        rawCategory === "COMPLETED"
+          ? (rawCategory as "HOT" | "WARM" | "COLD" | "COMPLETED")
           : undefined;
-      const rawPriority = typeof req.query.priority === 'string' ? req.query.priority.trim().toUpperCase() : '';
-      const priority = rawPriority === 'HOT' || rawPriority === 'POSSIBLE' ? (rawPriority as 'HOT' | 'POSSIBLE') : undefined;
-      const rawPct = typeof req.query.journeyProgress === 'string' ? req.query.journeyProgress.trim() : '';
-      const parsedPct = rawPct !== '' ? parseInt(rawPct, 10) : NaN;
+      const rawPriority =
+        typeof req.query.priority === "string"
+          ? req.query.priority.trim().toUpperCase()
+          : "";
+      const priority =
+        rawPriority === "HOT" || rawPriority === "POSSIBLE"
+          ? (rawPriority as "HOT" | "POSSIBLE")
+          : undefined;
+      const rawPct =
+        typeof req.query.journeyProgress === "string"
+          ? req.query.journeyProgress.trim()
+          : "";
+      const parsedPct = rawPct !== "" ? parseInt(rawPct, 10) : NaN;
       const validPcts = new Set([0, 5, 10, 20, 30, 40, 50, 60, 80, 100]);
-      const journeyProgress = !isNaN(parsedPct) && validPcts.has(parsedPct) ? parsedPct : undefined;
-      const rawMatrixPct = typeof req.query.matrixProgress === 'string' ? req.query.matrixProgress.trim() : '';
-      const parsedMatrixPct = rawMatrixPct !== '' ? parseInt(rawMatrixPct, 10) : NaN;
+      const journeyProgress =
+        !isNaN(parsedPct) && validPcts.has(parsedPct) ? parsedPct : undefined;
+      const rawMatrixPct =
+        typeof req.query.matrixProgress === "string"
+          ? req.query.matrixProgress.trim()
+          : "";
+      const parsedMatrixPct =
+        rawMatrixPct !== "" ? parseInt(rawMatrixPct, 10) : NaN;
       const validMatrixPcts = new Set([0, 5, 10, 20, 30, 40, 50, 60, 80, 100]);
-      const matrixProgress = !isNaN(parsedMatrixPct) && validMatrixPcts.has(parsedMatrixPct) ? parsedMatrixPct : undefined;
-      const search = typeof req.query.search === 'string' && req.query.search.trim() ? req.query.search.trim() : undefined;
+      const matrixProgress =
+        !isNaN(parsedMatrixPct) && validMatrixPcts.has(parsedMatrixPct)
+          ? parsedMatrixPct
+          : undefined;
+      const search =
+        typeof req.query.search === "string" && req.query.search.trim()
+          ? req.query.search.trim()
+          : undefined;
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 20;
+      const limit = req.query.limit
+        ? parseInt(req.query.limit as string, 10)
+        : 20;
       const period = normalizeDashboardDatePeriod(req.query.period);
 
       const result = await this.service.getLeadQualificationOverview(req.user, {
@@ -1114,67 +1429,80 @@ export class EnquiryController {
         search,
         page,
         limit,
-        period
+        period,
       });
 
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Qualification Error',
-          message: result.message || 'Failed to retrieve Lead Qualification overview'
+          error:
+            result.statusCode === 403 ? "Forbidden" : "Qualification Error",
+          message:
+            result.message || "Failed to retrieve Lead Qualification overview",
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Lead Qualification overview retrieved successfully.',
-        data: result.data
+        message: "Lead Qualification overview retrieved successfully.",
+        data: result.data,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getLeadQualificationOverview error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getLeadQualificationOverview error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving Lead Qualification overview.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving Lead Qualification overview.",
       });
     }
   };
 
-  getDashboardSummary = async (req: Request, res: Response): Promise<Response> => {
+  getDashboardSummary = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       const period = normalizeDashboardDatePeriod(req.query.period);
       const result = await this.service.getDashboardSummary(
         req.user,
-        period ? { period } : undefined
+        period ? { period } : undefined,
       );
 
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
           success: false,
-          error: 'Dashboard Error',
-          message: result.message || 'Failed to retrieve dashboard summary'
+          error: "Dashboard Error",
+          message: result.message || "Failed to retrieve dashboard summary",
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Dashboard summary retrieved successfully.',
-        data: result.data
+        message: "Dashboard summary retrieved successfully.",
+        data: result.data,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getDashboardSummary error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getDashboardSummary error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving dashboard summary.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving dashboard summary.",
       });
     }
   };
@@ -1188,8 +1516,8 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
@@ -1198,29 +1526,32 @@ export class EnquiryController {
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
         data: {
-          followUps: result.followUps
-        }
+          followUps: result.followUps,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getFollowUps error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getFollowUps error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving follow-ups.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while retrieving follow-ups.",
       });
     }
   };
@@ -1238,24 +1569,24 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
       if (!taskId || !Types.ObjectId.isValid(taskId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid task ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid task ID: must be a valid MongoDB ObjectId",
         });
       }
 
@@ -1264,41 +1595,49 @@ export class EnquiryController {
         const messages = parseResult.error.issues.map((i) => i.message);
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: messages.join('. ')
+          error: "Validation Error",
+          message: messages.join(". "),
         });
       }
 
-      const result = await this.service.updateTaskStatus(enquiryId, taskId, parseResult.data, req.user);
+      const result = await this.service.updateTaskStatus(
+        enquiryId,
+        taskId,
+        parseResult.data,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: result.message || 'Task status updated successfully',
+        message: result.message || "Task status updated successfully",
         data: {
           task: result.task,
-          activity: result.activity
-        }
+          activity: result.activity,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] updateTaskStatus error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] updateTaskStatus error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while updating task status.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while updating task status.",
       });
     }
   };
@@ -1307,31 +1646,44 @@ export class EnquiryController {
    * HTTP GET handler to retrieve finalized property deals.
    * Path: GET /api/v1/enquiries/completed-deals
    */
-  listCompletedDeals = async (req: Request, res: Response): Promise<Response> => {
+  listCompletedDeals = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
-      const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+      const page = req.query.page
+        ? parseInt(req.query.page as string, 10)
+        : undefined;
+      const limit = req.query.limit
+        ? parseInt(req.query.limit as string, 10)
+        : undefined;
       const search = req.query.search as string | undefined;
 
-      const result = await this.service.listCompletedDeals({ page, limit, search }, req.user);
+      const result = await this.service.listCompletedDeals(
+        { page, limit, search },
+        req.user,
+      );
       return res.status(200).json({
         ...result,
-        message: 'Completed deals retrieved successfully.',
-        data: result
+        message: "Completed deals retrieved successfully.",
+        data: result,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] listCompletedDeals error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] listCompletedDeals error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while listing completed deals.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while listing completed deals.",
       });
     }
   };
@@ -1345,30 +1697,44 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
-      const page = req.query.page ? parseInt(req.query.page as string, 10) : undefined;
-      const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : undefined;
+      const page = req.query.page
+        ? parseInt(req.query.page as string, 10)
+        : undefined;
+      const limit = req.query.limit
+        ? parseInt(req.query.limit as string, 10)
+        : undefined;
       const search = req.query.search as string | undefined;
       const matchReason = req.query.matchReason as string | undefined;
-      const includeBulk = req.query.includeBulk !== undefined ? req.query.includeBulk === 'true' : undefined;
+      const includeBulk =
+        req.query.includeBulk !== undefined
+          ? req.query.includeBulk === "true"
+          : undefined;
       const source = req.query.source as string | undefined;
 
-      const result = await this.service.getDuplicateRecords({ page, limit, search, matchReason, includeBulk, source }, req.user);
+      const result = await this.service.getDuplicateRecords(
+        { page, limit, search, matchReason, includeBulk, source },
+        req.user,
+      );
       return res.status(200).json({
         success: true,
-        message: 'Duplicate records retrieved successfully.',
+        message: "Duplicate records retrieved successfully.",
         data: result,
-        ...result
+        ...result,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getDuplicates error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getDuplicates error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while fetching duplicate records.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while fetching duplicate records.",
       });
     }
   };
@@ -1377,32 +1743,41 @@ export class EnquiryController {
    * HTTP GET handler to retrieve quick total duplicate count.
    * Path: GET /api/v1/enquiries/duplicates/count
    */
-  getDuplicatesCount = async (req: Request, res: Response): Promise<Response> => {
+  getDuplicatesCount = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
-      const includeBulk = req.query.includeBulk === 'true';
+      const includeBulk = req.query.includeBulk === "true";
       const source = req.query.source as string | undefined;
-      const count = await this.service.getDuplicateCount(req.user, { includeBulk, source });
+      const count = await this.service.getDuplicateCount(req.user, {
+        includeBulk,
+        source,
+      });
       return res.status(200).json({
         success: true,
         count,
         data: {
           totalCount: count,
-          count
-        }
+          count,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getDuplicatesCount error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getDuplicatesCount error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while counting duplicates.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while counting duplicates.",
       });
     }
   };
@@ -1416,33 +1791,37 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const period = normalizeDashboardDatePeriod(req.query.period);
       const result = await this.service.getTeamPerformance(
         req.user,
-        period ? { period } : undefined
+        period ? { period } : undefined,
       );
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
       return res.status(200).json({
         ...result,
-        message: 'Team performance retrieved successfully.',
-        data: result
+        message: "Team performance retrieved successfully.",
+        data: result,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getTeam error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getTeam error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving team performance.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving team performance.",
       });
     }
   };
@@ -1452,30 +1831,41 @@ export class EnquiryController {
    * for the Manager Dashboard -> Sales Team Workload Snapshot table.
    * GET /api/v1/enquiries/team/:agentId/workload-records
    */
-  getTeamMemberWorkloadRecords = async (req: Request, res: Response): Promise<void> => {
+  getTeamMemberWorkloadRecords = async (
+    req: Request,
+    res: Response,
+  ): Promise<void> => {
     try {
       if (!req.user) {
-        res.status(401).json({ success: false, message: 'Authentication required' });
+        res
+          .status(401)
+          .json({ success: false, message: "Authentication required" });
         return;
       }
 
       const VALID_CATEGORIES = [
-        'ACTIVE_LEADS',
-        'TODAY_LEADS',
-        'FOLLOW_UP_STAGE',
-        'MEETING_STAGE',
-        'SITE_VISIT_STAGE',
-        'PENDING_TASKS',
-        'FUTURE_TASKS',
-        'COMPLETED_DEALS',
-        'REJECTED_LOST'
+        "ACTIVE_LEADS",
+        "TODAY_LEADS",
+        "FOLLOW_UP_STAGE",
+        "MEETING_STAGE",
+        "SITE_VISIT_STAGE",
+        "PENDING_TASKS",
+        "FUTURE_TASKS",
+        "COMPLETED_DEALS",
+        "REJECTED_LOST",
       ] as const;
-      const rawCategory = String(req.query.category || '').trim().toUpperCase();
-      if (!VALID_CATEGORIES.includes(rawCategory as (typeof VALID_CATEGORIES)[number])) {
+      const rawCategory = String(req.query.category || "")
+        .trim()
+        .toUpperCase();
+      if (
+        !VALID_CATEGORIES.includes(
+          rawCategory as (typeof VALID_CATEGORIES)[number],
+        )
+      ) {
         res.status(400).json({
           success: false,
           message:
-            'Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST'
+            "Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST",
         });
         return;
       }
@@ -1483,21 +1873,24 @@ export class EnquiryController {
       const rawStageKey = req.query.stageKey
         ? String(req.query.stageKey).trim().toUpperCase()
         : undefined;
-      const mappedStageKey = rawStageKey ? mapOutcomeToTenCategoryKey(rawStageKey) : undefined;
+      const mappedStageKey = rawStageKey
+        ? mapOutcomeToTenCategoryKey(rawStageKey)
+        : undefined;
       if (rawStageKey && !mappedStageKey) {
         res.status(400).json({
           success: false,
-          message: 'Invalid stageKey filter value'
+          message: "Invalid stageKey filter value",
         });
         return;
       }
 
       const pageNum = req.query.page !== undefined ? Number(req.query.page) : 1;
-      const limitNum = req.query.limit !== undefined ? Number(req.query.limit) : 10;
+      const limitNum =
+        req.query.limit !== undefined ? Number(req.query.limit) : 10;
 
       const result = await this.service.getTeamMemberWorkloadRecords(
         req.user,
-        String(req.params.agentId || ''),
+        String(req.params.agentId || ""),
         {
           category: rawCategory as (typeof VALID_CATEGORIES)[number],
           search: req.query.search ? String(req.query.search) : undefined,
@@ -1505,21 +1898,30 @@ export class EnquiryController {
           stageKey: mappedStageKey || undefined,
           project: req.query.project ? String(req.query.project) : undefined,
           purpose: req.query.purpose ? String(req.query.purpose) : undefined,
-          taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
+          taskStatus: req.query.taskStatus
+            ? String(req.query.taskStatus)
+            : undefined,
           outcome: req.query.outcome ? String(req.query.outcome) : undefined,
-          closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+          closureType: req.query.closureType
+            ? String(req.query.closureType)
+            : undefined,
           period: normalizeDashboardDatePeriod(req.query.period),
           page: Number.isFinite(pageNum) ? pageNum : 1,
-          limit: Number.isFinite(limitNum) ? limitNum : 10
-        }
+          limit: Number.isFinite(limitNum) ? limitNum : 10,
+        },
       );
 
-      res.status(result.statusCode || (result.success ? 200 : 400)).json(result);
+      res
+        .status(result.statusCode || (result.success ? 200 : 400))
+        .json(result);
     } catch (err) {
-      console.error('[EnquiryController] getTeamMemberWorkloadRecords error:', err);
+      console.error(
+        "[EnquiryController] getTeamMemberWorkloadRecords error:",
+        err,
+      );
       res.status(500).json({
         success: false,
-        message: 'Internal server error fetching agent workload records'
+        message: "Internal server error fetching agent workload records",
       });
     }
   };
@@ -1529,30 +1931,41 @@ export class EnquiryController {
    * across all active sales agents in the Manager's team.
    * GET /api/v1/enquiries/team/workload-records
    */
-  getTeamWorkloadRecords = async (req: Request, res: Response): Promise<void> => {
+  getTeamWorkloadRecords = async (
+    req: Request,
+    res: Response,
+  ): Promise<void> => {
     try {
       if (!req.user) {
-        res.status(401).json({ success: false, message: 'Authentication required' });
+        res
+          .status(401)
+          .json({ success: false, message: "Authentication required" });
         return;
       }
 
       const VALID_CATEGORIES = [
-        'ACTIVE_LEADS',
-        'TODAY_LEADS',
-        'FOLLOW_UP_STAGE',
-        'MEETING_STAGE',
-        'SITE_VISIT_STAGE',
-        'PENDING_TASKS',
-        'FUTURE_TASKS',
-        'COMPLETED_DEALS',
-        'REJECTED_LOST'
+        "ACTIVE_LEADS",
+        "TODAY_LEADS",
+        "FOLLOW_UP_STAGE",
+        "MEETING_STAGE",
+        "SITE_VISIT_STAGE",
+        "PENDING_TASKS",
+        "FUTURE_TASKS",
+        "COMPLETED_DEALS",
+        "REJECTED_LOST",
       ] as const;
-      const rawCategory = String(req.query.category || '').trim().toUpperCase();
-      if (!VALID_CATEGORIES.includes(rawCategory as (typeof VALID_CATEGORIES)[number])) {
+      const rawCategory = String(req.query.category || "")
+        .trim()
+        .toUpperCase();
+      if (
+        !VALID_CATEGORIES.includes(
+          rawCategory as (typeof VALID_CATEGORIES)[number],
+        )
+      ) {
         res.status(400).json({
           success: false,
           message:
-            'Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST'
+            "Invalid workload category. Expected one of: ACTIVE_LEADS, TODAY_LEADS, FOLLOW_UP_STAGE, MEETING_STAGE, SITE_VISIT_STAGE, PENDING_TASKS, FUTURE_TASKS, COMPLETED_DEALS, REJECTED_LOST",
         });
         return;
       }
@@ -1560,17 +1973,20 @@ export class EnquiryController {
       const rawStageKey = req.query.stageKey
         ? String(req.query.stageKey).trim().toUpperCase()
         : undefined;
-      const mappedStageKey = rawStageKey ? mapOutcomeToTenCategoryKey(rawStageKey) : undefined;
+      const mappedStageKey = rawStageKey
+        ? mapOutcomeToTenCategoryKey(rawStageKey)
+        : undefined;
       if (rawStageKey && !mappedStageKey) {
         res.status(400).json({
           success: false,
-          message: 'Invalid stageKey filter value'
+          message: "Invalid stageKey filter value",
         });
         return;
       }
 
       const pageNum = req.query.page !== undefined ? Number(req.query.page) : 1;
-      const limitNum = req.query.limit !== undefined ? Number(req.query.limit) : 10;
+      const limitNum =
+        req.query.limit !== undefined ? Number(req.query.limit) : 10;
 
       const result = await this.service.getTeamWorkloadRecords(req.user, {
         category: rawCategory as (typeof VALID_CATEGORIES)[number],
@@ -1580,20 +1996,26 @@ export class EnquiryController {
         stageKey: mappedStageKey || undefined,
         project: req.query.project ? String(req.query.project) : undefined,
         purpose: req.query.purpose ? String(req.query.purpose) : undefined,
-        taskStatus: req.query.taskStatus ? String(req.query.taskStatus) : undefined,
+        taskStatus: req.query.taskStatus
+          ? String(req.query.taskStatus)
+          : undefined,
         outcome: req.query.outcome ? String(req.query.outcome) : undefined,
-        closureType: req.query.closureType ? String(req.query.closureType) : undefined,
+        closureType: req.query.closureType
+          ? String(req.query.closureType)
+          : undefined,
         period: normalizeDashboardDatePeriod(req.query.period),
         page: Number.isFinite(pageNum) ? pageNum : 1,
-        limit: Number.isFinite(limitNum) ? limitNum : 10
+        limit: Number.isFinite(limitNum) ? limitNum : 10,
       });
 
-      res.status(result.statusCode || (result.success ? 200 : 400)).json(result);
+      res
+        .status(result.statusCode || (result.success ? 200 : 400))
+        .json(result);
     } catch (err) {
-      console.error('[EnquiryController] getTeamWorkloadRecords error:', err);
+      console.error("[EnquiryController] getTeamWorkloadRecords error:", err);
       res.status(500).json({
         success: false,
-        message: 'Internal server error fetching team workload records'
+        message: "Internal server error fetching team workload records",
       });
     }
   };
@@ -1607,31 +2029,36 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const result = await this.service.getTeamRoster(req.user);
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
       return res.status(200).json({
         ...result,
         data: {
           agents: result.agents || [],
-          ...(Array.isArray(result.teamLeaders) ? { teamLeaders: result.teamLeaders } : {})
-        }
+          ...(Array.isArray(result.teamLeaders)
+            ? { teamLeaders: result.teamLeaders }
+            : {}),
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getTeamRoster error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getTeamRoster error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving team roster.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while retrieving team roster.",
       });
     }
   };
@@ -1640,53 +2067,74 @@ export class EnquiryController {
    * HTTP POST handler to assign an agent to a team.
    * Path: POST /api/v1/enquiries/team/assign
    */
-  assignAgentToTeam = async (req: Request, res: Response): Promise<Response> => {
+  assignAgentToTeam = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const { agentId, initialLeadIds, supervisorId } = req.body;
       if (!agentId || !Types.ObjectId.isValid(agentId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid agent ID is required'
+          error: "Validation Error",
+          message: "Valid agent ID is required",
         });
       }
-      if (supervisorId !== undefined && supervisorId !== null && supervisorId !== '' && !Types.ObjectId.isValid(supervisorId)) {
+      if (
+        supervisorId !== undefined &&
+        supervisorId !== null &&
+        supervisorId !== "" &&
+        !Types.ObjectId.isValid(supervisorId)
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid supervisor ID is required'
+          error: "Validation Error",
+          message: "Valid supervisor ID is required",
         });
       }
       if (initialLeadIds !== undefined && !Array.isArray(initialLeadIds)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'initialLeadIds must be an array of valid lead IDs'
+          error: "Validation Error",
+          message: "initialLeadIds must be an array of valid lead IDs",
         });
       }
-      const result = await this.service.assignAgentToTeam(req.user, agentId, initialLeadIds, supervisorId);
+      const result = await this.service.assignAgentToTeam(
+        req.user,
+        agentId,
+        initialLeadIds,
+        supervisorId,
+      );
       if (!result.success) {
-        const errorTitle = result.statusCode === 409 ? 'Conflict' : result.statusCode === 403 ? 'Forbidden' : 'Bad Request';
+        const errorTitle =
+          result.statusCode === 409
+            ? "Conflict"
+            : result.statusCode === 403
+              ? "Forbidden"
+              : "Bad Request";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] assignAgentToTeam error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] assignAgentToTeam error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while assigning agent to team.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while assigning agent to team.",
       });
     }
   };
@@ -1695,39 +2143,53 @@ export class EnquiryController {
    * HTTP PATCH handler to activate or deactivate team membership.
    * Path: PATCH /api/v1/enquiries/team/members/:agentId/status
    */
-  updateTeamMemberStatus = async (req: Request, res: Response): Promise<Response> => {
+  updateTeamMemberStatus = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const { agentId } = req.params;
       if (!agentId || !Types.ObjectId.isValid(agentId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid agent ID is required'
+          error: "Validation Error",
+          message: "Valid agent ID is required",
         });
       }
-      const isTeamActive = req.body.isTeamActive !== undefined ? Boolean(req.body.isTeamActive) : Boolean(req.body.isActive);
-      const result = await this.service.updateTeamMemberStatus(req.user, agentId, isTeamActive);
+      const isTeamActive =
+        req.body.isTeamActive !== undefined
+          ? Boolean(req.body.isTeamActive)
+          : Boolean(req.body.isActive);
+      const result = await this.service.updateTeamMemberStatus(
+        req.user,
+        agentId,
+        isTeamActive,
+      );
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] updateTeamMemberStatus error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] updateTeamMemberStatus error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while updating team member status.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while updating team member status.",
       });
     }
   };
@@ -1742,28 +2204,29 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const { agentId } = req.params;
       if (!agentId || !Types.ObjectId.isValid(agentId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid agent ID is required'
+          error: "Validation Error",
+          message: "Valid agent ID is required",
         });
       }
 
       const reassignToAgentId =
-        typeof req.body?.reassignToAgentId === 'string'
+        typeof req.body?.reassignToAgentId === "string"
           ? req.body.reassignToAgentId
           : undefined;
-      const reason = typeof req.body?.reason === 'string' ? req.body.reason : undefined;
+      const reason =
+        typeof req.body?.reason === "string" ? req.body.reason : undefined;
 
       const result = await this.service.removeTeamMember(req.user, agentId, {
         reassignToAgentId,
-        reason
+        reason,
       });
 
       if (!result.success) {
@@ -1771,21 +2234,24 @@ export class EnquiryController {
           success: false,
           error:
             result.statusCode === 403
-              ? 'Forbidden'
+              ? "Forbidden"
               : result.statusCode === 404
-                ? 'Not Found'
-                : 'Bad Request',
-          message: result.message
+                ? "Not Found"
+                : "Bad Request",
+          message: result.message,
         });
       }
 
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] removeTeamMember error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] removeTeamMember error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while removing team member.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while removing team member.",
       });
     }
   };
@@ -1799,55 +2265,61 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       const { enquiryIds, assignedTo, assignedToId, method } = req.body;
       const targetAgentId = assignedToId || assignedTo;
-      const assignMethod: 'MANUAL' | 'ROUND_ROBIN' =
-        method === 'ROUND_ROBIN' ? 'ROUND_ROBIN' : 'MANUAL';
+      const assignMethod: "MANUAL" | "ROUND_ROBIN" =
+        method === "ROUND_ROBIN" ? "ROUND_ROBIN" : "MANUAL";
 
       if (!Array.isArray(enquiryIds) || enquiryIds.length === 0) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Enquiry IDs array cannot be empty'
+          error: "Validation Error",
+          message: "Enquiry IDs array cannot be empty",
         });
       }
-      if (assignMethod === 'MANUAL' && (!targetAgentId || !Types.ObjectId.isValid(targetAgentId))) {
+      if (
+        assignMethod === "MANUAL" &&
+        (!targetAgentId || !Types.ObjectId.isValid(targetAgentId))
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid assignedTo user ID is required'
+          error: "Validation Error",
+          message: "Valid assignedTo user ID is required",
         });
       }
       if (targetAgentId && !Types.ObjectId.isValid(targetAgentId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid assignedTo user ID format'
+          error: "Validation Error",
+          message: "Invalid assignedTo user ID format",
         });
       }
       const result = await this.service.bulkAssignEnquiries(
         enquiryIds,
         { assignedToId: targetAgentId, method: assignMethod },
-        req.user
+        req.user,
       );
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] bulkAssign error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] bulkAssign error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred during bulk assignment.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred during bulk assignment.",
       });
     }
   };
@@ -1862,38 +2334,45 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
-      const result = await this.service.rejectEnquiry(enquiryId, req.body, req.user);
+      const result = await this.service.rejectEnquiry(
+        enquiryId,
+        req.body,
+        req.user,
+      );
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] rejectLead error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] rejectLead error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while rejecting the lead.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while rejecting the lead.",
       });
     }
   };
@@ -1908,38 +2387,45 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
-      const result = await this.service.markDealLost(enquiryId, req.body, req.user);
+      const result = await this.service.markDealLost(
+        enquiryId,
+        req.body,
+        req.user,
+      );
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] markDealLost error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] markDealLost error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while marking the deal as lost.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while marking the deal as lost.",
       });
     }
   };
@@ -1954,38 +2440,45 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
-      const result = await this.service.qualifyLead(enquiryId, req.body, req.user);
+      const result = await this.service.qualifyLead(
+        enquiryId,
+        req.body,
+        req.user,
+      );
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
       return res.status(200).json(result);
     } catch (err: unknown) {
-      console.error('[EnquiryController] qualifyLead error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] qualifyLead error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while qualifying lead.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while qualifying lead.",
       });
     }
   };
@@ -1999,8 +2492,8 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required.'
+          error: "Unauthorized",
+          message: "Authentication required.",
         });
       }
 
@@ -2010,30 +2503,33 @@ export class EnquiryController {
       if (!result.success) {
         const errorType =
           result.statusCode === 403
-            ? 'Forbidden'
+            ? "Forbidden"
             : result.statusCode === 404
-            ? 'Not Found'
-            : result.statusCode === 400
-            ? 'Validation Error'
-            : 'Internal Server Error';
+              ? "Not Found"
+              : result.statusCode === 400
+                ? "Validation Error"
+                : "Internal Server Error";
 
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorType,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: result.message
+        message: result.message,
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] deleteEnquiry error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] deleteEnquiry error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while deleting the lead.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while deleting the lead.",
       });
     }
   };
@@ -2044,16 +2540,16 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
@@ -2062,29 +2558,32 @@ export class EnquiryController {
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
         data: {
-          enquiry: result.enquiry
-        }
+          enquiry: result.enquiry,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getById error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getById error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving the enquiry.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while retrieving the enquiry.",
       });
     }
   };
@@ -2098,15 +2597,19 @@ export class EnquiryController {
       return res.status(200).json({
         success: true,
         data: {
-          managers: result.managers
-        }
+          managers: result.managers,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getManagers error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getManagers error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving manager accounts.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving manager accounts.",
       });
     }
   };
@@ -2120,41 +2623,51 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
       const step = req.body?.step;
-      if (!step || !['FOLLOW_UP', 'MEETING_PLAN', 'SITE_VISIT_PLAN', 'DEAL_DONE'].includes(step)) {
+      if (
+        !step ||
+        !["FOLLOW_UP", "MEETING_PLAN", "SITE_VISIT_PLAN", "DEAL_DONE"].includes(
+          step,
+        )
+      ) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Valid workflow step (FOLLOW_UP, MEETING_PLAN, SITE_VISIT_PLAN, DEAL_DONE) is required'
+          error: "Validation Error",
+          message:
+            "Valid workflow step (FOLLOW_UP, MEETING_PLAN, SITE_VISIT_PLAN, DEAL_DONE) is required",
         });
       }
 
-      const result = await this.service.saveWorkflowStep(enquiryId, req.body, req.user);
+      const result = await this.service.saveWorkflowStep(
+        enquiryId,
+        req.body,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
@@ -2164,15 +2677,18 @@ export class EnquiryController {
         data: {
           enquiry: result.enquiry,
           activity: result.activity,
-          followUp: result.followUp
-        }
+          followUp: result.followUp,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] saveWorkflowStep error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] saveWorkflowStep error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while saving the workflow step.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while saving the workflow step.",
       });
     }
   };
@@ -2181,56 +2697,67 @@ export class EnquiryController {
    * REQ-31: HTTP PATCH handler to cancel a scheduled meeting plan.
    * Path: PATCH /api/v1/enquiries/:id/meeting/cancel
    */
-  cancelMeetingPlan = async (req: Request, res: Response): Promise<Response> => {
+  cancelMeetingPlan = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.cancelMeetingPlan(enquiryId, req.body, req.user);
+      const result = await this.service.cancelMeetingPlan(
+        enquiryId,
+        req.body,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Meeting plan cancelled successfully.',
+        message: "Meeting plan cancelled successfully.",
         data: {
           enquiry: result.enquiry,
           activity: result.activity,
-          followUp: result.followUp
-        }
+          followUp: result.followUp,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] cancelMeetingPlan error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] cancelMeetingPlan error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while cancelling the meeting plan.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while cancelling the meeting plan.",
       });
     }
   };
@@ -2239,56 +2766,67 @@ export class EnquiryController {
    * REQ-31: HTTP PATCH handler to cancel a scheduled site visit plan.
    * Path: PATCH /api/v1/enquiries/:id/site-visit/cancel
    */
-  cancelSiteVisitPlan = async (req: Request, res: Response): Promise<Response> => {
+  cancelSiteVisitPlan = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.cancelSiteVisitPlan(enquiryId, req.body, req.user);
+      const result = await this.service.cancelSiteVisitPlan(
+        enquiryId,
+        req.body,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: 'Site visit plan cancelled successfully.',
+        message: "Site visit plan cancelled successfully.",
         data: {
           enquiry: result.enquiry,
           activity: result.activity,
-          followUp: result.followUp
-        }
+          followUp: result.followUp,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] cancelSiteVisitPlan error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] cancelSiteVisitPlan error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while cancelling the site visit plan.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while cancelling the site visit plan.",
       });
     }
   };
@@ -2297,38 +2835,45 @@ export class EnquiryController {
    * REQ-38: HTTP PATCH handler to enable Do Not Contact (DNC) restriction.
    * Path: PATCH /api/v1/enquiries/:id/do-not-contact/enable
    */
-  enableDoNotContact = async (req: Request, res: Response): Promise<Response> => {
+  enableDoNotContact = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.enableDoNotContact(enquiryId, req.body, req.user);
+      const result = await this.service.enableDoNotContact(
+        enquiryId,
+        req.body,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
@@ -2339,15 +2884,19 @@ export class EnquiryController {
           enquiry: result.enquiry,
           dncRecord: result.dncRecord,
           cancelledTasksCount: result.cancelledTasksCount,
-          affectedEnquiriesCount: result.affectedEnquiriesCount
-        }
+          affectedEnquiriesCount: result.affectedEnquiriesCount,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] enableDoNotContact error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] enableDoNotContact error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while enabling Do Not Contact restriction.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while enabling Do Not Contact restriction.",
       });
     }
   };
@@ -2356,38 +2905,45 @@ export class EnquiryController {
    * REQ-38: HTTP PATCH handler to revoke Do Not Contact (DNC) restriction.
    * Path: PATCH /api/v1/enquiries/:id/do-not-contact/revoke
    */
-  revokeDoNotContact = async (req: Request, res: Response): Promise<Response> => {
+  revokeDoNotContact = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.revokeDoNotContact(enquiryId, req.body, req.user);
+      const result = await this.service.revokeDoNotContact(
+        enquiryId,
+        req.body,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
@@ -2397,15 +2953,19 @@ export class EnquiryController {
         data: {
           enquiry: result.enquiry,
           dncRecord: result.dncRecord,
-          affectedEnquiriesCount: result.affectedEnquiriesCount
-        }
+          affectedEnquiriesCount: result.affectedEnquiriesCount,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] revokeDoNotContact error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] revokeDoNotContact error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while revoking Do Not Contact restriction.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while revoking Do Not Contact restriction.",
       });
     }
   };
@@ -2414,38 +2974,44 @@ export class EnquiryController {
    * REQ-38: HTTP GET handler to fetch Do Not Contact (DNC) status for an enquiry.
    * Path: GET /api/v1/enquiries/:id/do-not-contact
    */
-  getDoNotContactStatus = async (req: Request, res: Response): Promise<Response> => {
+  getDoNotContactStatus = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.getDoNotContactStatus(enquiryId, req.user);
+      const result = await this.service.getDoNotContactStatus(
+        enquiryId,
+        req.user,
+      );
 
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
@@ -2454,15 +3020,19 @@ export class EnquiryController {
         data: {
           isDoNotContact: result.isDoNotContact,
           normalizedMobile: result.normalizedMobile,
-          details: result.details
-        }
+          details: result.details,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getDoNotContactStatus error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getDoNotContactStatus error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving Do Not Contact status.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving Do Not Contact status.",
       });
     }
   };
@@ -2477,57 +3047,65 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
-      const result = await this.service.logQuickActivity(enquiryId, req.body || {}, req.user);
+      const result = await this.service.logQuickActivity(
+        enquiryId,
+        req.body || {},
+        req.user,
+      );
       if (!result.success && result.statusCode === 409) {
         return res.status(409).json({
           success: false,
-          error: 'Conflict',
-          message: result.message
+          error: "Conflict",
+          message: result.message,
         });
       }
       if (!result.success) {
         const errorTitle =
           result.statusCode === 404
-            ? 'Not Found'
+            ? "Not Found"
             : result.statusCode === 403
-            ? 'Forbidden'
-            : 'Validation Error';
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode || 400).json({
           success: false,
           error: errorTitle,
-          message: result.message
+          message: result.message,
         });
       }
 
       return res.status(201).json({
         success: true,
-        message: 'Interaction logged successfully.',
+        message: "Interaction logged successfully.",
         data: {
           enquiry: result.enquiry,
           activity: result.activity,
           followUp: result.followUp,
-          futureFollowUp: result.futureFollowUp ?? null
-        }
+          futureFollowUp: result.futureFollowUp ?? null,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] logQuickActivity error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] logQuickActivity error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while logging quick interaction.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while logging quick interaction.",
       });
     }
   };
@@ -2536,13 +3114,16 @@ export class EnquiryController {
    * GET /api/v1/enquiries/team-activity-report
    * Returns period-scoped employee call & workflow accountability metrics.
    */
-  getTeamActivityReport = async (req: Request, res: Response): Promise<Response> => {
+  getTeamActivityReport = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
@@ -2552,16 +3133,16 @@ export class EnquiryController {
           startDate: req.query.startDate as string | undefined,
           endDate: req.query.endDate as string | undefined,
           employeeId: req.query.employeeId as string | undefined,
-          managerId: req.query.managerId as string | undefined
+          managerId: req.query.managerId as string | undefined,
         },
-        req.user
+        req.user,
       );
 
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
 
@@ -2573,15 +3154,19 @@ export class EnquiryController {
           rangeEnd: result.rangeEnd,
           employees: result.employees || [],
           managers: result.managers || [],
-          summary: result.summary
-        }
+          summary: result.summary,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getTeamActivityReport error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getTeamActivityReport error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while generating the work accountability report.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while generating the work accountability report.",
       });
     }
   };
@@ -2595,8 +3180,8 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
@@ -2612,16 +3197,16 @@ export class EnquiryController {
           enquiryId: req.query.enquiryId as string | undefined,
           search: req.query.search as string | undefined,
           page: req.query.page ? parseInt(req.query.page as string, 10) : 1,
-          limit: req.query.limit ? parseInt(req.query.limit as string, 10) : 30
+          limit: req.query.limit ? parseInt(req.query.limit as string, 10) : 30,
         },
-        req.user
+        req.user,
       );
 
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: result.statusCode === 403 ? 'Forbidden' : 'Bad Request',
-          message: result.message
+          error: result.statusCode === 403 ? "Forbidden" : "Bad Request",
+          message: result.message,
         });
       }
 
@@ -2630,15 +3215,18 @@ export class EnquiryController {
         data: {
           activities: result.activities || [],
           employees: result.employees || [],
-          pagination: result.pagination
-        }
+          pagination: result.pagination,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] getActivityFeed error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] getActivityFeed error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while retrieving activity feed.'
+        error: "Internal Server Error",
+        message: "An unexpected error occurred while retrieving activity feed.",
       });
     }
   };
@@ -2652,17 +3240,20 @@ export class EnquiryController {
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
-      const result = await this.service.submitWorkReport(req.body || {}, req.user);
+      const result = await this.service.submitWorkReport(
+        req.body || {},
+        req.user,
+      );
       if (!result.success) {
         return res.status(result.statusCode || 400).json({
           success: false,
-          error: 'Validation Error',
-          message: result.message
+          error: "Validation Error",
+          message: result.message,
         });
       }
 
@@ -2670,15 +3261,19 @@ export class EnquiryController {
         success: true,
         message: result.message,
         data: {
-          activity: result.activity
-        }
+          activity: result.activity,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] submitWorkReport error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] submitWorkReport error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while submitting daily work report.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while submitting daily work report.",
       });
     }
   };
@@ -2687,30 +3282,34 @@ export class EnquiryController {
    * PATCH /api/v1/enquiries/:id/journey-progress/correct
    * Admin-only audited milestone correction endpoint.
    */
-  correctJourneyProgress = async (req: Request, res: Response): Promise<Response> => {
+  correctJourneyProgress = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
     try {
       const { id: enquiryId } = req.params;
       if (!req.user) {
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
-          message: 'Authentication required'
+          error: "Unauthorized",
+          message: "Authentication required",
         });
       }
 
-      if (req.user.role !== 'ADMIN') {
+      if (req.user.role !== "ADMIN") {
         return res.status(403).json({
           success: false,
-          error: 'Forbidden',
-          message: 'Only authorized Administrators may correct Customer Journey milestones.'
+          error: "Forbidden",
+          message:
+            "Only authorized Administrators may correct Customer Journey milestones.",
         });
       }
 
       if (!enquiryId || !Types.ObjectId.isValid(enquiryId)) {
         return res.status(400).json({
           success: false,
-          error: 'Validation Error',
-          message: 'Invalid enquiry ID: must be a valid MongoDB ObjectId'
+          error: "Validation Error",
+          message: "Invalid enquiry ID: must be a valid MongoDB ObjectId",
         });
       }
 
@@ -2718,10 +3317,12 @@ export class EnquiryController {
         enquiryId,
         {
           targetMilestoneKey:
-            req.body?.targetMilestoneKey !== undefined ? req.body.targetMilestoneKey : null,
-          reason: typeof req.body?.reason === 'string' ? req.body.reason : ''
+            req.body?.targetMilestoneKey !== undefined
+              ? req.body.targetMilestoneKey
+              : null,
+          reason: typeof req.body?.reason === "string" ? req.body.reason : "",
         },
-        req.user
+        req.user,
       );
 
       if (!result.success) {
@@ -2729,28 +3330,34 @@ export class EnquiryController {
           success: false,
           error:
             result.statusCode === 404
-              ? 'Not Found'
+              ? "Not Found"
               : result.statusCode === 403
-              ? 'Forbidden'
-              : 'Validation Error',
-          message: result.message
+                ? "Forbidden"
+                : "Validation Error",
+          message: result.message,
         });
       }
 
       return res.status(200).json({
         success: true,
-        message: result.message || 'Customer Journey milestone corrected successfully.',
+        message:
+          result.message ||
+          "Customer Journey milestone corrected successfully.",
         data: {
           enquiry: result.enquiry,
-          activity: result.activity
-        }
+          activity: result.activity,
+        },
       });
     } catch (err: unknown) {
-      console.error('[EnquiryController] correctJourneyProgress error:', sanitizeErrorMessage(err));
+      console.error(
+        "[EnquiryController] correctJourneyProgress error:",
+        sanitizeErrorMessage(err),
+      );
       return res.status(500).json({
         success: false,
-        error: 'Internal Server Error',
-        message: 'An unexpected error occurred while correcting Customer Journey milestone.'
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while correcting Customer Journey milestone.",
       });
     }
   };

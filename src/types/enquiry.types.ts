@@ -26,9 +26,9 @@ import {
   JUNK_REASONS,
   BOOKED_OUTER_SIDE_REASONS,
   JourneyMilestoneKey,
-  IJourneyMilestoneRecord
-} from '../models/enquiry.model.js';
-import type { FollowUpBucket } from '../utils/followUpSchedule.js';
+  IJourneyMilestoneRecord,
+} from "../models/enquiry.model.js";
+import type { FollowUpBucket } from "../utils/followUpSchedule.js";
 
 export {
   ClosureType,
@@ -46,11 +46,11 @@ export {
   ICancellationHistoryItem,
   FollowUpOutcome,
   JourneyMilestoneKey,
-  IJourneyMilestoneRecord
+  IJourneyMilestoneRecord,
 };
-import { IEnquiryActivity } from '../models/enquiry-activity.model.js';
-import { TaskStatus } from '../models/follow-up-task.model.js';
-import { QualificationCriteriaInput } from '../utils/qualification-scoring.js';
+import { IEnquiryActivity } from "../models/enquiry-activity.model.js";
+import { TaskStatus } from "../models/follow-up-task.model.js";
+import { QualificationCriteriaInput } from "../utils/qualification-scoring.js";
 
 export interface CreateEnquiryInput {
   name: string;
@@ -67,7 +67,7 @@ export interface CreateEnquiryInput {
   preferredContactMethod?: PreferredContactMethod;
   preferredContactTiming?: string;
   assignedToId?: string | null;
-  assignmentMethod?: 'ROUND_ROBIN' | 'MANUAL';
+  assignmentMethod?: "ROUND_ROBIN" | "MANUAL";
   allowReEnquiry?: boolean;
   previousEnquiryId?: string;
   isBulkUpload?: boolean;
@@ -96,7 +96,7 @@ export interface PreviousEnquirySummary {
   previousTeamLeader?: string;
   previousManager?: string;
   previousReportingHierarchy?: LeadReportingHierarchy;
-  previousStatus: 'Deal Done' | 'Rejected';
+  previousStatus: "Deal Done" | "Rejected";
   previousBudget?: string;
   previousEnquiryDate?: Date | string;
   previousRemarks?: string;
@@ -105,10 +105,10 @@ export interface PreviousEnquirySummary {
 export interface DuplicateRecordItem {
   id: string;
   createdAt: Date | string;
-  matchReason: 'MOBILE' | 'EMAIL' | 'BOTH';
+  matchReason: "MOBILE" | "EMAIL" | "BOTH";
   performedByName: string;
   performedById?: string | null;
-  reviewStatus?: 'PENDING_REVIEW' | 'REVIEWED' | 'REOPENED' | 'DISMISSED';
+  reviewStatus?: "PENDING_REVIEW" | "REVIEWED" | "REOPENED" | "DISMISSED";
   duplicateReference?: string;
   importId?: string;
   importRowNumber?: number;
@@ -125,7 +125,7 @@ export interface DuplicateRecordItem {
     mobile: string;
     email?: string;
     projectName?: string;
-    status: 'ACTIVE' | 'CLOSED';
+    status: "ACTIVE" | "CLOSED";
     currentStage?: string;
     isDealDone: boolean;
     isRejected: boolean;
@@ -159,11 +159,11 @@ export interface GetDuplicateRecordsResult {
 }
 
 export type DuplicateType =
-  | 'MOBILE_MATCH'
-  | 'EMAIL_MATCH'
-  | 'BOTH_FIELDS_MATCH'
-  | 'CROSS_FIELD_MATCH'
-  | 'CONCURRENT_COLLISION';
+  | "MOBILE_MATCH"
+  | "EMAIL_MATCH"
+  | "BOTH_FIELDS_MATCH"
+  | "CROSS_FIELD_MATCH"
+  | "CONCURRENT_COLLISION";
 
 export interface DuplicateMatches {
   mobileMatch?: IEnquiry | MatchedEnquirySummary;
@@ -173,7 +173,7 @@ export interface DuplicateMatches {
 export interface MatchedEnquirySummary {
   id: string;
   name: string;
-  status: 'ACTIVE' | 'CLOSED';
+  status: "ACTIVE" | "CLOSED";
   assignedTo?: {
     id: string;
     name: string;
@@ -187,7 +187,7 @@ export interface MatchedEnquirySummary {
   } | null;
   reportingHierarchy?: LeadReportingHierarchy;
   createdAt: Date;
-  matchReason: 'MOBILE' | 'EMAIL' | 'BOTH';
+  matchReason: "MOBILE" | "EMAIL" | "BOTH";
 }
 
 export interface DuplicateEnquiryResult {
@@ -227,7 +227,9 @@ export interface AssignEnquiryErrorResult {
   message: string;
 }
 
-export type AssignEnquiryResult = AssignEnquirySuccessResult | AssignEnquiryErrorResult;
+export type AssignEnquiryResult =
+  | AssignEnquirySuccessResult
+  | AssignEnquiryErrorResult;
 
 export interface AddRemarkInput {
   remark: string;
@@ -244,7 +246,7 @@ export interface AddRemarkWarningResult {
   requiresConfirmation: true;
   statusCode: 400;
   message: string;
-  detectedTypes: ('MOBILE' | 'EMAIL')[];
+  detectedTypes: ("MOBILE" | "EMAIL")[];
 }
 
 export interface AddRemarkErrorResult {
@@ -260,14 +262,14 @@ export type AddRemarkResult =
   | AddRemarkErrorResult;
 
 export interface ChangeStatusInput {
-  status: 'ACTIVE' | 'CLOSED';
+  status: "ACTIVE" | "CLOSED";
   reason?: string;
 }
 
 export interface RejectEnquiryInput {
   reason: RejectionReason | string;
   remarks?: string;
-  closureType?: 'REJECTED';
+  closureType?: "REJECTED";
 }
 
 export interface RejectEnquirySuccessResult {
@@ -282,12 +284,14 @@ export interface RejectEnquiryErrorResult {
   message: string;
 }
 
-export type RejectEnquiryResult = RejectEnquirySuccessResult | RejectEnquiryErrorResult;
+export type RejectEnquiryResult =
+  | RejectEnquirySuccessResult
+  | RejectEnquiryErrorResult;
 
 export interface DealLostInput {
   reason: DealLostReason | string;
   remarks: string;
-  closureType?: 'DEAL_LOST';
+  closureType?: "DEAL_LOST";
 }
 
 export interface DealLostSuccessResult {
@@ -334,7 +338,9 @@ export interface DoNotContactErrorResult {
   message: string;
 }
 
-export type DoNotContactResult = DoNotContactSuccessResult | DoNotContactErrorResult;
+export type DoNotContactResult =
+  | DoNotContactSuccessResult
+  | DoNotContactErrorResult;
 
 export interface GetDoNotContactResult {
   success: boolean;
@@ -359,7 +365,9 @@ export interface ChangeStatusErrorResult {
   message: string;
 }
 
-export type ChangeStatusResult = ChangeStatusSuccessResult | ChangeStatusErrorResult;
+export type ChangeStatusResult =
+  | ChangeStatusSuccessResult
+  | ChangeStatusErrorResult;
 
 export interface ActivityPaginationMetadata {
   total: number;
@@ -381,12 +389,14 @@ export interface ActivityHistoryErrorResult {
   message: string;
 }
 
-export type ActivityHistoryResult = ActivityHistorySuccessResult | ActivityHistoryErrorResult;
+export type ActivityHistoryResult =
+  | ActivityHistorySuccessResult
+  | ActivityHistoryErrorResult;
 
 export interface ListEnquiriesQuery {
   page?: number;
   limit?: number;
-  status?: 'ACTIVE' | 'CLOSED';
+  status?: "ACTIVE" | "CLOSED";
   search?: string;
   currentStage?: string;
   stage?: string;
@@ -394,7 +404,14 @@ export interface ListEnquiriesQuery {
   excludeCompletedDeals?: boolean | string;
   rejected?: boolean | string;
   dealLost?: boolean | string;
-  closureType?: 'REJECTED' | 'DEAL_LOST' | 'JUNK' | 'BOOKED_OUTER_SIDE' | 'UNKNOWN' | 'LEGACY' | string;
+  closureType?:
+    | "REJECTED"
+    | "DEAL_LOST"
+    | "JUNK"
+    | "BOOKED_OUTER_SIDE"
+    | "UNKNOWN"
+    | "LEGACY"
+    | string;
   lastFollowUpOutcome?: FollowUpOutcome | string;
   unassigned?: boolean | string;
   assignedOnly?: boolean | string;
@@ -408,9 +425,9 @@ export interface ListEnquiriesQuery {
   managerId?: string;
   project?: string;
   includeProjects?: boolean | string;
-  compact?: 'dropdown' | string;
+  compact?: "dropdown" | string;
   period?: DashboardDatePeriod;
-  dateField?: 'createdAt' | 'updatedAt' | 'nextFollowUpDate';
+  dateField?: "createdAt" | "updatedAt" | "nextFollowUpDate";
   startDate?: string;
   endDate?: string;
 }
@@ -423,6 +440,12 @@ export interface ListEnquiriesResult {
 }
 
 export interface UpdateEnquiryInput {
+  projectName?: string | null;
+  requirement?: string | null;
+  preferredLocation?: string | null;
+  preferredContactTiming?: string | null;
+  budgetMin?: number | null;
+  budgetMax?: number | null;
   remark?: string | null;
 }
 
@@ -446,7 +469,7 @@ export interface ListCompletedDealsResult {
 }
 
 export interface CreateFollowUpInput {
-  purpose: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  purpose: "CALL" | "WHATSAPP" | "EMAIL" | "MEETING" | "SITE_VISIT" | "OTHER";
   followUpDate: string;
   followUpTime: string;
   notes: string;
@@ -456,7 +479,7 @@ export interface CreateFollowUpInput {
   nextFollowUpTime?: string;
   taskId?: string;
   markCompleted?: boolean;
-  leadStatus?: 'ACTIVE' | 'CLOSED';
+  leadStatus?: "ACTIVE" | "CLOSED";
   closingReason?: string;
 }
 
@@ -480,10 +503,10 @@ export interface UpdateTaskStatusResult {
 
 export interface FollowUpStageSummary {
   stage: string;
-  contacted: number | 'N/A';
-  detailShared: number | 'N/A';
-  meeting?: number | 'N/A';
-  siteVisit?: number | 'N/A';
+  contacted: number | "N/A";
+  detailShared: number | "N/A";
+  meeting?: number | "N/A";
+  siteVisit?: number | "N/A";
 }
 
 export interface ScoredLeadSummary {
@@ -516,7 +539,7 @@ export interface QualificationActiveLeadOption {
 
 export interface QualificationMatrixSummary {
   isPopulated: boolean;
-  percentages: Array<'10%' | '20%' | '50%' | '70%' | '80%' | '100%'>;
+  percentages: Array<"10%" | "20%" | "50%" | "70%" | "80%" | "100%">;
   hotRow: { values: number[] };
   possRow: { values: number[] };
   totalActiveLeads?: number;
@@ -633,12 +656,16 @@ export interface GetFollowUpsResult {
   followUps?: any[];
 }
 
-export type WorkflowStage = 'FOLLOW_UP' | 'MEETING_PLAN' | 'SITE_VISIT_PLAN' | 'DEAL_DONE';
+export type WorkflowStage =
+  | "FOLLOW_UP"
+  | "MEETING_PLAN"
+  | "SITE_VISIT_PLAN"
+  | "DEAL_DONE";
 
 export interface WorkflowStepInput {
   step: WorkflowStage;
   // Step 1: Follow-up
-  purpose?: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  purpose?: "CALL" | "WHATSAPP" | "EMAIL" | "MEETING" | "SITE_VISIT" | "OTHER";
   outcome?: FollowUpOutcome;
   callDurationSeconds?: number;
   followUpDate?: string;
@@ -677,12 +704,12 @@ export interface WorkflowStepInput {
   size?: string;
   isConfirmed?: boolean;
   // Common
-  action?: 'SAVE' | 'CANCEL' | 'RESCHEDULE';
+  action?: "SAVE" | "CANCEL" | "RESCHEDULE";
   isCancelled?: boolean;
   cancellationReason?: string;
   isCompleted?: boolean;
   advanceStage?: boolean;
-  leadStatus?: 'ACTIVE' | 'CLOSED';
+  leadStatus?: "ACTIVE" | "CLOSED";
   closingReason?: string;
   qualification?: QualificationCriteriaInput;
 }
@@ -717,7 +744,7 @@ export interface ActiveManagerSummary {
   id: string;
   name: string;
   email: string;
-  role?: 'ADMIN' | 'MANAGER';
+  role?: "ADMIN" | "MANAGER";
 }
 
 export interface GetManagersResult {
@@ -728,10 +755,10 @@ export interface GetManagersResult {
 }
 
 export type TeamMembershipStatusLabel =
-  | 'Available'
-  | 'Assigned to your team'
-  | 'Deactivated in your team'
-  | 'Assigned to another team';
+  | "Available"
+  | "Assigned to your team"
+  | "Deactivated in your team"
+  | "Assigned to another team";
 
 export interface EligibleAgentSummary {
   id: string;
@@ -783,8 +810,15 @@ export interface DeleteEnquiryResult {
   message: string;
 }
 
-export type DashboardDatePeriod = 'today' | 'week' | 'month';
-export type ReportPeriod = 'today' | 'yesterday' | 'week' | '7d' | 'month' | 'custom' | 'all';
+export type DashboardDatePeriod = "today" | "week" | "month";
+export type ReportPeriod =
+  | "today"
+  | "yesterday"
+  | "week"
+  | "7d"
+  | "month"
+  | "custom"
+  | "all";
 
 export interface NegotiationInput {
   quotedPrice?: number;
@@ -814,7 +848,7 @@ export interface QuickMeetingScheduleInput {
 export interface QuickSiteVisitScheduleInput {
   visitDate: string;
   visitTime: string;
-  arrangement: 'SELF' | 'WITH_MANAGER';
+  arrangement: "SELF" | "WITH_MANAGER";
   managerId?: string;
   visitLocation: string;
   projectName?: string;
@@ -822,7 +856,7 @@ export interface QuickSiteVisitScheduleInput {
 }
 
 export interface QuickActivityInput {
-  purpose?: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  purpose?: "CALL" | "WHATSAPP" | "EMAIL" | "MEETING" | "SITE_VISIT" | "OTHER";
   outcome: FollowUpOutcome;
   notes?: string;
   callDurationSeconds?: number;
@@ -859,13 +893,13 @@ export interface TeamActivityReportQuery {
   managerId?: string;
 }
 
-export type AccountabilityStatus = 'ACTIVE_TODAY' | 'LOW_ACTIVITY' | 'INACTIVE';
+export type AccountabilityStatus = "ACTIVE_TODAY" | "LOW_ACTIVITY" | "INACTIVE";
 
 export interface EmployeeWorkSummary {
   employeeId: string;
   name: string;
   email: string;
-  role: 'MANAGER' | 'TEAM_LEADER' | 'SALES' | 'ADMIN';
+  role: "MANAGER" | "TEAM_LEADER" | "SALES" | "ADMIN";
   isActive: boolean;
   managerId: string | null;
   managerName: string | null;
@@ -962,38 +996,42 @@ export interface SubmitWorkReportResult {
   activity?: IEnquiryActivity;
 }
 
-export type FollowUpStageCategory = 'CONNECTED' | 'DETAILS' | 'MEETING' | 'SITE_VISIT';
+export type FollowUpStageCategory =
+  | "CONNECTED"
+  | "DETAILS"
+  | "MEETING"
+  | "SITE_VISIT";
 
 export type FollowUpSevenStageKey =
-  | 'CONNECTED'
-  | 'DETAILS_SHARED'
-  | 'MEETING_SCHEDULED'
-  | 'MEETING_DONE'
-  | 'SITE_VISIT_PLANNED'
-  | 'SITE_VISIT_COMPLETED'
-  | 'DEAL_DONE';
+  | "CONNECTED"
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "DEAL_DONE";
 
 export type FollowUpNineCategoryKey =
-  | 'NO_ANSWER'
-  | 'CALL_BACK_REQUESTED'
-  | 'CONNECTED'
-  | 'DETAILS_SHARED'
-  | 'MEETING_SCHEDULED'
-  | 'MEETING_DONE'
-  | 'SITE_VISIT_PLANNED'
-  | 'SITE_VISIT_COMPLETED'
-  | 'NEGOTIATION';
+  | "NO_ANSWER"
+  | "CALL_BACK_REQUESTED"
+  | "CONNECTED"
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "NEGOTIATION";
 
-export type FollowUpTenCategoryKey = FollowUpNineCategoryKey | 'DEAL_DONE';
+export type FollowUpTenCategoryKey = FollowUpNineCategoryKey | "DEAL_DONE";
 
 export type FutureFollowUpActivityKey =
-  | 'DETAILS_SHARED'
-  | 'MEETING_SCHEDULED'
-  | 'MEETING_DONE'
-  | 'SITE_VISIT_PLANNED'
-  | 'SITE_VISIT_COMPLETED'
-  | 'DEAL_DONE';
-export type FutureFollowUpMatrixCellValue = number | 'N/A';
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "DEAL_DONE";
+export type FutureFollowUpMatrixCellValue = number | "N/A";
 
 export interface FutureFollowUpMatrixRow {
   stageKey: FollowUpSevenStageKey;
@@ -1071,7 +1109,7 @@ export interface SalesFollowUpItem {
   futureStageKey?: FollowUpSevenStageKey;
   futureStageLabel?: string;
   futureNextActivityLabel?: string;
-  purpose: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  purpose: "CALL" | "WHATSAPP" | "EMAIL" | "MEETING" | "SITE_VISIT" | "OTHER";
   taskStatus: TaskStatus;
   currentStage: WorkflowStage;
   assignedAgentId?: string;
@@ -1158,6 +1196,7 @@ export interface CorrectJourneyProgressResult {
 }
 
 export type ManagerPendingStageKey = FollowUpNineCategoryKey;
+
 export interface ManagerPendingOverdueLeadItem {
   enquiryId: string;
   taskId?: string;
@@ -1188,7 +1227,7 @@ export interface ManagerPendingOverdueLeadItem {
   overdueSinceLabel: string;
   overdueDurationLabel: string;
   overdueMinutes: number;
-  purpose: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  purpose: "CALL" | "WHATSAPP" | "EMAIL" | "MEETING" | "SITE_VISIT" | "OTHER";
   taskStatus: TaskStatus;
   previousRemark: string;
   isDoNotContact?: boolean;
@@ -1252,9 +1291,29 @@ export interface ManagerPendingFollowUpsResult {
   };
 }
 
-export type JourneyQualificationPercentageLabel = '0%' | '5%' | '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%';
-export type MatrixQualificationPercentageLabel = '0%' | '5%' | '10%' | '20%' | '30%' | '40%' | '50%' | '60%' | '80%' | '100%';
-export type MatrixQualificationCategory = 'HOT' | 'WARM' | 'COLD' | 'COMPLETED';
+export type JourneyQualificationPercentageLabel =
+  | "0%"
+  | "5%"
+  | "10%"
+  | "20%"
+  | "30%"
+  | "40%"
+  | "50%"
+  | "60%"
+  | "80%"
+  | "100%";
+export type MatrixQualificationPercentageLabel =
+  | "0%"
+  | "5%"
+  | "10%"
+  | "20%"
+  | "30%"
+  | "40%"
+  | "50%"
+  | "60%"
+  | "80%"
+  | "100%";
+export type MatrixQualificationCategory = "HOT" | "WARM" | "COLD" | "COMPLETED";
 
 export interface QualifiedJourneyProspectItem {
   enquiryId: string;
@@ -1282,7 +1341,7 @@ export interface QualifiedJourneyProspectItem {
   matrixPercentage?: number;
   matrixPercentageLabel?: MatrixQualificationPercentageLabel;
   qualificationCategory?: MatrixQualificationCategory;
-  priority: 'HOT' | 'POSSIBLE';
+  priority: "HOT" | "POSSIBLE";
   isBantQualified: boolean;
   calculatedScore?: number;
   scoreLabel?: string;
@@ -1299,7 +1358,7 @@ export interface QualifiedJourneyProspectItem {
 
 export interface LeadQualificationOverviewQuery {
   category?: MatrixQualificationCategory;
-  priority?: 'HOT' | 'POSSIBLE';
+  priority?: "HOT" | "POSSIBLE";
   journeyProgress?: number;
   matrixProgress?: number;
   search?: string;
@@ -1367,15 +1426,15 @@ export interface LeadQualificationOverviewResult {
 }
 
 export type AgentWorkloadCategory =
-  | 'ACTIVE_LEADS'
-  | 'TODAY_LEADS'
-  | 'FOLLOW_UP_STAGE'
-  | 'MEETING_STAGE'
-  | 'SITE_VISIT_STAGE'
-  | 'PENDING_TASKS'
-  | 'FUTURE_TASKS'
-  | 'COMPLETED_DEALS'
-  | 'REJECTED_LOST';
+  | "ACTIVE_LEADS"
+  | "TODAY_LEADS"
+  | "FOLLOW_UP_STAGE"
+  | "MEETING_STAGE"
+  | "SITE_VISIT_STAGE"
+  | "PENDING_TASKS"
+  | "FUTURE_TASKS"
+  | "COMPLETED_DEALS"
+  | "REJECTED_LOST";
 
 export interface AgentWorkloadRecordItem {
   id: string;
@@ -1386,7 +1445,7 @@ export interface AgentWorkloadRecordItem {
   projectName?: string;
   currentStage: WorkflowStage | string;
   currentStageLabel: string;
-  status: 'ACTIVE' | 'CLOSED';
+  status: "ACTIVE" | "CLOSED";
   isDoNotContact?: boolean;
   assignedAgentId: string;
   assignedAgentName: string;
@@ -1407,7 +1466,13 @@ export interface AgentWorkloadRecordItem {
   todayStageLabel?: string;
   todayActivityNote?: string;
   todayActivityAt?: string;
-  taskPurpose?: 'CALL' | 'WHATSAPP' | 'EMAIL' | 'MEETING' | 'SITE_VISIT' | 'OTHER';
+  taskPurpose?:
+    | "CALL"
+    | "WHATSAPP"
+    | "EMAIL"
+    | "MEETING"
+    | "SITE_VISIT"
+    | "OTHER";
   taskStatus?: TaskStatus;
   scheduledDate?: string;
   scheduledTime?: string;
@@ -1495,7 +1560,7 @@ export interface RemoveTeamMemberResult {
     };
     reassignedLeadsCount: number;
     reassignedTarget: {
-      mode: 'SALES_AGENT' | 'MANAGER_POOL';
+      mode: "SALES_AGENT" | "MANAGER_POOL";
       id: string | null;
       name: string;
     };
