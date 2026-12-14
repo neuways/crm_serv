@@ -66,6 +66,7 @@ const envSchema = z.object({
   FIREBASE_PRIVATE_KEY: z.string().trim().min(1).optional(),
   FIREBASE_SERVICE_ACCOUNT_JSON: z.string().trim().min(1).optional(),
   FIREBASE_SERVICE_ACCOUNT_PATH: z.string().trim().min(1).optional(),
+  FIREBASE_WEB_PROJECT_ID: z.string().trim().min(1).optional(),
   NOTIFICATION_RETENTION_DAYS: z
     .string()
     .default("90")
@@ -74,6 +75,20 @@ const envSchema = z.object({
       return Number.isFinite(parsed) && parsed > 0 ? parsed : 90;
     }),
   NOTIFICATION_SCHEDULER_ENABLED: z.string().optional(),
+  SCHEDULER_POLL_INTERVAL_MS: z
+    .string()
+    .default("20000")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 5000 && parsed <= 120000 ? parsed : 20000;
+    }),
+  SCHEDULER_BATCH_SIZE: z
+    .string()
+    .default("50")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 10 && parsed <= 200 ? parsed : 50;
+    }),
 });
 
 const parseEnv = () => {

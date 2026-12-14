@@ -22,7 +22,10 @@ export const NOTIFICATION_TYPES: readonly NotificationType[] = [
   'RETURNING_CUSTOMER_RE_ENQUIRY',
   'DUPLICATE_ENQUIRY',
   'FOLLOW_UP_REMINDER',
+  'FOLLOW_UP_DUE',
   'FOLLOW_UP_OVERDUE',
+  'CALLBACK_REMINDER',
+  'MEETING_DUE',
   'TASK_ASSIGNED',
   'TASK_DEADLINE_APPROACHING',
   'TASK_OVERDUE',
@@ -30,12 +33,28 @@ export const NOTIFICATION_TYPES: readonly NotificationType[] = [
   'SITE_VISIT_REQUESTED',
   'SITE_VISIT_APPROVAL_REQUIRED',
   'SITE_VISIT_CONFIRMED',
+  'SITE_VISIT_DUE',
   'SITE_VISIT_COMPLETED',
+  'PERSONAL_REMINDER',
+  'PERSONAL_REMINDER_DUE',
   'DEAL_COMPLETED',
   'DEAL_LOST',
+  'LEAD_REJECTED',
   'SLA_BREACH',
-  'MANAGER_ESCALATION'
+  'MANAGER_ESCALATION',
+  'TEST_NOTIFICATION'
 ] as const;
+
+export interface IDeviceDeliveryResult {
+  deviceId?: string | null;
+  platform?: string | null;
+  tokenSuffix: string;
+  accepted: boolean;
+  messageId?: string | null;
+  errorCode?: string | null;
+  errorMessage?: string | null;
+  attemptedAt: Date;
+}
 
 export interface INotification extends Document {
   recipient: Types.ObjectId;
@@ -57,6 +76,11 @@ export interface INotification extends Document {
   nextRetryAt?: Date | null;
   lastDeliveryError?: string | null;
   fcmMessageIds?: string[];
+  scheduledAt?: Date | null;
+  dispatchedAt?: Date | null;
+  fcmAcceptedAt?: Date | null;
+  clickedAt?: Date | null;
+  deviceResults?: IDeviceDeliveryResult[];
   link?: string | null;
   isRead: boolean;
   readAt?: Date | null;
@@ -171,6 +195,37 @@ const notificationSchema = new Schema<INotification>(
     },
     fcmMessageIds: {
       type: [String],
+      default: []
+    },
+    scheduledAt: {
+      type: Date,
+      default: null
+    },
+    dispatchedAt: {
+      type: Date,
+      default: null
+    },
+    fcmAcceptedAt: {
+      type: Date,
+      default: null
+    },
+    clickedAt: {
+      type: Date,
+      default: null
+    },
+    deviceResults: {
+      type: [
+        {
+          deviceId: { type: String, default: null },
+          platform: { type: String, default: null },
+          tokenSuffix: { type: String, required: true },
+          accepted: { type: Boolean, required: true },
+          messageId: { type: String, default: null },
+          errorCode: { type: String, default: null },
+          errorMessage: { type: String, default: null },
+          attemptedAt: { type: Date, default: Date.now }
+        }
+      ],
       default: []
     },
     link: {

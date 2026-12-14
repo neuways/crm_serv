@@ -262,8 +262,32 @@ export type CrmPeriodPreset =
   | DashboardDatePeriod
   | "yesterday"
   | "7d"
+  | "last_week"
+  | "last_month"
   | "custom"
   | "all";
+
+/**
+ * Normalizes any supported CRM reporting period string safely.
+ */
+export function normalizeReportPeriod(raw?: unknown): CrmPeriodPreset {
+  if (typeof raw !== "string") return "all";
+  const trimmed = raw.trim().toLowerCase();
+  if (
+    trimmed === "today" ||
+    trimmed === "yesterday" ||
+    trimmed === "week" ||
+    trimmed === "7d" ||
+    trimmed === "last_week" ||
+    trimmed === "month" ||
+    trimmed === "last_month" ||
+    trimmed === "custom" ||
+    trimmed === "all"
+  ) {
+    return trimmed;
+  }
+  return "all";
+}
 
 export interface CrmPeriodBounds {
   period: CrmPeriodPreset;
@@ -376,12 +400,27 @@ export function resolveCrmCalendarPeriodBounds(
   } else if (period === "7d") {
     startDateKey = shiftCalendarDateKey(todayKey, -6);
     endDateKey = todayKey;
+  } else if (period === "last_week") {
+    const utcDay = new Date(
+      Date.UTC(todayParts.year, todayParts.month - 1, todayParts.day),
+    ).getUTCDay();
+    const diffToMonday = (utcDay + 6) % 7;
+    const currentMondayKey = shiftCalendarDateKey(todayKey, -diffToMonday);
+    startDateKey = shiftCalendarDateKey(currentMondayKey, -7);
+    endDateKey = shiftCalendarDateKey(currentMondayKey, -1);
   } else if (period === "month") {
     const lastDay = new Date(
       Date.UTC(todayParts.year, todayParts.month, 0),
     ).getUTCDate();
     startDateKey = `${todayParts.year}-${pad2(todayParts.month)}-01`;
     endDateKey = `${todayParts.year}-${pad2(todayParts.month)}-${pad2(lastDay)}`;
+  } else if (period === "last_month") {
+    const prevMonthYear =
+      todayParts.month === 1 ? todayParts.year - 1 : todayParts.year;
+    const prevMonth = todayParts.month === 1 ? 12 : todayParts.month - 1;
+    const lastDay = new Date(Date.UTC(prevMonthYear, prevMonth, 0)).getUTCDate();
+    startDateKey = `${prevMonthYear}-${pad2(prevMonth)}-01`;
+    endDateKey = `${prevMonthYear}-${pad2(prevMonth)}-${pad2(lastDay)}`;
   } else if (period === "custom") {
     const parsedStartKey = extractScheduleDateKey(
       options?.startDateStr,

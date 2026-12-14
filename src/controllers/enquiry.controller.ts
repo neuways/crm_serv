@@ -275,6 +275,7 @@ export const createEnquirySchema = z
   );
 
 export const updateEnquirySchema = z.object({
+  source: z.string().trim().max(200).nullish(),
   projectName: z.string().trim().nullish(),
   requirement: z.string().trim().nullish(),
   preferredLocation: z.string().trim().nullish(),
@@ -763,11 +764,16 @@ export class EnquiryController {
         enquiryId,
         page,
         limit,
+        req.user,
       );
 
       if (!result.success) {
         const errorTitle =
-          result.statusCode === 404 ? "Not Found" : "Validation Error";
+          result.statusCode === 404
+            ? "Not Found"
+            : result.statusCode === 403
+              ? "Forbidden"
+              : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
@@ -1061,13 +1067,11 @@ export class EnquiryController {
   ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res
-          .status(401)
-          .json({
-            success: false,
-            error: "Unauthorized",
-            message: "Authentication required",
-          });
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
       }
       const rawBucket =
         typeof req.query.bucket === "string"
@@ -1149,34 +1153,28 @@ export class EnquiryController {
         classificationMode,
       });
       if (!result.success) {
-        return res
-          .status(result.statusCode || 500)
-          .json({
-            success: false,
-            error: "Schedule Error",
-            message: result.message || "Failed to retrieve follow-up schedule",
-          });
-      }
-      return res
-        .status(200)
-        .json({
-          success: true,
-          message: "Follow-up schedule retrieved successfully.",
-          data: result.data,
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: "Schedule Error",
+          message: result.message || "Failed to retrieve follow-up schedule",
         });
+      }
+      return res.status(200).json({
+        success: true,
+        message: "Follow-up schedule retrieved successfully.",
+        data: result.data,
+      });
     } catch (err: unknown) {
       console.error(
         "[EnquiryController] getFollowUpSchedule error:",
         sanitizeErrorMessage(err),
       );
-      return res
-        .status(500)
-        .json({
-          success: false,
-          error: "Internal Server Error",
-          message:
-            "An unexpected error occurred while retrieving follow-up schedule.",
-        });
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving follow-up schedule.",
+      });
     }
   };
 
@@ -1222,13 +1220,11 @@ export class EnquiryController {
   ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res
-          .status(401)
-          .json({
-            success: false,
-            error: "Unauthorized",
-            message: "Authentication required",
-          });
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
       }
       if (
         req.user.role !== "MANAGER" &&
@@ -1287,13 +1283,11 @@ export class EnquiryController {
   ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res
-          .status(401)
-          .json({
-            success: false,
-            error: "Unauthorized",
-            message: "Authentication required",
-          });
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
       }
       if (
         req.user.role !== "ADMIN" &&
@@ -1352,13 +1346,11 @@ export class EnquiryController {
   ): Promise<Response> => {
     try {
       if (!req.user) {
-        return res
-          .status(401)
-          .json({
-            success: false,
-            error: "Unauthorized",
-            message: "Authentication required",
-          });
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
       }
       if (
         req.user.role !== "ADMIN" &&
@@ -1458,6 +1450,31 @@ export class EnquiryController {
         message:
           "An unexpected error occurred while retrieving Lead Qualification overview.",
       });
+    }
+  };
+
+  countCreatedLeads = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
+    const agent = req.query.agent;
+    const period = normalizeDashboardDatePeriod(req.query.period);
+    if (
+      typeof agent !== "string" ||
+      !Types.ObjectId.isValid(agent) ||
+      !period
+    ) {
+      return res
+        .status(400)
+        .json({ success: false, message: "Invalid agent or period" });
+    }
+    try {
+      const total = await this.service.countCreatedLeads(agent, period);
+      return res.json({ success: true, data: { total } });
+    } catch {
+      return res
+        .status(500)
+        .json({ success: false, message: "Unable to count leads" });
     }
   };
 

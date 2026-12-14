@@ -3,9 +3,16 @@ import { User, IUser, UserRole, EMPLOYEE_PHONE_REGEX, extractNormalized10DigitPh
 import { PropertyMapping } from '../models/property-mapping.model.js';
 import { Enquiry } from '../models/enquiry.model.js';
 import { EnquiryActivity } from '../models/enquiry-activity.model.js';
+import { FollowUpTask } from '../models/follow-up-task.model.js';
+import {
+  loadEmployeeDirectoryMap,
+  recordAssignmentHistoryIdempotent,
+  resolveAssignmentAttribution,
+} from './hierarchy-auth.service.js';
 import { notificationService } from './notification.service.js';
 import { authService } from './auth.service.js';
 import { fcmDispatchService } from './fcm-dispatch.service.js';
+import { notificationJobService } from './notification-job.service.js';
 import { normalizeEmail } from '../utils/normalization.js';
 import { AuthUser } from '../types/auth.types.js';
 import { CreateEmployeeInput, UpdateEmployeeInput, SafeEmployeeData, UpdateEmployeeStatusOptions } from '../types/user.types.js';
@@ -732,11 +739,46 @@ export class UserService {
           });
 
           if (activeLeads.length > 0) {
+            const transferAt = new Date();
+            const dirMap = await loadEmployeeDirectoryMap().catch(() => undefined);
+            const transferAttr = resolveAssignmentAttribution({
+              actor,
+              assigneeId: targetManager._id.toString(),
+              assigneeManagerId: targetManager._id.toString(),
+              previousAssignedTo: user._id.toString(),
+              method: 'TRANSFER',
+              trigger: 'USER_STATUS_TRANSFER',
+              byId: dirMap,
+            });
+
             await Enquiry.updateMany(
               { assignedTo: user._id, status: 'ACTIVE' },
-              { $set: { assignedTo: targetManager._id } },
+              {
+                $set: {
+                  assignedTo: targetManager._id,
+                  assignedBy: transferAttr.assignedBy,
+                  assignedByName: transferAttr.assignedByName,
+                  assignedByRole: transferAttr.assignedByRole,
+                  assignmentSource: transferAttr.assignmentSource,
+                  assignmentType: transferAttr.assignmentType,
+                  assignmentMethod: transferAttr.assignmentMethod,
+                  assignedAt: transferAt,
+                  teamLeaderId: transferAttr.teamLeaderId,
+                  managerId: targetManager._id,
+                },
+              },
               sessionOpt
             );
+
+            await FollowUpTask.updateMany(
+              {
+                enquiryId: { $in: activeLeads.map((l) => l._id) },
+                assignedTo: user._id,
+                status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
+              },
+              { $set: { assignedTo: targetManager._id } },
+              sessionOpt
+            ).catch(() => undefined);
 
             for (const lead of activeLeads) {
               try {
@@ -744,6 +786,9 @@ export class UserService {
                   enquiryId: lead._id,
                   performedBy: new Types.ObjectId(actor.id),
                   performedByName: actor.name,
+                  actorRole: actor.role as any,
+                  isSystem: false,
+                  managerId: targetManager._id,
                   type: 'ASSIGNMENT_CHANGED',
                   note: `Enquiry reassigned from ${user.name} (deactivated) to ${targetManager.name}`,
                   metadata: {
@@ -751,10 +796,25 @@ export class UserService {
                     previousAssigneeName: user.name,
                     newAssigneeId: targetManager._id.toString(),
                     newAssigneeName: targetManager.name,
+                    assignmentSource: transferAttr.assignmentSource,
+                    assignmentType: transferAttr.assignmentType,
                     reason: 'MANAGER_DEACTIVATION_TRANSFER'
                   }
                 });
                 await activity.save(sessionOpt);
+
+                await recordAssignmentHistoryIdempotent({
+                  enquiryId: lead._id as Types.ObjectId,
+                  previousAssignedTo: user._id.toString(),
+                  previousAssignedToName: user.name,
+                  assignedTo: targetManager._id.toString(),
+                  assignedToName: targetManager.name,
+                  assignedToRole: targetManager.role,
+                  attribution: transferAttr,
+                  reason: 'MANAGER_DEACTIVATION_TRANSFER',
+                  assignedAt: transferAt,
+                  session,
+                });
               } catch {
                 // Ignore in mock if unhooked
               }
@@ -793,11 +853,46 @@ export class UserService {
           });
 
           if (activeLeads.length > 0) {
+            const transferAt = new Date();
+            const dirMap = await loadEmployeeDirectoryMap().catch(() => undefined);
+            const transferAttr = resolveAssignmentAttribution({
+              actor,
+              assigneeId: actor.id,
+              assigneeManagerId: null,
+              previousAssignedTo: user._id.toString(),
+              method: 'TRANSFER',
+              trigger: 'USER_STATUS_TRANSFER',
+              byId: dirMap,
+            });
+
             await Enquiry.updateMany(
               { assignedTo: user._id, status: 'ACTIVE' },
-              { $set: { assignedTo: new Types.ObjectId(actor.id) } },
+              {
+                $set: {
+                  assignedTo: new Types.ObjectId(actor.id),
+                  assignedBy: transferAttr.assignedBy,
+                  assignedByName: transferAttr.assignedByName,
+                  assignedByRole: transferAttr.assignedByRole,
+                  assignmentSource: transferAttr.assignmentSource,
+                  assignmentType: transferAttr.assignmentType,
+                  assignmentMethod: transferAttr.assignmentMethod,
+                  assignedAt: transferAt,
+                  teamLeaderId: null,
+                  managerId: null,
+                },
+              },
               sessionOpt
             );
+
+            await FollowUpTask.updateMany(
+              {
+                enquiryId: { $in: activeLeads.map((l) => l._id) },
+                assignedTo: user._id,
+                status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
+              },
+              { $set: { assignedTo: new Types.ObjectId(actor.id) } },
+              sessionOpt
+            ).catch(() => undefined);
 
             for (const lead of activeLeads) {
               try {
@@ -805,6 +900,9 @@ export class UserService {
                   enquiryId: lead._id,
                   performedBy: new Types.ObjectId(actor.id),
                   performedByName: actor.name,
+                  actorRole: actor.role as any,
+                  isSystem: false,
+                  managerId: null,
                   type: 'ASSIGNMENT_CHANGED',
                   note: `Enquiry transferred to Administrator ${actor.name} following manager deactivation`,
                   metadata: {
@@ -812,10 +910,25 @@ export class UserService {
                     previousAssigneeName: user.name,
                     newAssigneeId: actor.id,
                     newAssigneeName: actor.name,
+                    assignmentSource: transferAttr.assignmentSource,
+                    assignmentType: transferAttr.assignmentType,
                     reason: 'MANAGER_DEACTIVATION_ADMIN_HANDLE'
                   }
                 });
                 await activity.save(sessionOpt);
+
+                await recordAssignmentHistoryIdempotent({
+                  enquiryId: lead._id as Types.ObjectId,
+                  previousAssignedTo: user._id.toString(),
+                  previousAssignedToName: user.name,
+                  assignedTo: actor.id,
+                  assignedToName: actor.name,
+                  assignedToRole: actor.role,
+                  attribution: transferAttr,
+                  reason: 'MANAGER_DEACTIVATION_ADMIN_HANDLE',
+                  assignedAt: transferAt,
+                  session,
+                });
               } catch {
                 // Ignore in mock if unhooked
               }
@@ -831,6 +944,7 @@ export class UserService {
     if (!isActive) {
       await authService.revokeAllUserRefreshTokens(targetUserId, 'USER_DEACTIVATED').catch(() => undefined);
       await fcmDispatchService.deactivateAllUserTokens(targetUserId, 'USER_DEACTIVATED').catch(() => undefined);
+      await notificationJobService.cancelJobsForUser(targetUserId, 'USER_DEACTIVATED').catch(() => undefined);
     }
 
     invalidateUserDirectoryCache();
@@ -937,17 +1051,50 @@ export class UserService {
       }
     }
 
-    // 3. Unassign leads currently assigned to the deleted user to prevent orphaned references
+    // 3. Unassign leads currently assigned to the deleted user to prevent orphaned references and log history
     try {
-      await Enquiry.updateMany(
-        { assignedToId: targetObjId },
-        { $set: { assignedToId: null } }
-      );
+      const ownedLeads = await Enquiry.find({ assignedTo: targetObjId }).select('_id').lean();
+      if (ownedLeads.length > 0) {
+        const unassignAttr = resolveAssignmentAttribution({
+          actor,
+          assigneeId: null,
+          previousAssignedTo: targetObjId.toString(),
+          method: 'TRANSFER',
+          trigger: 'USER_STATUS_TRANSFER',
+        });
+
+        await Enquiry.updateMany(
+          { assignedTo: targetObjId },
+          {
+            $set: {
+              assignedTo: null,
+              isAssignmentLocked: false,
+              unassignedReason: 'Employee account deleted',
+              teamLeaderId: null,
+            },
+          }
+        );
+
+        for (const lead of ownedLeads) {
+          await recordAssignmentHistoryIdempotent({
+            enquiryId: lead._id as Types.ObjectId,
+            previousAssignedTo: targetObjId,
+            previousAssignedToName: targetUser.name,
+            assignedTo: null,
+            assignedToName: null,
+            assignedToRole: null,
+            attribution: unassignAttr,
+            reason: 'EMPLOYEE_DELETED',
+            assignedAt: new Date(),
+          });
+        }
+      }
     } catch (e) {
       console.warn('[UserService] Enquiry unassign warning:', sanitizeErrorMessage(e));
     }
 
-    // 4. Delete the employee user record
+    // 4. Cancel pending scheduled reminder jobs & delete employee user record
+    await notificationJobService.cancelJobsForUser(targetUserId, 'EMPLOYEE_DELETED').catch(() => undefined);
     await User.findByIdAndDelete(targetObjId);
 
     return {

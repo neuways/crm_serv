@@ -9,6 +9,8 @@ import { userRouter } from "./routes/user.routes.js";
 import { notificationRouter } from "./routes/notification.routes.js";
 import { propertyMappingRouter } from "./routes/property-mapping.routes.js";
 import { bulkImportRouter } from "./routes/bulk-import.routes.js";
+import { teamPerformanceRouter } from "./routes/team-performance.routes.js";
+import { personalReminderRouter } from "./routes/personal-reminder.routes.js";
 import { parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
@@ -101,11 +103,17 @@ export const createApp = (): Application => {
   // Protected In-App Notification & Alert Routes (enforces recipient role-scoping)
   app.use("/api/v1/notifications", notificationRouter);
 
+  // Protected Personal Reminder Routes (available to ADMIN, MANAGER, TEAM_LEADER, SALES)
+  app.use("/api/v1/reminders", personalReminderRouter);
+
   // Protected Property-to-Agent Round Robin Mapping Routes (ADMIN management, ADMIN/MANAGER retrieval)
   app.use("/api/v1/properties", propertyMappingRouter);
 
   // Protected Bulk Data Upload Routes (ADMIN, MANAGER, SALES)
   app.use("/api/v1/bulk-import", bulkImportRouter);
+
+  // Protected Hierarchy-Based Team Performance & Assignment Attribution Routes
+  app.use("/api/v1/team-performance", teamPerformanceRouter);
 
   // 5. Centralized Error Handling Middleware (including HTTP 413 Payload Too Large)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

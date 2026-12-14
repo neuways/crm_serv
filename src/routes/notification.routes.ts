@@ -23,6 +23,12 @@ const deviceLimiter = createRateLimiter({
   keyPrefix: 'notif-device'
 });
 
+const testPushLimiter = createRateLimiter({
+  windowMs: 60_000,
+  maxRequests: 5,
+  keyPrefix: 'notif-test-push'
+});
+
 // Protected: All notification endpoints require authenticated session
 notificationRouter.use(requireAuth);
 
@@ -32,11 +38,23 @@ notificationRouter.post('/register-device', deviceLimiter, notificationControlle
 // DELETE /api/v1/notifications/unregister-device - Deactivate FCM push device token on current device
 notificationRouter.delete('/unregister-device', deviceLimiter, notificationController.unregisterDevice);
 
+// GET /api/v1/notifications/devices - List safe summaries of user's registered devices
+notificationRouter.get('/devices', readLimiter, notificationController.listDevices);
+
 // GET /api/v1/notifications/preferences - Get user notification preferences
 notificationRouter.get('/preferences', readLimiter, notificationController.getPreferences);
 
 // PATCH /api/v1/notifications/preferences - Update user notification preferences
 notificationRouter.patch('/preferences', writeLimiter, notificationController.updatePreferences);
+
+// POST /api/v1/notifications/test-push - Dispatch real test FCM push strictly to current user's active devices
+notificationRouter.post('/test-push', testPushLimiter, notificationController.sendTestPush);
+
+// POST /api/v1/notifications/test-reminder - Schedule durable 1-minute test reminder job
+notificationRouter.post('/test-reminder', testPushLimiter, notificationController.scheduleTestReminder);
+
+// GET /api/v1/notifications/diagnostics - Admin-only Firebase & scheduler health diagnostics
+notificationRouter.get('/diagnostics', readLimiter, notificationController.getDiagnostics);
 
 // GET /api/v1/notifications - List notifications (scoped to authenticated user)
 notificationRouter.get('/', readLimiter, notificationController.list);
@@ -49,5 +67,8 @@ notificationRouter.patch('/read-all', writeLimiter, notificationController.markA
 
 // PATCH /api/v1/notifications/:id/read - Mark single notification as read
 notificationRouter.patch('/:id/read', writeLimiter, notificationController.markRead);
+
+// PATCH /api/v1/notifications/:id/clicked - Record notification click-through telemetry
+notificationRouter.patch('/:id/clicked', writeLimiter, notificationController.markClicked);
 
 export { notificationRouter };

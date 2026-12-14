@@ -8,7 +8,16 @@ import { User, IUser, extractNormalized10DigitPhone } from '../models/user.model
 import { withOptionalTransaction } from '../config/db.js';
 import { propertyMappingService } from './property-mapping.service.js';
 import { notificationService } from './notification.service.js';
-import { enquiryService, isInitialTaskDuplicateKeyError, buildLeadAssignmentMetadata } from './enquiry.service.js';
+import {
+  enquiryService,
+  isInitialTaskDuplicateKeyError,
+  buildLeadAssignmentMetadata,
+} from './enquiry.service.js';
+import {
+  loadEmployeeDirectoryMap,
+  recordAssignmentHistoryIdempotent,
+  resolveAssignmentAttribution,
+} from './hierarchy-auth.service.js';
 import { normalizeMobile, normalizeEmail } from '../utils/normalization.js';
 import { getDefaultInitialFollowUpTime, zonedDateTimeToUtcDate } from '../utils/followUpSchedule.js';
 import { AuthUser } from '../types/auth.types.js';
@@ -1150,7 +1159,24 @@ export class BulkImportService {
             (actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER') &&
             assignedToId === actor.id;
           const shouldLockOnImport = Boolean(isAssigned && assignedToId) && !isSelfHeldSupervisorPool;
-          const importAssignedAt = shouldLockOnImport ? new Date() : null;
+          const importAssignedAt = isAssigned && assignedToId ? new Date() : null;
+          const bulkDirMap = isAssigned && assignedToId
+            ? await loadEmployeeDirectoryMap().catch(() => undefined)
+            : undefined;
+          const importAttribution = isAssigned && assignedToId
+            ? resolveAssignmentAttribution({
+                actor: isRoundRobinAssignment ? null : actor,
+                assigneeId: assignedToId,
+                previousAssignedTo: null,
+                method: isRoundRobinAssignment ? 'ROUND_ROBIN' : 'BULK_UPLOAD',
+                trigger: 'BULK_UPLOAD',
+                byId: bulkDirMap,
+              })
+            : null;
+          const resolvedImportManagerId =
+            actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER'
+              ? new Types.ObjectId(actor.id)
+              : importAttribution?.managerId || undefined;
 
           const enquiry = new Enquiry({
             name: rawName,
@@ -1173,13 +1199,19 @@ export class BulkImportService {
             currentStage: 'FOLLOW_UP',
             assignedTo: assignedToId ? new Types.ObjectId(assignedToId) : null,
             isAssignmentLocked: shouldLockOnImport,
-            assignedBy: shouldLockOnImport ? new Types.ObjectId(actor.id) : null,
-            assignedAt: importAssignedAt,
-            unassignedReason: isAssigned ? undefined : (unassignedReason || 'Assignment pending manual review'),
-            managerId:
-              actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER'
+            assignedBy:
+              shouldLockOnImport && !importAttribution?.isSystem
                 ? new Types.ObjectId(actor.id)
-                : undefined,
+                : null,
+            assignedByName: importAttribution?.assignedByName || undefined,
+            assignedByRole: importAttribution?.assignedByRole || undefined,
+            assignmentSource: importAttribution?.assignmentSource || undefined,
+            assignmentType: importAttribution?.assignmentType || undefined,
+            assignmentMethod: importAttribution?.assignmentMethod || undefined,
+            assignedAt: shouldLockOnImport ? importAssignedAt : null,
+            unassignedReason: isAssigned ? undefined : (unassignedReason || 'Assignment pending manual review'),
+            teamLeaderId: importAttribution?.teamLeaderId || null,
+            managerId: resolvedImportManagerId,
             createdById: new Types.ObjectId(actor.id),
             createdByName: actor.name,
             importId: importDoc.importId,
@@ -1228,17 +1260,37 @@ export class BulkImportService {
 
               const act = new EnquiryActivity({
                 enquiryId: enquiry._id,
-                performedBy: new Types.ObjectId(actor.id),
-                performedByName: actor.name,
+                performedBy: importAttribution?.assignedBy || (importAttribution?.isSystem ? null : new Types.ObjectId(actor.id)),
+                performedByName: importAttribution?.assignedByName || actor.name,
+                actorRole: importAttribution?.isSystem ? 'SYSTEM' : actor.role,
+                isSystem: Boolean(importAttribution?.isSystem),
+                managerId: resolvedImportManagerId || null,
                 type: 'ASSIGNMENT_CHANGED',
                 note: `Enquiry assigned to ${assignedUser?.name || 'Sales Agent'} via ${isRoundRobinAssignment ? 'Round Robin' : 'Bulk Upload Assignment'}`,
                 metadata: {
                   newAssigneeId: assignedToId,
                   newAssigneeName: assignedUser?.name || 'Sales Agent',
-                  assignmentMethod: isRoundRobinAssignment ? 'ROUND_ROBIN' : 'MANUAL'
+                  assignmentSource: importAttribution?.assignmentSource,
+                  assignmentType: importAttribution?.assignmentType,
+                  assignmentMethod: isRoundRobinAssignment ? 'ROUND_ROBIN' : 'BULK_UPLOAD'
                 }
               });
               await act.save(sessionOpt);
+
+              if (importAttribution) {
+                await recordAssignmentHistoryIdempotent({
+                  enquiryId: enquiry._id as Types.ObjectId,
+                  previousAssignedTo: null,
+                  assignedTo: assignedToId,
+                  assignedToName: assignedUser?.name || 'Sales Agent',
+                  assignedToRole: (assignedUser?.role as any) || null,
+                  attribution: importAttribution,
+                  reason: `BULK_UPLOAD:${importDoc.importId}`,
+                  assignedAt: importAssignedAt || new Date(),
+                  idempotencyKey: `import:${importDoc.importId}:${rowNumber}:${enquiry._id.toString()}`,
+                  session,
+                });
+              }
             }
           });
 

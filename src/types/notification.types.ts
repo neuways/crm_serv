@@ -16,7 +16,10 @@ export type NotificationType =
   | 'RETURNING_CUSTOMER_RE_ENQUIRY'
   | 'DUPLICATE_ENQUIRY'
   | 'FOLLOW_UP_REMINDER'
+  | 'FOLLOW_UP_DUE'
   | 'FOLLOW_UP_OVERDUE'
+  | 'CALLBACK_REMINDER'
+  | 'MEETING_DUE'
   | 'TASK_ASSIGNED'
   | 'TASK_DEADLINE_APPROACHING'
   | 'TASK_OVERDUE'
@@ -24,11 +27,16 @@ export type NotificationType =
   | 'SITE_VISIT_REQUESTED'
   | 'SITE_VISIT_APPROVAL_REQUIRED'
   | 'SITE_VISIT_CONFIRMED'
+  | 'SITE_VISIT_DUE'
   | 'SITE_VISIT_COMPLETED'
+  | 'PERSONAL_REMINDER'
+  | 'PERSONAL_REMINDER_DUE'
   | 'DEAL_COMPLETED'
   | 'DEAL_LOST'
+  | 'LEAD_REJECTED'
   | 'SLA_BREACH'
-  | 'MANAGER_ESCALATION';
+  | 'MANAGER_ESCALATION'
+  | 'TEST_NOTIFICATION';
 
 export type NotificationPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
 
@@ -44,6 +52,7 @@ export type NotificationDeliveryStatus =
 export type NotificationEntityType =
   | 'ENQUIRY'
   | 'FOLLOW_UP_TASK'
+  | 'PERSONAL_REMINDER'
   | 'BULK_IMPORT'
   | 'USER'
   | 'SYSTEM';
@@ -95,6 +104,7 @@ export interface CreateNotificationInput {
   entityType?: NotificationEntityType | null;
   entityId?: string | Types.ObjectId | null;
   priority?: NotificationPriority;
+  scheduledAt?: Date | null;
   link?: string | null;
   idempotencyKey?: string | null;
   metadata?: LeadNotificationMetadata | Record<string, unknown>;
@@ -125,6 +135,10 @@ export interface NotificationResponseItem {
   entityId?: string | null;
   priority?: NotificationPriority;
   deliveryStatus?: NotificationDeliveryStatus;
+  scheduledAt?: Date | null;
+  dispatchedAt?: Date | null;
+  fcmAcceptedAt?: Date | null;
+  clickedAt?: Date | null;
   link?: string | null;
   isRead: boolean;
   readAt?: Date | null;
@@ -172,6 +186,7 @@ export interface RegisterDeviceInput {
   platform: DevicePlatform;
   deviceId?: string;
   deviceName?: string;
+  browser?: string | null;
   userAgent?: string | null;
 }
 
@@ -184,8 +199,10 @@ export interface RegisterDeviceResult {
     platform: DevicePlatform;
     deviceId: string | null;
     deviceName: string | null;
+    browser?: string | null;
     isActive: boolean;
     lastSeenAt: Date;
+    lastSuccessfulDeliveryAt?: Date | null;
   };
 }
 
@@ -199,11 +216,15 @@ export interface NotificationPreferenceData {
   leadAssigned: boolean;
   leadReassigned: boolean;
   followUpReminder: boolean;
+  dueTimeReminder: boolean;
+  callbackReminder: boolean;
   taskReminder: boolean;
   taskOverdue: boolean;
   siteVisit: boolean;
+  personalReminder: boolean;
   dealUpdates: boolean;
   slaEscalation: boolean;
+  defaultReminderOffsetMinutes: number;
   updatedAt?: Date;
 }
 

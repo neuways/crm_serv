@@ -15,11 +15,32 @@ export interface MessagingAdapter {
   sendEachForMulticast(message: MulticastMessage): Promise<BatchResponse>;
 }
 
+export type FirebaseCredentialSource =
+  | 'SERVICE_ACCOUNT_JSON'
+  | 'SERVICE_ACCOUNT_PATH'
+  | 'ENV_KEYPAIR'
+  | 'TEST_OVERRIDE'
+  | 'NONE';
+
+export interface FirebaseHealthStatus {
+  configured: boolean;
+  initialized: boolean;
+  messagingReady: boolean;
+  credentialSource: FirebaseCredentialSource;
+  projectId: string | null;
+  webProjectId: string | null;
+  projectMismatch: boolean;
+  configError: string | null;
+}
+
 let firebaseApp: App | null = null;
 let initAttempted = false;
 let warnedMissingConfig = false;
 let testMessagingOverride: MessagingAdapter | null = null;
 let forceUnconfiguredForTests = false;
+let activeCredentialSource: FirebaseCredentialSource = 'NONE';
+let configuredProjectId: string | null = null;
+let lastInitError: string | null = null;
 
 interface RawServiceAccountShape {
   project_id?: string;
@@ -80,12 +101,14 @@ const loadServiceAccountFromEnv = (): ServiceAccount | null => {
         : Buffer.from(trimmed, 'base64').toString('utf-8');
       const parsed = JSON.parse(decoded) as RawServiceAccountShape;
       const account = toServiceAccount(parsed);
-      if (account) return account;
+      if (account) {
+        activeCredentialSource = 'SERVICE_ACCOUNT_JSON';
+        return account;
+      }
+      lastInitError = 'FIREBASE_SERVICE_ACCOUNT_JSON is missing project_id, client_email, or private_key.';
     } catch (err: unknown) {
-      console.error(
-        '[FirebaseAdmin] Invalid FIREBASE_SERVICE_ACCOUNT_JSON format:',
-        sanitizeErrorMessage(err)
-      );
+      lastInitError = `Invalid FIREBASE_SERVICE_ACCOUNT_JSON format: ${sanitizeErrorMessage(err)}`;
+      console.error('[FirebaseAdmin]', lastInitError);
       return null;
     }
   }
@@ -97,8 +120,9 @@ const loadServiceAccountFromEnv = (): ServiceAccount | null => {
         (candidate) => fs.existsSync(candidate) && fs.statSync(candidate).isFile()
       );
       if (!resolvedPath) {
+        lastInitError = 'Configured FIREBASE_SERVICE_ACCOUNT_PATH file was not found.';
         if (env.NODE_ENV !== 'test') {
-          console.warn('[FirebaseAdmin] Configured FIREBASE_SERVICE_ACCOUNT_PATH file was not found.');
+          console.warn(`[FirebaseAdmin] ${lastInitError}`);
         }
         return null;
       }
@@ -108,29 +132,39 @@ const loadServiceAccountFromEnv = (): ServiceAccount | null => {
       ) as RawServiceAccountShape;
       const account = toServiceAccount(parsed);
       if (!account) {
-        console.error(
-          '[FirebaseAdmin] Service account JSON at FIREBASE_SERVICE_ACCOUNT_PATH is missing required fields.'
-        );
+        lastInitError = 'Service account JSON at FIREBASE_SERVICE_ACCOUNT_PATH is missing required fields.';
+        console.error(`[FirebaseAdmin] ${lastInitError}`);
         return null;
       }
+      activeCredentialSource = 'SERVICE_ACCOUNT_PATH';
       return account;
     } catch (err: unknown) {
-      console.error(
-        '[FirebaseAdmin] Failed loading FIREBASE_SERVICE_ACCOUNT_PATH:',
-        sanitizeErrorMessage(err)
-      );
+      lastInitError = `Failed loading FIREBASE_SERVICE_ACCOUNT_PATH: ${sanitizeErrorMessage(err)}`;
+      console.error('[FirebaseAdmin]', lastInitError);
       return null;
     }
   }
 
   if (env.FIREBASE_PROJECT_ID && env.FIREBASE_CLIENT_EMAIL && env.FIREBASE_PRIVATE_KEY) {
-    return toServiceAccount({
+    const account = toServiceAccount({
       projectId: env.FIREBASE_PROJECT_ID,
       clientEmail: env.FIREBASE_CLIENT_EMAIL,
       privateKey: env.FIREBASE_PRIVATE_KEY
     });
+    if (account) {
+      activeCredentialSource = 'ENV_KEYPAIR';
+      return account;
+    }
+    lastInitError = 'FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, or FIREBASE_PRIVATE_KEY is empty after normalization.';
+    return null;
   }
 
+  if (env.FIREBASE_PROJECT_ID || env.FIREBASE_CLIENT_EMAIL || env.FIREBASE_PRIVATE_KEY) {
+    lastInitError =
+      'Incomplete Firebase keypair configuration: FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, and FIREBASE_PRIVATE_KEY must all be provided together.';
+  } else {
+    lastInitError = 'Firebase Admin push credentials are not configured.';
+  }
   return null;
 };
 
@@ -170,13 +204,22 @@ export const ensureFirebaseAdminInitialized = (): App | null => {
       credential: cert(serviceAccount),
       projectId: serviceAccount.projectId
     });
-    console.log('[FirebaseAdmin] Initialized singleton Firebase Admin SDK cleanly.');
+    configuredProjectId = serviceAccount.projectId || null;
+    lastInitError = null;
+    if (
+      env.FIREBASE_WEB_PROJECT_ID &&
+      configuredProjectId &&
+      env.FIREBASE_WEB_PROJECT_ID !== configuredProjectId
+    ) {
+      lastInitError = `Firebase project mismatch: backend uses "${configuredProjectId}" while FIREBASE_WEB_PROJECT_ID is "${env.FIREBASE_WEB_PROJECT_ID}".`;
+      console.error(`[FirebaseAdmin] ${lastInitError}`);
+    } else if (env.NODE_ENV !== 'test') {
+      console.log(`[FirebaseAdmin] Initialized singleton Firebase Admin SDK cleanly for project "${configuredProjectId}".`);
+    }
     return firebaseApp;
   } catch (err: unknown) {
-    console.error(
-      '[FirebaseAdmin] Failed to initialize Firebase Admin SDK:',
-      sanitizeErrorMessage(err)
-    );
+    lastInitError = `Failed to initialize Firebase Admin SDK: ${sanitizeErrorMessage(err)}`;
+    console.error('[FirebaseAdmin]', lastInitError);
     return null;
   }
 };
@@ -220,6 +263,50 @@ export const setFirebaseUnconfiguredForTests = (disabled: boolean): void => {
  * Allows isolated automated tests to inject or reset a mock FCM messaging adapter
  * without mutating production configuration or credentials.
  */
+export const getFirebaseHealthStatus = (): FirebaseHealthStatus => {
+  if (forceUnconfiguredForTests) {
+    return {
+      configured: false,
+      initialized: false,
+      messagingReady: false,
+      credentialSource: 'NONE',
+      projectId: null,
+      webProjectId: env.FIREBASE_WEB_PROJECT_ID || null,
+      projectMismatch: false,
+      configError: 'Firebase disabled for isolated test mode.'
+    };
+  }
+
+  if (testMessagingOverride) {
+    return {
+      configured: true,
+      initialized: true,
+      messagingReady: true,
+      credentialSource: 'TEST_OVERRIDE',
+      projectId: configuredProjectId || env.FIREBASE_PROJECT_ID || 'test-project',
+      webProjectId: env.FIREBASE_WEB_PROJECT_ID || null,
+      projectMismatch: false,
+      configError: null
+    };
+  }
+
+  const app = ensureFirebaseAdminInitialized();
+  const webProjectId = env.FIREBASE_WEB_PROJECT_ID || null;
+  const projectId = configuredProjectId || env.FIREBASE_PROJECT_ID || null;
+  const projectMismatch = Boolean(webProjectId && projectId && webProjectId !== projectId);
+
+  return {
+    configured: Boolean(app),
+    initialized: Boolean(app),
+    messagingReady: Boolean(app) && !projectMismatch,
+    credentialSource: activeCredentialSource,
+    projectId,
+    webProjectId,
+    projectMismatch,
+    configError: lastInitError
+  };
+};
+
 export const setFirebaseMessagingAdapterForTests = (adapter: MessagingAdapter | null): void => {
   testMessagingOverride = adapter;
 };

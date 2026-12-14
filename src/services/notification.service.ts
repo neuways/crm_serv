@@ -142,6 +142,10 @@ export class NotificationService {
       entityId: entityIdStr,
       priority: doc.priority || this.resolveDefaultPriority(doc.type),
       deliveryStatus: (doc.deliveryStatus as NotificationDeliveryStatus) || 'PENDING',
+      scheduledAt: doc.scheduledAt || null,
+      dispatchedAt: doc.dispatchedAt || null,
+      fcmAcceptedAt: doc.fcmAcceptedAt || null,
+      clickedAt: doc.clickedAt || null,
       link: doc.link || null,
       isRead: Boolean(doc.isRead),
       readAt: doc.readAt || null,
@@ -209,6 +213,7 @@ export class NotificationService {
         entityType: input.entityType || (enquiryId ? 'ENQUIRY' : 'SYSTEM'),
         entityId,
         priority: input.priority || this.resolveDefaultPriority(input.type),
+        scheduledAt: input.scheduledAt ?? null,
         link: input.link?.trim() || null,
         isRead: false,
         idempotencyKey: input.idempotencyKey?.trim() || null,
@@ -362,6 +367,60 @@ export class NotificationService {
         success: false,
         statusCode: 500,
         message: 'Failed to mark notification as read'
+      };
+    }
+  }
+
+  /**
+   * Records click-through engagement timestamp and marks notification as read for its owner.
+   */
+  async markAsClicked(notificationId: string, actor: AuthUser): Promise<MarkReadResult> {
+    try {
+      if (!notificationId || !Types.ObjectId.isValid(notificationId)) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: 'Invalid notification ID format'
+        };
+      }
+
+      const notification = await Notification.findById(notificationId);
+      if (!notification) {
+        return {
+          success: false,
+          statusCode: 404,
+          message: 'Notification not found'
+        };
+      }
+
+      if (notification.recipient.toString() !== actor.id) {
+        return {
+          success: false,
+          statusCode: 403,
+          message: 'Access denied: You cannot modify notifications belonging to another employee'
+        };
+      }
+
+      const now = new Date();
+      if (!notification.clickedAt) {
+        notification.clickedAt = now;
+      }
+      if (!notification.isRead) {
+        notification.isRead = true;
+        notification.readAt = now;
+      }
+      await notification.save();
+
+      return {
+        success: true,
+        notification: this.toResponseItem(notification)
+      };
+    } catch (err: any) {
+      console.error('[NotificationService] markAsClicked error:', err?.message || err);
+      return {
+        success: false,
+        statusCode: 500,
+        message: 'Failed to record notification click'
       };
     }
   }

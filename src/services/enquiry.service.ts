@@ -47,7 +47,16 @@ import {
 } from "../utils/user-directory-cache.js";
 import { securityService } from "./security.service.js";
 import { notificationService } from "./notification.service.js";
+import { notificationJobService } from "./notification-job.service.js";
 import { propertyMappingService } from "./property-mapping.service.js";
+import {
+  AssignmentMethodType,
+} from "../models/lead-assignment-history.model.js";
+import {
+  loadEmployeeDirectoryMap,
+  recordAssignmentHistoryIdempotent,
+  resolveAssignmentAttribution,
+} from "./hierarchy-auth.service.js";
 import { computeLeadQualification } from "../utils/qualification-scoring.js";
 import {
   classifyFollowUpBucket,
@@ -2211,6 +2220,7 @@ export class EnquiryService {
 
       let explicitAssigneeDoc: {
         _id?: any;
+        name?: string;
         role?: string;
         managerId?: any;
         isActive?: boolean;
@@ -2222,7 +2232,7 @@ export class EnquiryService {
       ) {
         try {
           explicitAssigneeDoc = await User.findById(assignedToId).select(
-            "role managerId isActive",
+            "name role managerId isActive",
           );
         } catch {
           explicitAssigneeDoc = null;
@@ -2261,7 +2271,27 @@ export class EnquiryService {
         assignedToId === creator.id;
       const shouldLockOnCreate =
         Boolean(assignedToId) && !isSelfHeldSupervisorPool;
-      const createAssignedAt = shouldLockOnCreate ? new Date() : null;
+      const createAssignedAt = assignedToId ? new Date() : null;
+      const createDirectoryMap =
+        assignedToId && mongoose.connection.readyState === 1
+          ? await loadEmployeeDirectoryMap().catch(() => undefined)
+          : undefined;
+      const createAssignMethod: AssignmentMethodType = isRoundRobinAssignment
+        ? "ROUND_ROBIN"
+        : isReEnquiryLead
+          ? "RE_ENQUIRY"
+          : "MANUAL";
+      const createAttribution = assignedToId
+        ? resolveAssignmentAttribution({
+            actor: isRoundRobinAssignment ? null : creator,
+            assigneeId: assignedToId,
+            assigneeManagerId: resolvedCreateManagerId?.toString() || null,
+            previousAssignedTo: null,
+            method: createAssignMethod,
+            trigger: "CREATE",
+            byId: createDirectoryMap,
+          })
+        : null;
 
       const enquiry = new Enquiry({
         name: input.name.trim(),
@@ -2290,15 +2320,23 @@ export class EnquiryService {
         isAssignmentLocked: shouldLockOnCreate,
         assignedBy:
           shouldLockOnCreate &&
+          !createAttribution?.isSystem &&
           creator?.id &&
           Types.ObjectId.isValid(creator.id)
             ? new Types.ObjectId(creator.id)
             : null,
-        assignedAt: createAssignedAt,
+        assignedByName: createAttribution?.assignedByName || undefined,
+        assignedByRole: createAttribution?.assignedByRole || undefined,
+        assignmentSource: createAttribution?.assignmentSource || undefined,
+        assignmentType: createAttribution?.assignmentType || undefined,
+        assignmentMethod: createAttribution?.assignmentMethod || undefined,
+        assignedAt: shouldLockOnCreate ? createAssignedAt : null,
         unassignedReason: assignedToId
           ? undefined
           : unassignedReason || "Assignment pending manual review",
-        managerId: resolvedCreateManagerId,
+        teamLeaderId: createAttribution?.teamLeaderId || null,
+        managerId:
+          resolvedCreateManagerId || createAttribution?.managerId || undefined,
         createdById: creator?.id ? new Types.ObjectId(creator.id) : undefined,
         createdByName: creator?.name || undefined,
         ...(initialFollowUpDate
@@ -2378,24 +2416,53 @@ export class EnquiryService {
         }
       }
 
-      // Record initial audit activity event for round-robin assignment
-      if (assignedToId && mongoose.connection.readyState === 1) {
+      // Record initial audit activity & assignment history event accurately
+      if (assignedToId && createAttribution && mongoose.connection.readyState === 1) {
         try {
-          const assignedAgent =
-            await User.findById(assignedToId).select("name");
+          const assignedAgent = explicitAssigneeDoc?.name
+            ? { name: explicitAssigneeDoc.name, role: explicitAssigneeDoc.role }
+            : await User.findById(assignedToId).select("name role");
+          const assigneeDisplayName = assignedAgent?.name || "Sales Agent";
+          const assignmentNote = isRoundRobinAssignment
+            ? `Enquiry automatically assigned to ${assigneeDisplayName} via Round Robin`
+            : createAttribution.assignmentSource === "SELF"
+              ? `Enquiry self-assigned to ${assigneeDisplayName} on creation`
+              : `Enquiry assigned to ${assigneeDisplayName} by ${createAttribution.assignedByName}`;
           const assignmentActivity = new EnquiryActivity({
             enquiryId: enquiry._id,
-            performedBy: creator?.id ? new Types.ObjectId(creator.id) : null,
-            performedByName: creator?.name || "System",
+            performedBy: createAttribution.assignedBy,
+            performedByName: createAttribution.assignedByName,
+            actorRole: createAttribution.isSystem
+              ? "SYSTEM"
+              : (creator?.role as any) || "SYSTEM",
+            isSystem: createAttribution.isSystem,
+            managerId:
+              resolvedCreateManagerId || createAttribution.managerId || null,
             type: "ASSIGNMENT_CHANGED",
-            note: `Enquiry automatically assigned to ${assignedAgent?.name || "Sales Agent"} via Round Robin`,
+            note: assignmentNote,
             metadata: {
               newAssigneeId: assignedToId,
-              newAssigneeName: assignedAgent?.name || "Sales Agent",
-              assignmentMethod: "ROUND_ROBIN",
+              newAssigneeName: assigneeDisplayName,
+              assignedById: createAttribution.assignedBy?.toString() || null,
+              assignedByName: createAttribution.assignedByName,
+              assignedByRole: createAttribution.assignedByRole,
+              assignmentSource: createAttribution.assignmentSource,
+              assignmentType: createAttribution.assignmentType,
+              assignmentMethod: createAttribution.assignmentMethod,
             },
           });
           await assignmentActivity.save();
+          await recordAssignmentHistoryIdempotent({
+            enquiryId: enquiry._id as Types.ObjectId,
+            previousAssignedTo: null,
+            assignedTo: assignedToId,
+            assignedToName: assigneeDisplayName,
+            assignedToRole: (assignedAgent?.role as UserRole) || null,
+            attribution: createAttribution,
+            reason: isReEnquiryLead ? "RE_ENQUIRY_CREATE" : "INITIAL_CREATE",
+            assignedAt: createAssignedAt || new Date(),
+            idempotencyKey: `initial:${enquiry._id.toString()}`,
+          });
         } catch (actErr) {
           console.error(
             "[EnquiryService] Initial round robin activity log warning:",
@@ -3300,7 +3367,12 @@ export class EnquiryService {
     enquiryId: string,
     assignedToId: string,
     actor?: AuthUser,
-    options?: { reason?: string },
+    options?: {
+      reason?: string;
+      method?: AssignmentMethodType;
+      trigger?: "ASSIGN" | "BULK_ASSIGN";
+      idempotencyKey?: string;
+    },
   ): Promise<AssignEnquiryResult> {
     if (actor?.role === "SALES") {
       return {
@@ -3476,9 +3548,15 @@ export class EnquiryService {
 
       const previousLocked = (enquiry as any).isAssignmentLocked === true;
       const previousAssignedBy = (enquiry as any).assignedBy || null;
+      const previousAssignedByName = (enquiry as any).assignedByName;
+      const previousAssignedByRole = (enquiry as any).assignedByRole;
+      const previousAssignmentSource = (enquiry as any).assignmentSource;
+      const previousAssignmentType = (enquiry as any).assignmentType;
+      const previousAssignmentMethod = (enquiry as any).assignmentMethod;
       const previousAssignedAt = (enquiry as any).assignedAt || null;
       const previousUnassignedReason = enquiry.unassignedReason ?? null;
       const previousManagerId = enquiry.managerId || null;
+      const previousTeamLeaderId = (enquiry as any).teamLeaderId || null;
 
       const assigneeId = assignee._id.toString();
       const isSameAgent = Boolean(
@@ -3508,6 +3586,27 @@ export class EnquiryService {
         assignee._id.toString() === actor.id.toString()
       ) {
         nextManagerId = new Types.ObjectId(actor.id);
+      }
+
+      const assignDirectoryMap =
+        mongoose.connection.readyState === 1
+          ? await loadEmployeeDirectoryMap().catch(() => undefined)
+          : undefined;
+      const resolvedMethod: AssignmentMethodType =
+        options?.method || "MANUAL";
+      const assignTrigger =
+        options?.trigger || (isReassignment ? "REASSIGN" : "ASSIGN");
+      const assignAttribution = resolveAssignmentAttribution({
+        actor: resolvedMethod === "ROUND_ROBIN" ? null : actor,
+        assigneeId,
+        assigneeManagerId: nextManagerId?.toString() || null,
+        previousAssignedTo: previousAssigneeId,
+        method: resolvedMethod,
+        trigger: assignTrigger,
+        byId: assignDirectoryMap,
+      });
+      if (assignAttribution.managerId) {
+        nextManagerId = assignAttribution.managerId;
       }
 
       const hasRealDb =
@@ -3602,8 +3701,14 @@ export class EnquiryService {
               $set: {
                 assignedTo: assignee._id as Types.ObjectId,
                 isAssignmentLocked: true,
-                assignedBy: actorObjectId,
+                assignedBy: assignAttribution.assignedBy ?? actorObjectId,
+                assignedByName: assignAttribution.assignedByName,
+                assignedByRole: assignAttribution.assignedByRole,
+                assignmentSource: assignAttribution.assignmentSource,
+                assignmentType: assignAttribution.assignmentType,
+                assignmentMethod: assignAttribution.assignmentMethod,
                 assignedAt: assignmentTimestamp,
+                teamLeaderId: assignAttribution.teamLeaderId,
                 unassignedReason: null,
                 ...(nextManagerId ? { managerId: nextManagerId } : {}),
               },
@@ -3631,8 +3736,14 @@ export class EnquiryService {
 
         enquiry.assignedTo = assignee._id as Types.ObjectId;
         (enquiry as any).isAssignmentLocked = true;
-        (enquiry as any).assignedBy = actorObjectId;
+        (enquiry as any).assignedBy = assignAttribution.assignedBy ?? actorObjectId;
+        (enquiry as any).assignedByName = assignAttribution.assignedByName;
+        (enquiry as any).assignedByRole = assignAttribution.assignedByRole;
+        (enquiry as any).assignmentSource = assignAttribution.assignmentSource;
+        (enquiry as any).assignmentType = assignAttribution.assignmentType;
+        (enquiry as any).assignmentMethod = assignAttribution.assignmentMethod;
         (enquiry as any).assignedAt = assignmentTimestamp;
+        (enquiry as any).teamLeaderId = assignAttribution.teamLeaderId;
         enquiry.unassignedReason = null;
         if (nextManagerId) {
           enquiry.managerId = nextManagerId;
@@ -3657,9 +3768,11 @@ export class EnquiryService {
 
               const assignmentActivity = new EnquiryActivity({
                 enquiryId: updatedEnquiry._id,
-                performedBy: actor?.id ? new Types.ObjectId(actor.id) : null,
-                performedByName: actor?.name || "System",
-                actorRole: (actor?.role as any) || "SYSTEM",
+                performedBy: assignAttribution.assignedBy ?? (actor?.id ? new Types.ObjectId(actor.id) : null),
+                performedByName: assignAttribution.assignedByName,
+                actorRole: assignAttribution.isSystem ? "SYSTEM" : (actor?.role as any) || "SYSTEM",
+                isSystem: assignAttribution.isSystem,
+                managerId: nextManagerId || null,
                 type: "ASSIGNMENT_CHANGED",
                 note,
                 metadata: {
@@ -3667,10 +3780,29 @@ export class EnquiryService {
                   previousAssigneeName: previousAssigneeName || null,
                   newAssigneeId: assignee._id.toString(),
                   newAssigneeName: assignee.name,
+                  assignmentSource: assignAttribution.assignmentSource,
+                  assignmentType: assignAttribution.assignmentType,
+                  assignmentMethod: assignAttribution.assignmentMethod,
                   reassignmentReason: reassignReason || undefined,
                 },
               });
               await assignmentActivity.save({ session });
+
+              if (!isSameAgent) {
+                await recordAssignmentHistoryIdempotent({
+                  enquiryId: updatedEnquiry._id as Types.ObjectId,
+                  previousAssignedTo: previousAssigneeId,
+                  previousAssignedToName: previousAssigneeName,
+                  assignedTo: assignee._id as Types.ObjectId,
+                  assignedToName: assignee.name,
+                  assignedToRole: assignee.role,
+                  attribution: assignAttribution,
+                  reason: reassignReason || null,
+                  assignedAt: assignmentTimestamp,
+                  idempotencyKey: options?.idempotencyKey,
+                  session,
+                });
+              }
 
               return {
                 success: true,
@@ -3684,9 +3816,11 @@ export class EnquiryService {
               try {
                 const assignmentActivity = new EnquiryActivity({
                   enquiryId: updatedEnquiry._id,
-                  performedBy: actor?.id ? new Types.ObjectId(actor.id) : null,
-                  performedByName: actor?.name || "System",
-                  actorRole: (actor?.role as any) || "SYSTEM",
+                  performedBy: assignAttribution.assignedBy ?? (actor?.id ? new Types.ObjectId(actor.id) : null),
+                  performedByName: assignAttribution.assignedByName,
+                  actorRole: assignAttribution.isSystem ? "SYSTEM" : (actor?.role as any) || "SYSTEM",
+                  isSystem: assignAttribution.isSystem,
+                  managerId: nextManagerId || null,
                   type: "ASSIGNMENT_CHANGED",
                   note,
                   metadata: {
@@ -3694,10 +3828,28 @@ export class EnquiryService {
                     previousAssigneeName: previousAssigneeName || null,
                     newAssigneeId: assignee._id.toString(),
                     newAssigneeName: assignee.name,
+                    assignmentSource: assignAttribution.assignmentSource,
+                    assignmentType: assignAttribution.assignmentType,
+                    assignmentMethod: assignAttribution.assignmentMethod,
                     reassignmentReason: reassignReason || undefined,
                   },
                 });
                 await assignmentActivity.save();
+
+                if (!isSameAgent) {
+                  await recordAssignmentHistoryIdempotent({
+                    enquiryId: updatedEnquiry._id as Types.ObjectId,
+                    previousAssignedTo: previousAssigneeId,
+                    previousAssignedToName: previousAssigneeName,
+                    assignedTo: assignee._id as Types.ObjectId,
+                    assignedToName: assignee.name,
+                    assignedToRole: assignee.role,
+                    attribution: assignAttribution,
+                    reason: reassignReason || null,
+                    assignedAt: assignmentTimestamp,
+                    idempotencyKey: options?.idempotencyKey,
+                  });
+                }
               } catch (actErr) {
                 console.error(
                   "[EnquiryService] Failed to record assignment activity event:",
@@ -3714,8 +3866,14 @@ export class EnquiryService {
                           : null,
                         isAssignmentLocked: previousLocked,
                         assignedBy: previousAssignedBy,
+                        assignedByName: previousAssignedByName,
+                        assignedByRole: previousAssignedByRole,
+                        assignmentSource: previousAssignmentSource,
+                        assignmentType: previousAssignmentType,
+                        assignmentMethod: previousAssignmentMethod,
                         assignedAt: previousAssignedAt,
                         unassignedReason: previousUnassignedReason,
+                        teamLeaderId: previousTeamLeaderId,
                         managerId: previousManagerId,
                       },
                     });
@@ -3725,8 +3883,14 @@ export class EnquiryService {
                       : null;
                     (enquiry as any).isAssignmentLocked = previousLocked;
                     (enquiry as any).assignedBy = previousAssignedBy;
+                    (enquiry as any).assignedByName = previousAssignedByName;
+                    (enquiry as any).assignedByRole = previousAssignedByRole;
+                    (enquiry as any).assignmentSource = previousAssignmentSource;
+                    (enquiry as any).assignmentType = previousAssignmentType;
+                    (enquiry as any).assignmentMethod = previousAssignmentMethod;
                     (enquiry as any).assignedAt = previousAssignedAt;
                     enquiry.unassignedReason = previousUnassignedReason;
+                    (enquiry as any).teamLeaderId = previousTeamLeaderId;
                     enquiry.managerId = previousManagerId;
                     await enquiry.save();
                   }
@@ -3815,6 +3979,12 @@ export class EnquiryService {
                     sanitizeErrorMessage(tErr),
                   );
                 });
+                await notificationJobService
+                  .scheduleJobsForTask({
+                    task: initialTask,
+                    customerName: enquiryDoc.name,
+                  })
+                  .catch(() => {});
 
                 enquiryDoc.nextFollowUpDate = taskDate;
                 enquiryDoc.nextFollowUpTime = initialTime;
@@ -3837,6 +4007,14 @@ export class EnquiryService {
           const isSalesAgent = assignee.role === "SALES";
           // Delegate lead assignment & reassignment notifications to centralized dispatcher
           if (!isSameAgent) {
+            await notificationJobService
+              .onLeadOwnershipChanged({
+                enquiryId: (result.enquiry?._id || enquiryDoc._id).toString(),
+                previousOwnerId: previousAssigneeId || null,
+                newOwnerId: assigneeId,
+                customerName: enquiryDoc.name,
+              })
+              .catch(() => {});
             const assignmentVersion =
               (enquiryDoc as any).__v ??
               (enquiryDoc.updatedAt
@@ -4105,6 +4283,11 @@ export class EnquiryService {
         txResult.statusChanged &&
         txResult.enquiry
       ) {
+        if (newStatus === "CLOSED") {
+          await notificationJobService
+            .cancelJobsForEnquiry(enquiry._id.toString(), "LEAD_CLOSED")
+            .catch(() => {});
+        }
         const statusVersion =
           (enquiry as any).__v ??
           (enquiry.updatedAt
@@ -4330,6 +4513,9 @@ export class EnquiryService {
               );
             }
           }
+          await notificationJobService
+            .cancelJobsForEnquiry(enquiry._id.toString(), `ENQUIRY_REJECTED_${reason}`)
+            .catch(() => {});
 
           enquiry.nextFollowUpDate = undefined;
           enquiry.nextFollowUpTime = undefined;
@@ -6686,6 +6872,19 @@ export class EnquiryService {
         })
         .catch(() => {});
     }
+
+    const taskIdStr = task._id ? task._id.toString() : null;
+    if (taskIdStr) {
+      if (task.status === "COMPLETED" || task.status === "CANCELLED") {
+        await notificationJobService
+          .cancelJobsForTask(taskIdStr, `TASK_${task.status}`)
+          .catch(() => {});
+      } else if (["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(task.status)) {
+        await notificationJobService
+          .rescheduleJobsForTask({ task })
+          .catch(() => {});
+      }
+    }
   }
 
   private async applyFollowUpCompletionAndNextSchedule(params: {
@@ -6793,6 +6992,12 @@ export class EnquiryService {
             outcome,
           });
           await futureScheduledTask.save();
+          await notificationJobService
+            .scheduleJobsForTask({
+              task: futureScheduledTask,
+              customerName: enquiry.name,
+            })
+            .catch(() => {});
           completedOrTargetTask = futureScheduledTask;
         }
       }
@@ -6851,6 +7056,14 @@ export class EnquiryService {
         nextFollowUpTime: hasValidNextDate ? trimmedNextTime : undefined,
       });
       await completedOrTargetTask.save();
+      if (effectiveTaskStatus !== "COMPLETED" && effectiveTaskStatus !== "CANCELLED") {
+        await notificationJobService
+          .scheduleJobsForTask({
+            task: completedOrTargetTask,
+            customerName: enquiry.name,
+          })
+          .catch(() => {});
+      }
     }
 
     if (hasValidNextDate && parsedNextDate) {
@@ -6871,6 +7084,12 @@ export class EnquiryService {
             : outcome,
       });
       await futureScheduledTask.save();
+      await notificationJobService
+        .scheduleJobsForTask({
+          task: futureScheduledTask,
+          customerName: enquiry.name,
+        })
+        .catch(() => {});
 
       enquiry.nextFollowUpDate = parsedNextDate;
       enquiry.nextFollowUpTime = trimmedNextTime;
@@ -7088,6 +7307,12 @@ export class EnquiryService {
         outcome,
       });
       await followUp.save();
+      await notificationJobService
+        .scheduleJobsForTask({
+          task: followUp,
+          customerName: enquiry.name,
+        })
+        .catch(() => {});
       await this.syncEnquiryNextFollowUp(enquiry);
     } else {
       const syncResult = await this.applyFollowUpCompletionAndNextSchedule({
@@ -7508,6 +7733,15 @@ export class EnquiryService {
     }
 
     await task.save();
+    if (newStatus === "COMPLETED" || newStatus === "CANCELLED") {
+      await notificationJobService
+        .cancelJobsForTask(task._id.toString(), `TASK_${newStatus}`)
+        .catch(() => {});
+    } else if (newStatus === "RESCHEDULED") {
+      await notificationJobService
+        .rescheduleJobsForTask({ task, customerName: enquiry.name })
+        .catch(() => {});
+    }
 
     await this.syncEnquiryNextFollowUp(enquiry);
     if (typeof (enquiry as any).save === "function") {
@@ -7947,6 +8181,16 @@ export class EnquiryService {
       this.doesEnquiryActivityMatchPeriod(enq, rangeStart, rangeEnd) ||
       this.isDateInRange(enq.journeyProgressUpdatedAt, rangeStart, rangeEnd)
     );
+  }
+
+  async countCreatedLeads(agentId: string, period: DashboardDatePeriod) {
+    const { rangeStart, rangeEnd } = resolveCrmCalendarPeriodBounds(period, {
+      timeZone: getBusinessTimezone(),
+    });
+    return Enquiry.countDocuments({
+      createdById: new Types.ObjectId(agentId),
+      createdAt: { $gte: rangeStart, $lte: rangeEnd },
+    });
   }
 
   /**
@@ -12592,9 +12836,40 @@ export class EnquiryService {
         return emptyResult;
       }
 
+      const activeQualificationPeriod = normalizeDashboardDatePeriod(
+        query?.period,
+      );
+      const qualificationPeriodBounds = activeQualificationPeriod
+        ? resolveCrmCalendarPeriodBounds(activeQualificationPeriod, {
+            referenceNow: now,
+            timeZone,
+          })
+        : null;
+
+      // Restrict database results to candidate dates. Keep the exact stage-specific
+      // fallback and permission checks below, including deal confirmation priority.
+      const candidateDates =
+        qualificationPeriodBounds?.rangeStart &&
+        qualificationPeriodBounds.rangeEnd
+          ? [
+              "createdAt",
+              "updatedAt",
+              "lastFollowUpAt",
+              "journeyProgressUpdatedAt",
+              "dealDone.confirmedAt",
+            ].map((field) => ({
+              [field]: {
+                $gte: qualificationPeriodBounds.rangeStart,
+                $lte: qualificationPeriodBounds.rangeEnd,
+              },
+            }))
+          : null;
       // Fetch active leads + confirmed Deal Done leads (excluding closed/rejected/lost/junk/DNC)
       let enqQuery: any = Enquiry.find({
         ...enquiryFilter,
+        ...(candidateDates
+          ? { $and: [...(enquiryFilter.$and || []), { $or: candidateDates }] }
+          : {}),
         status: "ACTIVE",
         isActive: { $ne: false },
       });
@@ -12607,16 +12882,6 @@ export class EnquiryService {
         enqQuery = enqQuery.lean();
       }
       const rawEnquiries: any[] = (await enqQuery) || [];
-
-      const activeQualificationPeriod = normalizeDashboardDatePeriod(
-        query?.period,
-      );
-      const qualificationPeriodBounds = activeQualificationPeriod
-        ? resolveCrmCalendarPeriodBounds(activeQualificationPeriod, {
-            referenceNow: now,
-            timeZone,
-          })
-        : null;
 
       const CLOSED_OUTCOMES = new Set([
         "NOT_INTERESTED",
@@ -13341,6 +13606,7 @@ export class EnquiryService {
     }
 
     const textFields = [
+      "source",
       "projectName",
       "requirement",
       "preferredLocation",
@@ -13363,6 +13629,7 @@ export class EnquiryService {
       };
     }
 
+    const changedFields: string[] = [];
     if (input.budgetMin !== undefined || input.budgetMax !== undefined) {
       const min =
         input.budgetMin === undefined ? enquiry.budgetMin : input.budgetMin;
@@ -13386,12 +13653,24 @@ export class EnquiryService {
           message: "Minimum budget cannot exceed maximum budget.",
         };
       }
-      if (input.budgetMin !== undefined) enquiry.budgetMin = min ?? undefined;
-      if (input.budgetMax !== undefined) enquiry.budgetMax = max ?? undefined;
+      if (input.budgetMin !== undefined) {
+        const nextMin = min ?? undefined;
+        if (nextMin !== enquiry.budgetMin) changedFields.push("budgetMin");
+        enquiry.budgetMin = nextMin;
+      }
+      if (input.budgetMax !== undefined) {
+        const nextMax = max ?? undefined;
+        if (nextMax !== enquiry.budgetMax) changedFields.push("budgetMax");
+        enquiry.budgetMax = nextMax;
+      }
     }
     for (const key of textFields) {
       const value = input[key];
-      if (value !== undefined) enquiry[key] = value?.trim() || undefined;
+      if (value !== undefined) {
+        const nextVal = value?.trim() || undefined;
+        if (nextVal !== enquiry[key]) changedFields.push(key);
+        enquiry[key] = nextVal;
+      }
     }
 
     if (input.remark !== undefined) {
@@ -13404,10 +13683,35 @@ export class EnquiryService {
           message: "Remark cannot exceed 2000 characters",
         };
       }
-      enquiry.remark = trimmedRemark ? trimmedRemark : undefined;
+      const nextRemark = trimmedRemark ? trimmedRemark : undefined;
+      if (nextRemark !== enquiry.remark) changedFields.push("remark");
+      enquiry.remark = nextRemark;
     }
 
     await enquiry.save();
+    if (changedFields.length > 0 && Types.ObjectId.isValid(actor.id)) {
+      try {
+        const updateActivity = new EnquiryActivity({
+          enquiryId: enquiry._id,
+          performedBy: new Types.ObjectId(actor.id),
+          performedByName: actor.name || actor.role,
+          actorRole: actor.role as any,
+          isSystem: false,
+          managerId: enquiry.managerId || null,
+          type: "LEAD_UPDATED",
+          note: `Updated lead fields: ${changedFields.join(", ")}`,
+          metadata: {
+            updatedFields: changedFields,
+            leadSourceEdited: changedFields.includes("source"),
+          },
+        });
+        if (typeof updateActivity.save === "function") {
+          await updateActivity.save();
+        }
+      } catch {
+        // Non-blocking in isolated unit mocks without EnquiryActivity hooks
+      }
+    }
     if (
       enquiry.assignedTo &&
       typeof (enquiry as any).populate === "function" &&
@@ -19444,6 +19748,14 @@ export class EnquiryService {
           (PropertyMapping as any)._isMocked);
 
       let reassignedCount = 0;
+      const removalDirectoryMap = hasRealDb
+        ? await loadEmployeeDirectoryMap().catch(() => undefined)
+        : undefined;
+      const targetUserRole: UserRole =
+        targetMode === "SALES_AGENT"
+          ? "SALES"
+          : (removalDirectoryMap?.get(targetOwnerObjId.toString())?.role ||
+            (actor.role === "ADMIN" ? "ADMIN" : actor.role));
 
       await withOptionalTransaction(async (session) => {
         const sessionOpt = session ? { session } : undefined;
@@ -19460,10 +19772,31 @@ export class EnquiryService {
           )
             continue;
 
+          const transferTimestamp = new Date();
+          const transferAttr = resolveAssignmentAttribution({
+            actor,
+            assigneeId: targetOwnerObjId.toString(),
+            assigneeManagerId: targetManagerObjId?.toString() || null,
+            previousAssignedTo: agentIdStr,
+            method: "TRANSFER",
+            trigger: "TEAM_REMOVAL",
+            byId: removalDirectoryMap,
+          });
+
           leadDoc.assignedTo = targetOwnerObjId;
+          leadDoc.assignedBy = transferAttr.assignedBy;
+          leadDoc.assignedByName = transferAttr.assignedByName;
+          leadDoc.assignedByRole = transferAttr.assignedByRole;
+          leadDoc.assignmentSource = transferAttr.assignmentSource;
+          leadDoc.assignmentType = transferAttr.assignmentType;
+          leadDoc.assignmentMethod = transferAttr.assignmentMethod;
+          leadDoc.assignedAt = transferTimestamp;
+          leadDoc.teamLeaderId = transferAttr.teamLeaderId;
           leadDoc.unassignedReason = null;
           if (targetManagerObjId) {
             leadDoc.managerId = targetManagerObjId;
+          } else if (transferAttr.managerId) {
+            leadDoc.managerId = transferAttr.managerId;
           }
           if (typeof leadDoc.save === "function") {
             await leadDoc.save(sessionOpt);
@@ -19480,6 +19813,9 @@ export class EnquiryService {
               ? new Types.ObjectId(actorIdStr)
               : null,
             performedByName: actor.name || "System",
+            actorRole: (actor.role as any) || "SYSTEM",
+            isSystem: false,
+            managerId: targetManagerObjId || transferAttr.managerId || null,
             type: "ASSIGNMENT_CHANGED",
             note,
             metadata: {
@@ -19487,6 +19823,9 @@ export class EnquiryService {
               previousAssigneeName: agent.name,
               newAssigneeId: targetOwnerObjId.toString(),
               newAssigneeName: targetDisplayName,
+              assignmentSource: transferAttr.assignmentSource,
+              assignmentType: transferAttr.assignmentType,
+              assignmentMethod: transferAttr.assignmentMethod,
               trigger: "TEAM_MEMBER_REMOVED",
               reason: reasonText || undefined,
             },
@@ -19494,6 +19833,19 @@ export class EnquiryService {
           if (typeof activity.save === "function") {
             await activity.save(sessionOpt);
           }
+
+          await recordAssignmentHistoryIdempotent({
+            enquiryId: leadDoc._id,
+            previousAssignedTo: agentIdStr,
+            previousAssignedToName: agent.name,
+            assignedTo: targetOwnerObjId,
+            assignedToName: targetDisplayName,
+            assignedToRole: targetUserRole,
+            attribution: transferAttr,
+            reason: reasonText || "TEAM_MEMBER_REMOVED",
+            assignedAt: transferTimestamp,
+            session,
+          });
           reassignedCount++;
         }
 
@@ -20214,6 +20566,13 @@ export class EnquiryService {
           enqId,
           assignedAgentId,
           actor,
+          {
+            method:
+              config.method === "ROUND_ROBIN" || !config.assignedToId
+                ? "ROUND_ROBIN"
+                : "BULK_ASSIGN",
+            trigger: "BULK_ASSIGN",
+          },
         );
         if (assignRes.success) {
           assignedCount++;
@@ -20961,7 +21320,12 @@ export class EnquiryService {
         enquiryId,
         status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
       });
-      if (!Array.isArray(activeTasks)) return;
+      if (!Array.isArray(activeTasks)) {
+        await notificationJobService
+          .cancelJobsForEnquiry(enquiryId.toString(), cancellationReason)
+          .catch(() => {});
+        return;
+      }
       for (const task of activeTasks) {
         if (
           task &&
@@ -20978,6 +21342,9 @@ export class EnquiryService {
           await this.saveTaskRecord(task);
         }
       }
+      await notificationJobService
+        .cancelJobsForEnquiry(enquiryId.toString(), cancellationReason)
+        .catch(() => {});
     } catch (taskErr) {
       console.warn(
         "[EnquiryService] cancelRemainingActiveTasks warning:",
@@ -21167,6 +21534,12 @@ export class EnquiryService {
         outcome,
       });
       await scheduledTask.save();
+      await notificationJobService
+        .scheduleJobsForTask({
+          task: scheduledTask,
+          customerName: enquiry.name,
+        })
+        .catch(() => {});
     }
 
     const timeZone = getBusinessTimezone();

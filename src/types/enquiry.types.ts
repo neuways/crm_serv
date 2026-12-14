@@ -443,6 +443,7 @@ export interface UpdateEnquiryInput {
   projectName?: string | null;
   requirement?: string | null;
   preferredLocation?: string | null;
+  source?: string | null;
   preferredContactTiming?: string | null;
   budgetMin?: number | null;
   budgetMax?: number | null;

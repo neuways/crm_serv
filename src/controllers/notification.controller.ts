@@ -4,12 +4,16 @@ import { isDatabaseError } from '../config/db.js';
 import { NOTIFICATION_TYPES } from '../models/notification.model.js';
 import { fcmDispatchService } from '../services/fcm-dispatch.service.js';
 import { notificationService } from '../services/notification.service.js';
+import { notificationJobService } from '../services/notification-job.service.js';
+import { notificationSchedulerService } from '../services/notification-scheduler.service.js';
+import { getFirebaseHealthStatus } from '../config/firebase.js';
 import { AuthUser } from '../types/auth.types.js';
 import { NotificationEntityType, NotificationType } from '../types/notification.types.js';
 
 const ENTITY_TYPES: readonly NotificationEntityType[] = [
   'ENQUIRY',
   'FOLLOW_UP_TASK',
+  'PERSONAL_REMINDER',
   'BULK_IMPORT',
   'USER',
   'SYSTEM'
@@ -32,7 +36,8 @@ const registerDeviceSchema = z.object({
   token: z.string().trim().min(10, 'A valid FCM registration token is required.').max(4096),
   platform: z.enum(['web', 'android', 'ios']).default('web'),
   deviceId: z.string().trim().min(1).max(255).optional(),
-  deviceName: z.string().trim().min(1).max(255).optional()
+  deviceName: z.string().trim().min(1).max(255).optional(),
+  browser: z.string().trim().min(1).max(120).optional()
 });
 
 const unregisterDeviceSchema = z
@@ -50,15 +55,30 @@ const updatePreferencesSchema = z
     leadAssigned: z.boolean().optional(),
     leadReassigned: z.boolean().optional(),
     followUpReminder: z.boolean().optional(),
+    dueTimeReminder: z.boolean().optional(),
+    callbackReminder: z.boolean().optional(),
     taskReminder: z.boolean().optional(),
     taskOverdue: z.boolean().optional(),
     siteVisit: z.boolean().optional(),
+    personalReminder: z.boolean().optional(),
     dealUpdates: z.boolean().optional(),
-    slaEscalation: z.boolean().optional()
+    slaEscalation: z.boolean().optional(),
+    defaultReminderOffsetMinutes: z.coerce
+      .number()
+      .refine((v) => [0, 5, 10, 15, 30, 60, 1440].includes(v), {
+        message: 'defaultReminderOffsetMinutes must be 0, 5, 10, 15, 30, 60, or 1440'
+      })
+      .optional()
   })
-  .refine((val) => Object.values(val).some((entry) => typeof entry === 'boolean'), {
-    message: 'At least one boolean notification preference field is required.'
-  });
+  .refine(
+    (val) =>
+      Object.values(val).some(
+        (entry) => typeof entry === 'boolean' || typeof entry === 'number'
+      ),
+    {
+      message: 'At least one valid notification preference field is required.'
+    }
+  );
 
 function getErrorLabel(statusCode?: number): string {
   switch (statusCode) {
@@ -412,6 +432,214 @@ export class NotificationController {
         success: false,
         error: 'Internal Server Error',
         message: 'Failed to update notification preferences.'
+      });
+    }
+  }
+
+  /**
+   * GET /api/v1/notifications/devices
+   * Returns safe summaries of active/inactive push devices for the authenticated user (no raw tokens).
+   */
+  async listDevices(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      const result = await fcmDispatchService.getUserDevices(actor.id);
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: getErrorLabel(result.statusCode),
+          message: result.message || 'Failed to retrieve registered devices.'
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        data: {
+          devices: result.devices,
+          firebaseConfigured: getFirebaseHealthStatus().messagingReady
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] listDevices error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to retrieve registered devices.'
+      });
+    }
+  }
+
+  /**
+   * PATCH /api/v1/notifications/:id/clicked
+   * Records click-through engagement timestamp strictly for the notification recipient.
+   */
+  async markClicked(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      const result = await notificationService.markAsClicked(req.params.id, actor);
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: getErrorLabel(result.statusCode),
+          message: result.message || 'Failed to record notification click.'
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        data: {
+          notification: result.notification
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] markClicked error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to record notification click.'
+      });
+    }
+  }
+
+  /**
+   * POST /api/v1/notifications/test-push
+   * Sends a real push notification strictly to the authenticated user's own active devices.
+   */
+  async sendTestPush(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      const firebaseHealth = getFirebaseHealthStatus();
+      if (!firebaseHealth.messagingReady) {
+        return res.status(503).json({
+          success: false,
+          error: 'ServiceUnavailable',
+          message:
+            firebaseHealth.configError ||
+            'Firebase Cloud Messaging is not configured cleanly on the server.'
+        });
+      }
+
+      const deviceSummary = await fcmDispatchService.getUserDevices(actor.id);
+      const activeCount = deviceSummary.devices.filter((d) => d.isActive).length;
+      if (activeCount === 0) {
+        return res.status(400).json({
+          success: false,
+          error: 'BadRequest',
+          message: 'No active push device is registered for your account on this browser/device.'
+        });
+      }
+
+      const notif = await notificationService.createNotification({
+        recipient: actor.id,
+        sender: actor.id,
+        senderName: actor.name || 'System',
+        type: 'TEST_NOTIFICATION',
+        title: 'Neuways CRM Test Push',
+        message: 'Push notifications are connected and working cleanly on your device.',
+        entityType: 'SYSTEM',
+        priority: 'HIGH',
+        link: '/notifications',
+        scheduledAt: new Date(),
+        metadata: {
+          isTestPush: true,
+          requestedBy: actor.id,
+          triggeredAt: new Date().toISOString()
+        }
+      });
+
+      if (!notif) {
+        return res.status(500).json({
+          success: false,
+          error: 'NotificationError',
+          message: 'Failed to create test notification record.'
+        });
+      }
+
+      const deliveryStatus = await fcmDispatchService.dispatchNotificationById(
+        notif._id.toString()
+      );
+
+      return res.status(200).json({
+        success: deliveryStatus === 'SENT' || deliveryStatus === 'PARTIAL',
+        message:
+          deliveryStatus === 'SENT'
+            ? 'Test push notification dispatched to your registered device(s).'
+            : deliveryStatus === 'PARTIAL'
+              ? 'Test push partially delivered to some active devices.'
+              : `Test notification logged (${deliveryStatus}). Check device token or browser permission.`,
+        data: {
+          notificationId: notif._id.toString(),
+          deliveryStatus,
+          activeDevicesCount: activeCount
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] sendTestPush error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to dispatch test push notification.'
+      });
+    }
+  }
+
+  /**
+   * POST /api/v1/notifications/test-reminder
+   * Schedules a durable ScheduledNotificationJob 60 seconds from now to verify the background scheduler end-to-end.
+   */
+  async scheduleTestReminder(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      const job = await notificationJobService.scheduleOneMinuteTestReminder(actor.id);
+      if (!job) {
+        return res.status(503).json({
+          success: false,
+          error: 'ServiceUnavailable',
+          message: 'Could not schedule 1-minute test reminder job.'
+        });
+      }
+      return res.status(201).json({
+        success: true,
+        message: '1-minute durable test reminder scheduled cleanly.',
+        data: {
+          jobId: job._id.toString(),
+          scheduledAt: job.scheduledAt
+        }
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] scheduleTestReminder error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to schedule 1-minute test reminder.'
+      });
+    }
+  }
+
+  /**
+   * GET /api/v1/notifications/diagnostics
+   * Admin-only scheduler heartbeat, queue backlog, and Firebase health telemetry.
+   */
+  async getDiagnostics(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      if (actor.role !== 'ADMIN') {
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'Admin privileges required for push scheduler diagnostics.'
+        });
+      }
+
+      const diagnostics = await notificationSchedulerService.getDiagnostics();
+      return res.status(200).json({
+        success: true,
+        data: diagnostics
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] getDiagnostics error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to retrieve notification diagnostics.'
       });
     }
   }

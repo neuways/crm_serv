@@ -2,14 +2,17 @@ import mongoose from 'mongoose';
 import { FollowUpTask } from '../models/follow-up-task.model.js';
 import { Enquiry } from '../models/enquiry.model.js';
 import { Notification } from '../models/notification.model.js';
+import { ScheduledNotificationJob } from '../models/scheduled-notification-job.model.js';
 import { User } from '../models/user.model.js';
 import { env } from '../config/env.js';
+import { getFirebaseHealthStatus } from '../config/firebase.js';
 import { sanitizeErrorMessage } from '../config/db.js';
+import { buildLeadDetailRoute } from '../utils/notification-routes.js';
 import { notificationService } from './notification.service.js';
 import { fcmDispatchService } from './fcm-dispatch.service.js';
+import { notificationJobService } from './notification-job.service.js';
 
-const SCHEDULER_INTERVAL_MS = 60_000;
-const UPCOMING_REMINDER_WINDOW_MS = 30 * 60_000; // Next 30 minutes
+const DEFAULT_SCHEDULER_INTERVAL_MS = 20_000;
 const OVERDUE_GRACE_MS = 15 * 60_000; // Trigger overdue after 15m past due
 const SLA_ESCALATION_AGE_MS = 24 * 60 * 60_000; // 24 hours unattended escalation
 
@@ -23,9 +26,31 @@ interface ActiveTaskCandidate {
   status: string;
 }
 
+export interface SchedulerCycleSummary {
+  jobsClaimed: number;
+  jobsSent: number;
+  jobsSkipped: number;
+  jobsRetried: number;
+  jobsFailed: number;
+  recoveredLocks: number;
+  remindersDispatched: number;
+  overdueDispatched: number;
+  escalationsDispatched: number;
+  retriesProcessed: number;
+}
+
 export class NotificationSchedulerService {
   private timer: ReturnType<typeof setInterval> | null = null;
   private isTickRunning = false;
+  private lastHeartbeatAt: Date | null = null;
+  private lastCycleDurationMs = 0;
+  private cyclesCompleted = 0;
+  private lastCycleError: string | null = null;
+  private lastCycleSummary: SchedulerCycleSummary | null = null;
+
+  getPollIntervalMs(): number {
+    return env.SCHEDULER_POLL_INTERVAL_MS || DEFAULT_SCHEDULER_INTERVAL_MS;
+  }
 
   start(): void {
     const explicitlyDisabled = env.NOTIFICATION_SCHEDULER_ENABLED === 'false';
@@ -36,15 +61,28 @@ export class NotificationSchedulerService {
       return;
     }
 
+    const intervalMs = this.getPollIntervalMs();
     this.timer = setInterval(() => {
       void this.runCycle();
-    }, SCHEDULER_INTERVAL_MS);
+    }, intervalMs);
 
     if (typeof this.timer.unref === 'function') {
       this.timer.unref();
     }
 
-    console.log('[NotificationScheduler] Background reminder/overdue/retry scheduler active (60s interval).');
+    // Perform an initial non-blocking catch-up sweep shortly after boot
+    const bootTimer = setTimeout(() => {
+      void this.runCycle();
+    }, 3_000);
+    if (typeof bootTimer.unref === 'function') {
+      bootTimer.unref();
+    }
+
+    console.log(
+      `[NotificationScheduler] Durable reminder/overdue/retry scheduler active (${Math.round(
+        intervalMs / 1000
+      )}s interval).`
+    );
   }
 
   stop(): void {
@@ -56,17 +94,18 @@ export class NotificationSchedulerService {
   }
 
   /**
-   * Executes one bounded reminder, overdue/SLA scan, and failed-push retry sweep.
-   * Safe for concurrent multi-instance servers thanks to deterministic idempotencyKeys.
+   * Executes one bounded due-job claim pass, overdue/SLA escalation reconciliation, and retry sweep.
+   * Safe for concurrent multi-instance servers thanks to atomic findOneAndUpdate locks & idempotencyKeys.
    */
-  async runCycle(referenceNow: Date = new Date()): Promise<{
-    remindersDispatched: number;
-    overdueDispatched: number;
-    escalationsDispatched: number;
-    retriesProcessed: number;
-  }> {
+  async runCycle(referenceNow: Date = new Date()): Promise<SchedulerCycleSummary> {
     if (this.isTickRunning) {
       return {
+        jobsClaimed: 0,
+        jobsSent: 0,
+        jobsSkipped: 0,
+        jobsRetried: 0,
+        jobsFailed: 0,
+        recoveredLocks: 0,
         remindersDispatched: 0,
         overdueDispatched: 0,
         escalationsDispatched: 0,
@@ -79,6 +118,12 @@ export class NotificationSchedulerService {
       Boolean((mongoose.connection as { db?: unknown }).db);
     if (!isConnected) {
       return {
+        jobsClaimed: 0,
+        jobsSent: 0,
+        jobsSkipped: 0,
+        jobsRetried: 0,
+        jobsFailed: 0,
+        recoveredLocks: 0,
         remindersDispatched: 0,
         overdueDispatched: 0,
         escalationsDispatched: 0,
@@ -87,22 +132,49 @@ export class NotificationSchedulerService {
     }
 
     this.isTickRunning = true;
+    const startedMs = Date.now();
     try {
-      const [remindersDispatched, overdueStats, retriesProcessed] = await Promise.all([
-        this.scanUpcomingReminders(referenceNow),
+      const [jobStats, overdueStats, retriesProcessed] = await Promise.all([
+        notificationJobService.processDueJobs({
+          now: referenceNow,
+          batchSize: env.SCHEDULER_BATCH_SIZE || 50
+        }),
         this.scanOverdueAndSlaEscalations(referenceNow),
         this.retryDueFailedNotifications(referenceNow)
       ]);
 
-      return {
-        remindersDispatched,
+      const summary: SchedulerCycleSummary = {
+        jobsClaimed: jobStats.claimed,
+        jobsSent: jobStats.sent,
+        jobsSkipped: jobStats.skipped,
+        jobsRetried: jobStats.retried,
+        jobsFailed: jobStats.failed,
+        recoveredLocks: jobStats.recoveredLocks,
+        remindersDispatched: jobStats.sent,
         overdueDispatched: overdueStats.overdueDispatched,
         escalationsDispatched: overdueStats.escalationsDispatched,
         retriesProcessed
       };
+
+      this.lastHeartbeatAt = new Date();
+      this.lastCycleDurationMs = Date.now() - startedMs;
+      this.cyclesCompleted += 1;
+      this.lastCycleError = null;
+      this.lastCycleSummary = summary;
+
+      return summary;
     } catch (err: unknown) {
-      console.warn('[NotificationScheduler] Cycle warning:', sanitizeErrorMessage(err));
+      this.lastHeartbeatAt = new Date();
+      this.lastCycleDurationMs = Date.now() - startedMs;
+      this.lastCycleError = sanitizeErrorMessage(err);
+      console.warn('[NotificationScheduler] Cycle warning:', this.lastCycleError);
       return {
+        jobsClaimed: 0,
+        jobsSent: 0,
+        jobsSkipped: 0,
+        jobsRetried: 0,
+        jobsFailed: 0,
+        recoveredLocks: 0,
         remindersDispatched: 0,
         overdueDispatched: 0,
         escalationsDispatched: 0,
@@ -113,59 +185,23 @@ export class NotificationSchedulerService {
     }
   }
 
-  private async scanUpcomingReminders(now: Date): Promise<number> {
-    const windowEnd = new Date(now.getTime() + UPCOMING_REMINDER_WINDOW_MS);
-    const dueTasks = (await FollowUpTask.find({
-      status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
-      followUpDate: { $gte: now, $lte: windowEnd }
-    })
-      .select('_id enquiryId assignedTo purpose followUpDate followUpTime status')
-      .limit(100)
-      .lean()) as unknown as ActiveTaskCandidate[];
-
-    if (!dueTasks || dueTasks.length === 0) return 0;
-
-    const enquiryIds = Array.from(new Set(dueTasks.map((t) => t.enquiryId.toString()))).map(
-      (id) => new mongoose.Types.ObjectId(id)
-    );
-    const activeEnquiries = await Enquiry.find({
-      _id: { $in: enquiryIds },
-      status: 'ACTIVE',
-      isDoNotContact: { $ne: true }
-    })
-      .select('_id name projectName currentStage assignedTo')
-      .lean();
-    const enqMap = new Map(activeEnquiries.map((e) => [e._id.toString(), e]));
-
-    let dispatched = 0;
-    const slotKey = now.toISOString().slice(0, 13); // hourly bucket prevents repeat floods
-
-    for (const task of dueTasks) {
-      const enq = enqMap.get(task.enquiryId.toString());
-      if (!enq) continue;
-
-      const targetUserId = task.assignedTo?.toString() || enq.assignedTo?.toString();
-      if (!targetUserId) continue;
-
-      const isSiteOrMeeting = task.purpose === 'MEETING' || task.purpose === 'SITE_VISIT';
-      await notificationService.createNotification({
-        recipient: targetUserId,
-        type: isSiteOrMeeting ? 'FOLLOW_UP_REMINDER' : 'TASK_DEADLINE_APPROACHING',
-        title: isSiteOrMeeting ? 'Upcoming Follow-up Reminder' : 'Task Deadline Approaching',
-        message: `Reminder: ${task.purpose || 'Follow-up'} with "${enq.name}" is scheduled shortly${task.followUpTime ? ` (${task.followUpTime})` : ''}.`,
-        relatedEnquiryId: enq._id,
-        relatedCustomerName: enq.name,
-        relatedStage: enq.currentStage || 'FOLLOW_UP',
-        entityType: 'FOLLOW_UP_TASK',
-        entityId: task._id,
-        priority: 'HIGH',
-        link: `/sales/leads/${enq._id.toString()}/workflow`,
-        idempotencyKey: `upcoming_${task._id.toString()}_${targetUserId}_${slotKey}`
-      });
-      dispatched += 1;
-    }
-
-    return dispatched;
+  async getDiagnostics(): Promise<Record<string, unknown>> {
+    const [queueStats, firebaseHealth] = await Promise.all([
+      notificationJobService.getJobQueueStats(),
+      Promise.resolve(getFirebaseHealthStatus())
+    ]);
+    return {
+      schedulerRunning: Boolean(this.timer),
+      pollIntervalMs: this.getPollIntervalMs(),
+      lastHeartbeatAt: this.lastHeartbeatAt,
+      lastCycleDurationMs: this.lastCycleDurationMs,
+      cyclesCompleted: this.cyclesCompleted,
+      lastCycleError: this.lastCycleError,
+      lastCycleSummary: this.lastCycleSummary,
+      queueStats,
+      dispatchMetrics: fcmDispatchService.getMetrics(),
+      firebase: firebaseHealth
+    };
   }
 
   private async scanOverdueAndSlaEscalations(
@@ -190,15 +226,44 @@ export class NotificationSchedulerService {
     const enquiryIds = Array.from(new Set(overdueTasks.map((t) => t.enquiryId.toString()))).map(
       (id) => new mongoose.Types.ObjectId(id)
     );
-    const activeEnquiries = await Enquiry.find({
-      _id: { $in: enquiryIds },
-      status: 'ACTIVE',
-      isDoNotContact: { $ne: true },
-      'dealDone.isConfirmed': { $ne: true }
-    })
-      .select('_id name projectName currentStage assignedTo managerId')
-      .lean();
+    const ownerIds = Array.from(
+      new Set(overdueTasks.map((t) => t.assignedTo?.toString()).filter(Boolean))
+    ).map((id) => new mongoose.Types.ObjectId(id));
+
+    const hasJobModel =
+      Boolean((ScheduledNotificationJob as unknown as { _isMocked?: boolean })._isMocked) ||
+      (mongoose.connection.readyState === 1 &&
+        Boolean((mongoose.connection as { db?: { mock?: unknown } }).db) &&
+        !Boolean((mongoose.connection as { db?: { mock?: unknown } }).db?.mock));
+
+    const [activeEnquiries, owners, existingOverdueJobs] = await Promise.all([
+      Enquiry.find({
+        _id: { $in: enquiryIds },
+        status: 'ACTIVE',
+        isDoNotContact: { $ne: true },
+        'dealDone.isConfirmed': { $ne: true }
+      })
+        .select('_id name projectName currentStage assignedTo managerId')
+        .lean(),
+      User.find({ _id: { $in: ownerIds } }).select('_id role isActive').lean(),
+      hasJobModel
+        ? ScheduledNotificationJob.find({
+            taskId: { $in: overdueTasks.map((t) => t._id) },
+            timingPhase: 'OVERDUE',
+            status: { $in: ['PENDING', 'PROCESSING', 'SENT'] }
+          })
+            .select('taskId')
+            .lean()
+        : Promise.resolve([])
+    ]);
+
     const enqMap = new Map(activeEnquiries.map((e) => [e._id.toString(), e]));
+    const ownerRoleMap = new Map(
+      owners.filter((u) => u.isActive !== false).map((u) => [u._id.toString(), u.role])
+    );
+    const tasksWithOverdueJob = new Set(
+      existingOverdueJobs.map((j) => (j.taskId ? j.taskId.toString() : '')).filter(Boolean)
+    );
 
     const dayKey = now.toISOString().slice(0, 10);
     let overdueDispatched = 0;
@@ -210,28 +275,32 @@ export class NotificationSchedulerService {
 
       const ownerId = task.assignedTo?.toString() || enq.assignedTo?.toString();
       if (!ownerId) continue;
+      const ownerRole = ownerRoleMap.get(ownerId) || 'SALES';
 
-      await notificationService.createNotification({
-        recipient: ownerId,
-        type: 'TASK_OVERDUE',
-        title: 'Task Overdue',
-        message: `Action required: Follow-up task (${task.purpose || 'CALL'}) for "${enq.name}" is overdue.`,
-        relatedEnquiryId: enq._id,
-        relatedCustomerName: enq.name,
-        relatedStage: enq.currentStage || 'FOLLOW_UP',
-        entityType: 'FOLLOW_UP_TASK',
-        entityId: task._id,
-        priority: 'URGENT',
-        link: `/sales/leads/${enq._id.toString()}/workflow`,
-        idempotencyKey: `task_overdue_${task._id.toString()}_${ownerId}_${dayKey}`
-      });
-      overdueDispatched += 1;
+      // Only send fallback overdue alert if durable OVERDUE job wasn't already scheduled/sent
+      if (!tasksWithOverdueJob.has(task._id.toString())) {
+        await notificationService.createNotification({
+          recipient: ownerId,
+          type: 'TASK_OVERDUE',
+          title: 'Task Overdue',
+          message: `Action required: Follow-up task (${task.purpose || 'CALL'}) for "${enq.name}" is overdue.`,
+          relatedEnquiryId: enq._id,
+          relatedCustomerName: enq.name,
+          relatedStage: enq.currentStage || 'FOLLOW_UP',
+          entityType: 'FOLLOW_UP_TASK',
+          entityId: task._id,
+          priority: 'URGENT',
+          link: buildLeadDetailRoute(ownerRole, enq._id),
+          idempotencyKey: `task_overdue_${task._id.toString()}_${ownerId}_${dayKey}`
+        });
+        overdueDispatched += 1;
+      }
 
       if (new Date(task.followUpDate) < slaCutoff) {
-        const supervisorIds = await this.resolveTeamSupervisors(ownerId, enq.managerId?.toString());
-        for (const supId of supervisorIds) {
+        const supervisors = await this.resolveTeamSupervisors(ownerId, enq.managerId?.toString());
+        for (const sup of supervisors) {
           await notificationService.createNotification({
-            recipient: supId,
+            recipient: sup.id,
             type: 'SLA_BREACH',
             title: 'SLA Escalation: Overdue Follow-up',
             message: `High-priority escalation: Lead "${enq.name}" has an overdue follow-up exceeding 24 hours.`,
@@ -241,8 +310,8 @@ export class NotificationSchedulerService {
             entityType: 'ENQUIRY',
             entityId: enq._id,
             priority: 'URGENT',
-            link: `/sales/leads/${enq._id.toString()}/workflow`,
-            idempotencyKey: `sla_breach_${enq._id.toString()}_${supId}_${dayKey}`
+            link: buildLeadDetailRoute(sup.role, enq._id),
+            idempotencyKey: `sla_breach_${enq._id.toString()}_${sup.id}_${dayKey}`
           });
           escalationsDispatched += 1;
         }
@@ -255,24 +324,24 @@ export class NotificationSchedulerService {
   private async resolveTeamSupervisors(
     agentId: string,
     fallbackManagerId?: string
-  ): Promise<string[]> {
-    const ids = new Set<string>();
+  ): Promise<Array<{ id: string; role: string }>> {
+    const supervisors = new Map<string, string>();
     const agent = await User.findById(agentId).select('managerId isActive').lean();
     let supId = agent?.managerId ? agent.managerId.toString() : fallbackManagerId;
     let hops = 0;
 
     while (supId && hops < 2) {
-      if (ids.has(supId)) break;
+      if (supervisors.has(supId)) break;
       const sup = await User.findById(supId).select('_id role isActive managerId').lean();
       if (!sup || sup.isActive === false) break;
       if (sup.role === 'TEAM_LEADER' || sup.role === 'MANAGER' || sup.role === 'ADMIN') {
-        ids.add(sup._id.toString());
+        supervisors.set(sup._id.toString(), sup.role);
       }
       supId = sup.managerId ? sup.managerId.toString() : undefined;
       hops += 1;
     }
 
-    return Array.from(ids);
+    return Array.from(supervisors.entries()).map(([id, role]) => ({ id, role }));
   }
 
   private async retryDueFailedNotifications(now: Date): Promise<number> {

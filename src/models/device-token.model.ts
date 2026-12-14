@@ -8,9 +8,11 @@ export interface IDeviceToken extends Document {
   platform: DevicePlatform;
   deviceId?: string | null;
   deviceName?: string | null;
+  browser?: string | null;
   userAgent?: string | null;
   isActive: boolean;
   lastSeenAt: Date;
+  lastSuccessfulDeliveryAt?: Date | null;
   invalidatedAt?: Date | null;
   invalidationReason?: string | null;
   createdAt: Date;
@@ -51,6 +53,12 @@ const deviceTokenSchema = new Schema<IDeviceToken>(
       trim: true,
       maxlength: [160, 'deviceName length exceeded']
     },
+    browser: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: [120, 'browser length exceeded']
+    },
     userAgent: {
       type: String,
       default: null,
@@ -65,6 +73,10 @@ const deviceTokenSchema = new Schema<IDeviceToken>(
     lastSeenAt: {
       type: Date,
       default: Date.now
+    },
+    lastSuccessfulDeliveryAt: {
+      type: Date,
+      default: null
     },
     invalidatedAt: {
       type: Date,

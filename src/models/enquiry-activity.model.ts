@@ -2,6 +2,7 @@ import { Schema, model, Document, Types } from 'mongoose';
 
 export type ActivityType =
   | 'REMARK_ADDED'
+  | 'LEAD_UPDATED'
   | 'CALL_ATTEMPT'
   | 'WORK_REPORT_SUBMITTED'
   | 'ASSIGNMENT_CHANGED'
@@ -40,6 +41,7 @@ export interface IEnquiryActivity extends Document {
   performedBy?: Types.ObjectId | null;
   performedByName?: string;
   actorRole?: 'ADMIN' | 'MANAGER' | 'TEAM_LEADER' | 'SALES' | 'SYSTEM';
+  isSystem?: boolean;
   managerId?: Types.ObjectId | null;
   outcome?: string;
   purpose?: string;
@@ -88,6 +90,11 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
       enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES', 'SYSTEM'],
       index: true
     },
+    isSystem: {
+      type: Boolean,
+      default: false,
+      index: true
+    },
     managerId: {
       type: Schema.Types.ObjectId,
       ref: 'User',
@@ -119,6 +126,7 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
       enum: {
         values: [
           'REMARK_ADDED',
+          'LEAD_UPDATED',
           'CALL_ATTEMPT',
           'WORK_REPORT_SUBMITTED',
           'ASSIGNMENT_CHANGED',
@@ -179,6 +187,9 @@ enquiryActivitySchema.pre('validate', function (next) {
   } else if (this.createdByName) {
     // 4. If only legacy createdByName is provided, populate modern performedByName
     this.performedByName = this.createdByName;
+  }
+  if (this.actorRole === 'SYSTEM' && this.isSystem !== true) {
+    this.isSystem = true;
   }
   next();
 });
@@ -314,6 +325,7 @@ enquiryActivitySchema.index({ enquiryId: 1, createdAt: -1 });
 enquiryActivitySchema.index({ enquiryId: 1, type: 1, createdAt: -1 });
 enquiryActivitySchema.index({ createdById: 1 });
 enquiryActivitySchema.index({ performedBy: 1, createdAt: -1 });
+enquiryActivitySchema.index({ performedBy: 1, isSystem: 1, type: 1, createdAt: -1 });
 enquiryActivitySchema.index({ managerId: 1, createdAt: -1 });
 enquiryActivitySchema.index({ type: 1, createdAt: -1 });
 enquiryActivitySchema.index({ createdAt: -1, outcome: 1 });

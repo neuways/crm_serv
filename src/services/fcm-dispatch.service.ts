@@ -62,12 +62,18 @@ export const DEFAULT_NOTIFICATION_PREFERENCES: NotificationPreferenceData = {
   leadAssigned: true,
   leadReassigned: true,
   followUpReminder: true,
+  dueTimeReminder: true,
+  callbackReminder: true,
   taskReminder: true,
   taskOverdue: true,
   siteVisit: true,
+  personalReminder: true,
   dealUpdates: true,
-  slaEscalation: true
+  slaEscalation: true,
+  defaultReminderOffsetMinutes: 5
 };
+
+const VALID_REMINDER_OFFSETS = new Set<number>([0, 5, 10, 15, 30, 60, 1440]);
 
 const sanitizeTextForPush = (raw: string, maxLen: number): string => {
   const withoutControls = raw.replace(/[\x00-\x1f\x7f]+/g, ' ').trim();
@@ -105,23 +111,33 @@ const getSafePushCopy = (notification: {
     case 'NEW_FOLLOW_UP':
     case 'FOLLOW_UP_REMINDER':
       return {
-        title: 'Follow-up Reminder',
+        title: sanitizeTextForPush(notification.title || 'Follow-up in 5 Minutes', MAX_PUSH_TITLE_LEN),
         body: 'A scheduled customer follow-up requires your attention in Neuways CRM.'
+      };
+    case 'FOLLOW_UP_DUE':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Follow-up Due Now', MAX_PUSH_TITLE_LEN),
+        body: 'Your scheduled customer follow-up is due now. Tap to open workflow.'
       };
     case 'FOLLOW_UP_OVERDUE':
       return {
-        title: 'Overdue Follow-up Alert',
+        title: sanitizeTextForPush(notification.title || 'Overdue Follow-up Alert', MAX_PUSH_TITLE_LEN),
         body: 'A scheduled follow-up is overdue. Open Neuways CRM to take action.'
+      };
+    case 'CALLBACK_REMINDER':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Callback Reminder', MAX_PUSH_TITLE_LEN),
+        body: 'A scheduled customer callback is due in Neuways CRM. Tap to view lead.'
       };
     case 'TASK_ASSIGNED':
     case 'TASK_DEADLINE_APPROACHING':
       return {
-        title: 'Task Reminder',
+        title: sanitizeTextForPush(notification.title || 'Task Reminder', MAX_PUSH_TITLE_LEN),
         body: 'You have an upcoming follow-up task due soon in Neuways CRM.'
       };
     case 'TASK_OVERDUE':
       return {
-        title: 'Task Overdue',
+        title: sanitizeTextForPush(notification.title || 'Task Overdue', MAX_PUSH_TITLE_LEN),
         body: 'A follow-up task has passed its scheduled deadline. Tap to update.'
       };
     case 'TASK_COMPLETED':
@@ -129,24 +145,41 @@ const getSafePushCopy = (notification: {
         title: 'Task Completed',
         body: 'A CRM follow-up task was marked completed.'
       };
+    case 'PERSONAL_REMINDER':
+    case 'PERSONAL_REMINDER_DUE':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Personal Reminder', MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          notification.message || 'You have a scheduled personal reminder in Neuways CRM.',
+          MAX_PUSH_BODY_LEN
+        )
+      };
     case 'SITE_VISIT_REQUESTED':
     case 'SITE_VISIT_APPROVAL_REQUIRED':
     case 'SITE_VISIT_CONFIRMED':
     case 'SITE_VISIT_SCHEDULED':
+    case 'SITE_VISIT_DUE':
     case 'SITE_VISIT_CANCELLED':
     case 'SITE_VISIT_COMPLETED':
     case 'MEETING_SCHEDULED':
+    case 'MEETING_DUE':
     case 'MEETING_CANCELLED':
       return {
         title: sanitizeTextForPush(notification.title || 'Schedule Update', MAX_PUSH_TITLE_LEN),
-        body: 'A meeting or site visit schedule was updated in Neuways CRM. Tap to view.'
+        body: 'A scheduled meeting or site visit requires your attention in Neuways CRM.'
       };
     case 'DEAL_COMPLETED':
     case 'DEAL_LOST':
+    case 'LEAD_REJECTED':
     case 'WORKFLOW_UPDATE':
       return {
         title: sanitizeTextForPush(notification.title || 'Deal & Workflow Update', MAX_PUSH_TITLE_LEN),
         body: 'Lead workflow progress was updated in Neuways CRM. Tap to open details.'
+      };
+    case 'TEST_NOTIFICATION':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Neuways CRM Test Push', MAX_PUSH_TITLE_LEN),
+        body: 'Push notifications are active and delivering cleanly on this device.'
       };
     case 'SLA_BREACH':
     case 'MANAGER_ESCALATION':
@@ -176,6 +209,15 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'NEW_FOLLOW_UP':
     case 'FOLLOW_UP_REMINDER':
       return 'followUpReminder';
+    case 'FOLLOW_UP_DUE':
+    case 'MEETING_DUE':
+    case 'SITE_VISIT_DUE':
+    case 'PERSONAL_REMINDER_DUE':
+      return 'dueTimeReminder';
+    case 'CALLBACK_REMINDER':
+      return 'callbackReminder';
+    case 'PERSONAL_REMINDER':
+      return 'personalReminder';
     case 'TASK_ASSIGNED':
     case 'TASK_DEADLINE_APPROACHING':
     case 'TASK_COMPLETED':
@@ -195,6 +237,7 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'WORKFLOW_UPDATE':
     case 'DEAL_COMPLETED':
     case 'DEAL_LOST':
+    case 'LEAD_REJECTED':
       return 'dealUpdates';
     case 'SLA_BREACH':
     case 'MANAGER_ESCALATION':
@@ -285,6 +328,7 @@ export class FcmDispatchService {
     const platform: DevicePlatform = input.platform;
     const deviceId = input.deviceId?.trim() || null;
     const deviceName = input.deviceName?.trim() || null;
+    const browser = input.browser?.trim().slice(0, 120) || null;
     const userAgent = input.userAgent?.trim().slice(0, 300) || null;
     const now = new Date();
 
@@ -318,6 +362,7 @@ export class FcmDispatchService {
             platform,
             deviceId,
             deviceName,
+            browser,
             userAgent,
             isActive: true,
             lastSeenAt: now,
@@ -338,8 +383,10 @@ export class FcmDispatchService {
               platform: saved.platform,
               deviceId: saved.deviceId ?? null,
               deviceName: saved.deviceName ?? null,
+              browser: saved.browser ?? null,
               isActive: saved.isActive,
-              lastSeenAt: saved.lastSeenAt
+              lastSeenAt: saved.lastSeenAt,
+              lastSuccessfulDeliveryAt: saved.lastSuccessfulDeliveryAt ?? null
             }
           : undefined
       };
@@ -464,6 +511,57 @@ export class FcmDispatchService {
   }
 
   /**
+   * Lists safe summaries of registered devices for the authenticated user (never exposes raw FCM tokens).
+   */
+  async getUserDevices(userId: string): Promise<{
+    success: boolean;
+    statusCode: number;
+    devices: Array<{
+      id: string;
+      platform: DevicePlatform;
+      deviceId: string | null;
+      deviceName: string | null;
+      browser: string | null;
+      isActive: boolean;
+      lastSeenAt: Date;
+      lastSuccessfulDeliveryAt: Date | null;
+    }>;
+    message?: string;
+  }> {
+    if (!userId || !Types.ObjectId.isValid(userId)) {
+      return { success: false, statusCode: 400, devices: [], message: 'Invalid user ID.' };
+    }
+    if (!isDeviceModelAvailable()) {
+      return { success: true, statusCode: 200, devices: [] };
+    }
+
+    try {
+      const rows = (await DeviceToken.find({ userId: new Types.ObjectId(userId) })
+        .select('_id platform deviceId deviceName browser isActive lastSeenAt lastSuccessfulDeliveryAt')
+        .sort({ isActive: -1, lastSeenAt: -1 })
+        .limit(20)) as IDeviceToken[];
+
+      return {
+        success: true,
+        statusCode: 200,
+        devices: (rows || []).map((row) => ({
+          id: row._id ? row._id.toString() : '',
+          platform: row.platform,
+          deviceId: row.deviceId ?? null,
+          deviceName: row.deviceName ?? null,
+          browser: row.browser ?? null,
+          isActive: Boolean(row.isActive),
+          lastSeenAt: row.lastSeenAt,
+          lastSuccessfulDeliveryAt: row.lastSuccessfulDeliveryAt ?? null
+        }))
+      };
+    } catch (err: unknown) {
+      console.warn('[FcmDispatch] getUserDevices warning:', sanitizeErrorMessage(err));
+      return { success: false, statusCode: 500, devices: [], message: 'Failed to retrieve devices.' };
+    }
+  }
+
+  /**
    * Retrieves push/category preferences for the authenticated user.
    */
   async getPreferences(
@@ -495,11 +593,15 @@ export class FcmDispatchService {
               leadAssigned: doc.leadAssigned,
               leadReassigned: doc.leadReassigned,
               followUpReminder: doc.followUpReminder,
+              dueTimeReminder: doc.dueTimeReminder ?? true,
+              callbackReminder: doc.callbackReminder ?? true,
               taskReminder: doc.taskReminder,
               taskOverdue: doc.taskOverdue,
               siteVisit: doc.siteVisit,
+              personalReminder: doc.personalReminder ?? true,
               dealUpdates: doc.dealUpdates,
               slaEscalation: doc.slaEscalation,
+              defaultReminderOffsetMinutes: doc.defaultReminderOffsetMinutes ?? 5,
               updatedAt: doc.updatedAt
             }
           : { ...DEFAULT_NOTIFICATION_PREFERENCES }
@@ -536,30 +638,40 @@ export class FcmDispatchService {
       };
     }
 
-    const sanitizedSet: Record<string, boolean> = {};
-    const allowedKeys: Array<keyof UpdateNotificationPreferenceInput> = [
+    const sanitizedSet: Record<string, boolean | number> = {};
+    const allowedBooleanKeys: Array<keyof UpdateNotificationPreferenceInput> = [
       'pushEnabled',
       'leadAssigned',
       'leadReassigned',
       'followUpReminder',
+      'dueTimeReminder',
+      'callbackReminder',
       'taskReminder',
       'taskOverdue',
       'siteVisit',
+      'personalReminder',
       'dealUpdates',
       'slaEscalation'
     ];
-    for (const key of allowedKeys) {
+    for (const key of allowedBooleanKeys) {
       const val = updates[key];
       if (typeof val === 'boolean') {
         sanitizedSet[key] = val;
       }
     }
 
+    if (
+      typeof updates.defaultReminderOffsetMinutes === 'number' &&
+      VALID_REMINDER_OFFSETS.has(updates.defaultReminderOffsetMinutes)
+    ) {
+      sanitizedSet.defaultReminderOffsetMinutes = updates.defaultReminderOffsetMinutes;
+    }
+
     if (Object.keys(sanitizedSet).length === 0) {
       return {
         success: false,
         statusCode: 400,
-        message: 'At least one boolean notification preference field is required.'
+        message: 'At least one valid notification preference field is required.'
       };
     }
 
@@ -581,11 +693,15 @@ export class FcmDispatchService {
           leadAssigned: updated.leadAssigned,
           leadReassigned: updated.leadReassigned,
           followUpReminder: updated.followUpReminder,
+          dueTimeReminder: updated.dueTimeReminder ?? true,
+          callbackReminder: updated.callbackReminder ?? true,
           taskReminder: updated.taskReminder,
           taskOverdue: updated.taskOverdue,
           siteVisit: updated.siteVisit,
+          personalReminder: updated.personalReminder ?? true,
           dealUpdates: updated.dealUpdates,
           slaEscalation: updated.slaEscalation,
+          defaultReminderOffsetMinutes: updated.defaultReminderOffsetMinutes ?? 5,
           updatedAt: updated.updatedAt
         }
       };
@@ -685,6 +801,18 @@ export class FcmDispatchService {
       lastError?: string | null;
       nextRetryAt?: Date | null;
       messageIds?: string[];
+      dispatchedAt?: Date | null;
+      fcmAcceptedAt?: Date | null;
+      deviceResults?: Array<{
+        deviceId?: string | null;
+        platform?: string | null;
+        tokenSuffix: string;
+        accepted: boolean;
+        messageId?: string | null;
+        errorCode?: string | null;
+        errorMessage?: string | null;
+        attemptedAt: Date;
+      }>;
     }
   ): Promise<void> {
     try {
@@ -694,10 +822,23 @@ export class FcmDispatchService {
         nextRetryAt: options?.nextRetryAt ?? null,
         lastDeliveryError: options?.lastError ?? null
       };
+      if (options?.dispatchedAt) {
+        setPayload.dispatchedAt = options.dispatchedAt;
+      }
+      if (options?.fcmAcceptedAt) {
+        setPayload.fcmAcceptedAt = options.fcmAcceptedAt;
+      }
 
       const updateQuery: Record<string, unknown> = { $set: setPayload };
+      const addToSet: Record<string, unknown> = {};
       if (options?.messageIds && options.messageIds.length > 0) {
-        updateQuery.$addToSet = { fcmMessageIds: { $each: options.messageIds } };
+        addToSet.fcmMessageIds = { $each: options.messageIds };
+      }
+      if (options?.deviceResults && options.deviceResults.length > 0) {
+        addToSet.deviceResults = { $each: options.deviceResults };
+      }
+      if (Object.keys(addToSet).length > 0) {
+        updateQuery.$addToSet = addToSet;
       }
 
       await Notification.updateOne({ _id: new Types.ObjectId(notificationId) }, updateQuery);
@@ -742,10 +883,12 @@ export class FcmDispatchService {
           await this.updateDeliveryRecord(notificationId, 'SKIPPED_PREF', attempt);
           return 'SKIPPED_PREF';
         }
-        const categoryKey = mapNotificationTypeToPreferenceKey(notif.type);
-        if (prefDoc[categoryKey] === false) {
-          await this.updateDeliveryRecord(notificationId, 'SKIPPED_PREF', attempt);
-          return 'SKIPPED_PREF';
+        if (notif.type !== 'TEST_NOTIFICATION') {
+          const categoryKey = mapNotificationTypeToPreferenceKey(notif.type);
+          if (prefDoc[categoryKey] === false) {
+            await this.updateDeliveryRecord(notificationId, 'SKIPPED_PREF', attempt);
+            return 'SKIPPED_PREF';
+          }
         }
       }
     }
@@ -764,18 +907,42 @@ export class FcmDispatchService {
       tokenFilter.token = { $in: targetTokens };
     }
 
-    const tokenRows = (await DeviceToken.find(tokenFilter).select('token platform')) as Array<{
+    const tokenRows = (await DeviceToken.find(tokenFilter).select('token platform deviceId')) as Array<{
       token: string;
       platform: DevicePlatform;
+      deviceId?: string | null;
     }>;
 
-    const uniqueTokens = Array.from(
-      new Set((tokenRows || []).map((row) => row.token).filter(Boolean))
+    const alreadyAcceptedSuffixes = new Set(
+      (notif.deviceResults || []).filter((r) => r.accepted).map((r) => r.tokenSuffix)
     );
 
+    const tokenMetaMap = new Map<string, { platform: DevicePlatform; deviceId: string | null }>();
+    for (const row of tokenRows || []) {
+      if (row.token) {
+        if (!tokenMetaMap.has(row.token)) {
+          tokenMetaMap.set(row.token, {
+            platform: row.platform,
+            deviceId: row.deviceId ?? null
+          });
+        }
+      }
+    }
+
+    const uniqueTokens = Array.from(tokenMetaMap.keys()).filter((tok) => {
+      if (targetTokens && targetTokens.length > 0) return true;
+      // On retry/redelivery, skip devices that already accepted this exact notification
+      if (attempt > 1 && alreadyAcceptedSuffixes.has(tok.slice(-6))) return false;
+      return true;
+    });
+
     if (uniqueTokens.length === 0) {
-      await this.updateDeliveryRecord(notificationId, 'NO_ACTIVE_TOKENS', attempt);
-      return 'NO_ACTIVE_TOKENS';
+      await this.updateDeliveryRecord(
+        notificationId,
+        alreadyAcceptedSuffixes.size > 0 ? 'SENT' : 'NO_ACTIVE_TOKENS',
+        attempt
+      );
+      return alreadyAcceptedSuffixes.size > 0 ? 'SENT' : 'NO_ACTIVE_TOKENS';
     }
 
     const messaging = getFirebaseMessagingAdapter();
@@ -818,7 +985,20 @@ export class FcmDispatchService {
 
     const permanentBadTokens: string[] = [];
     const transientFailedTokens: string[] = [];
+    const succeededTokens: string[] = [];
     const deliveredMessageIds: string[] = [];
+    const deviceResults: Array<{
+      deviceId?: string | null;
+      platform?: string | null;
+      tokenSuffix: string;
+      accepted: boolean;
+      messageId?: string | null;
+      errorCode?: string | null;
+      errorMessage?: string | null;
+      attemptedAt: Date;
+    }> = [];
+    const dispatchedAt = notif.dispatchedAt || new Date();
+    let fcmAcceptedAt: Date | null = notif.fcmAcceptedAt || null;
     let successCount = 0;
     let lastErrorMessage: string | null = null;
     let sawQuotaError = false;
@@ -871,18 +1051,40 @@ export class FcmDispatchService {
 
       try {
         const batchResponse = await messaging.sendEachForMulticast(multicastPayload);
+        const attemptTime = new Date();
         batchResponse.responses.forEach((resp, idx) => {
           const tok = tokenChunk[idx];
+          const tokMeta = tokenMetaMap.get(tok);
           if (resp.success) {
             successCount += 1;
             this.metrics.deliveredTokens += 1;
+            succeededTokens.push(tok);
+            if (!fcmAcceptedAt) fcmAcceptedAt = attemptTime;
             if (resp.messageId) {
               deliveredMessageIds.push(resp.messageId);
             }
+            deviceResults.push({
+              deviceId: tokMeta?.deviceId ?? null,
+              platform: tokMeta?.platform ?? null,
+              tokenSuffix: tok.slice(-6),
+              accepted: true,
+              messageId: resp.messageId || null,
+              attemptedAt: attemptTime
+            });
           } else {
             const errCode = resp.error?.code || '';
             const errMsg = resp.error?.message || errCode || 'Unknown FCM delivery error';
             lastErrorMessage = `${errCode}: ${errMsg}`.slice(0, 300);
+
+            deviceResults.push({
+              deviceId: tokMeta?.deviceId ?? null,
+              platform: tokMeta?.platform ?? null,
+              tokenSuffix: tok.slice(-6),
+              accepted: false,
+              errorCode: errCode || null,
+              errorMessage: errMsg.slice(0, 180),
+              attemptedAt: attemptTime
+            });
 
             if (PERMANENT_TOKEN_ERROR_CODES.has(errCode)) {
               permanentBadTokens.push(tok);
@@ -900,6 +1102,7 @@ export class FcmDispatchService {
           }
         });
       } catch (batchErr: unknown) {
+        const attemptTime = new Date();
         const errObj = batchErr as { code?: string; message?: string };
         const code = errObj?.code || 'messaging/internal-error';
         lastErrorMessage = sanitizeErrorMessage(batchErr);
@@ -909,7 +1112,30 @@ export class FcmDispatchService {
         }
         this.metrics.transientFailures += tokenChunk.length;
         transientFailedTokens.push(...tokenChunk);
+        for (const tok of tokenChunk) {
+          const tokMeta = tokenMetaMap.get(tok);
+          deviceResults.push({
+            deviceId: tokMeta?.deviceId ?? null,
+            platform: tokMeta?.platform ?? null,
+            tokenSuffix: tok.slice(-6),
+            accepted: false,
+            errorCode: code,
+            errorMessage: lastErrorMessage.slice(0, 180),
+            attemptedAt: attemptTime
+          });
+        }
       }
+    }
+
+    // Record last successful delivery timestamp on active tokens
+    if (succeededTokens.length > 0) {
+      const successNow = new Date();
+      await DeviceToken.updateMany(
+        { token: { $in: succeededTokens } },
+        { $set: { lastSuccessfulDeliveryAt: successNow, lastSeenAt: successNow } }
+      ).catch(() => {
+        // Non-blocking telemetry update
+      });
     }
 
     // 6. Immediately deactivate permanently invalid or unregistered tokens (never retry them)
@@ -968,7 +1194,10 @@ export class FcmDispatchService {
     await this.updateDeliveryRecord(notificationId, finalStatus, attempt, {
       lastError: lastErrorMessage,
       nextRetryAt,
-      messageIds: deliveredMessageIds
+      messageIds: deliveredMessageIds,
+      dispatchedAt,
+      fcmAcceptedAt,
+      deviceResults
     });
 
     return finalStatus;

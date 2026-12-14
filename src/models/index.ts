@@ -1,6 +1,7 @@
 export * from './user.model.js';
 export * from './enquiry.model.js';
 export * from './enquiry-activity.model.js';
+export * from './lead-assignment-history.model.js';
 export * from './follow-up-task.model.js';
 export * from './security-log.model.js';
 export * from './alert.model.js';
