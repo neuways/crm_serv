@@ -25,6 +25,8 @@ import {
   DNC_REVOCATION_REASONS,
   DncActivationReason,
   DncRevocationReason,
+  normalizeLeadSource,
+  formatLeadSourceLabel,
 } from "../models/index.js";
 import {
   User,
@@ -1194,7 +1196,7 @@ export function buildLeadAssignmentMetadata(
     .trim();
   const remarks = (enquiry.remarks || input?.remarks || "").toString().trim();
 
-  const enquirySource = (
+  const rawEnquirySource = (
     enquiry.source ||
     input?.source ||
     enquiry.enquirySource ||
@@ -1202,6 +1204,10 @@ export function buildLeadAssignmentMetadata(
   )
     .toString()
     .trim();
+  const enquirySource =
+    rawEnquirySource === "DATA_CALLING"
+      ? formatLeadSourceLabel(rawEnquirySource)
+      : rawEnquirySource;
   const preferredContactMethod = (
     enquiry.preferredContactMethod ||
     input?.preferredContactMethod ||
@@ -2023,7 +2029,8 @@ export class EnquiryService {
                   attemptedMobile: input.mobile,
                   attemptedEmail: input.email,
                   attemptedProjectName: input.projectName,
-                  attemptedSource: input.source,
+                  attemptedSource:
+                    normalizeLeadSource(input.source) || input.source,
                   isBulkUpload: isBulk,
                 },
               });
@@ -2306,7 +2313,7 @@ export class EnquiryService {
         budgetMax: input.budgetMax,
         description: input.description?.trim(),
         remark: input.remark?.trim() || undefined,
-        source: input.source?.trim(),
+        source: normalizeLeadSource(input.source),
         preferredContactMethod: input.preferredContactMethod,
         preferredContactTiming: input.preferredContactTiming?.trim(),
         status: "ACTIVE",
@@ -2397,7 +2404,9 @@ export class EnquiryService {
             isInitialTask: true,
           });
 
+          let initialTaskSaved = true;
           await initialTask.save().catch((tErr: any) => {
+            initialTaskSaved = false;
             if (isInitialTaskDuplicateKeyError(tErr)) {
               return; // Verified expected idempotent race on unique_initial_task_per_enquiry
             }
@@ -2406,6 +2415,14 @@ export class EnquiryService {
               sanitizeErrorMessage(tErr),
             );
           });
+          if (initialTaskSaved) {
+            await notificationJobService
+              .scheduleJobsForTask({
+                task: initialTask,
+                customerName: enquiry.name,
+              })
+              .catch(() => {});
+          }
         } catch (taskErr: any) {
           if (!isInitialTaskDuplicateKeyError(taskErr)) {
             console.warn(
@@ -3192,7 +3209,10 @@ export class EnquiryService {
           submittedBy: creator?.name || "System",
           submittedById: creator?.id || null,
           submittedByRole: creator?.role || "SYSTEM",
-          submissionSource: input.source || "Manual Enquiry Form",
+          submissionSource:
+            formatLeadSourceLabel(normalizeLeadSource(input.source)) ||
+            input.source ||
+            "Manual Enquiry Form",
           attemptedName: input.name,
           prospectName: input.name,
           attemptedMobile: input.mobile,
@@ -13667,7 +13687,10 @@ export class EnquiryService {
     for (const key of textFields) {
       const value = input[key];
       if (value !== undefined) {
-        const nextVal = value?.trim() || undefined;
+        const nextVal =
+          key === "source"
+            ? normalizeLeadSource(value)
+            : value?.trim() || undefined;
         if (nextVal !== enquiry[key]) changedFields.push(key);
         enquiry[key] = nextVal;
       }
@@ -14265,6 +14288,14 @@ export class EnquiryService {
           activeMeetingTask.statusChangedBy = new Types.ObjectId(actor.id);
           await activeMeetingTask.save();
           createdFollowUp = activeMeetingTask;
+          if (activeMeetingTask._id) {
+            await notificationJobService
+              .cancelJobsForTask(
+                activeMeetingTask._id.toString(),
+                "MEETING_CANCELLED",
+              )
+              .catch(() => {});
+          }
         }
 
         activityType = "MEETING_CANCELLED";
@@ -14445,9 +14476,14 @@ export class EnquiryService {
           await activeMeetingTask.save();
           createdFollowUp = activeMeetingTask;
         } else {
+          const meetingOwnerRaw =
+            (enquiry.assignedTo as any)?._id || enquiry.assignedTo || actor.id;
+          const meetingOwnerId = Types.ObjectId.isValid(String(meetingOwnerRaw))
+            ? new Types.ObjectId(String(meetingOwnerRaw))
+            : new Types.ObjectId(actor.id);
           createdFollowUp = new FollowUpTask({
             enquiryId: enquiry._id,
-            assignedTo: new Types.ObjectId(actor.id),
+            assignedTo: meetingOwnerId,
             purpose: "MEETING",
             followUpDate: new Date(date),
             followUpTime: time,
@@ -14456,6 +14492,30 @@ export class EnquiryService {
             outcome: isCompleted ? "CONNECTED" : "MEETING_SCHEDULED",
           });
           await createdFollowUp.save();
+        }
+        if (createdFollowUp?._id) {
+          if (isCompleted) {
+            await notificationJobService
+              .cancelJobsForTask(
+                createdFollowUp._id.toString(),
+                "MEETING_COMPLETED",
+              )
+              .catch(() => {});
+          } else if (activeMeetingTask) {
+            await notificationJobService
+              .rescheduleJobsForTask({
+                task: createdFollowUp,
+                customerName: enquiry.name,
+              })
+              .catch(() => {});
+          } else {
+            await notificationJobService
+              .scheduleJobsForTask({
+                task: createdFollowUp,
+                customerName: enquiry.name,
+              })
+              .catch(() => {});
+          }
         }
 
         enquiry.lastFollowUpOutcome = isCompleted
@@ -14655,6 +14715,14 @@ export class EnquiryService {
           activeVisitTask.statusChangedBy = new Types.ObjectId(actor.id);
           await activeVisitTask.save();
           createdFollowUp = activeVisitTask;
+          if (activeVisitTask._id) {
+            await notificationJobService
+              .cancelJobsForTask(
+                activeVisitTask._id.toString(),
+                "SITE_VISIT_CANCELLED",
+              )
+              .catch(() => {});
+          }
         }
 
         activityType = "SITE_VISIT_CANCELLED";
@@ -14843,9 +14911,14 @@ export class EnquiryService {
           await activeVisitTask.save();
           createdFollowUp = activeVisitTask;
         } else {
+          const visitOwnerRaw =
+            (enquiry.assignedTo as any)?._id || enquiry.assignedTo || actor.id;
+          const visitOwnerId = Types.ObjectId.isValid(String(visitOwnerRaw))
+            ? new Types.ObjectId(String(visitOwnerRaw))
+            : new Types.ObjectId(actor.id);
           createdFollowUp = new FollowUpTask({
             enquiryId: enquiry._id,
-            assignedTo: new Types.ObjectId(actor.id),
+            assignedTo: visitOwnerId,
             purpose: "SITE_VISIT",
             followUpDate: new Date(date),
             followUpTime: time,
@@ -14856,6 +14929,30 @@ export class EnquiryService {
               : "SITE_VISIT_PLANNED",
           });
           await createdFollowUp.save();
+        }
+        if (createdFollowUp?._id) {
+          if (isCompleted) {
+            await notificationJobService
+              .cancelJobsForTask(
+                createdFollowUp._id.toString(),
+                "SITE_VISIT_COMPLETED",
+              )
+              .catch(() => {});
+          } else if (activeVisitTask) {
+            await notificationJobService
+              .rescheduleJobsForTask({
+                task: createdFollowUp,
+                customerName: enquiry.name,
+              })
+              .catch(() => {});
+          } else {
+            await notificationJobService
+              .scheduleJobsForTask({
+                task: createdFollowUp,
+                customerName: enquiry.name,
+              })
+              .catch(() => {});
+          }
         }
 
         enquiry.lastFollowUpOutcome = isCompleted
@@ -15209,11 +15306,7 @@ export class EnquiryService {
           nextFollowUpDate: nextDate,
           nextFollowUpTime: nextTime,
         });
-      } else if (
-        !input.advanceStage &&
-        (stepOutcome === "MEETING_SCHEDULED" ||
-          stepOutcome === "NOT_INTERESTED")
-      ) {
+      } else if (!input.advanceStage) {
         await notificationService.dispatchCrmEvent({
           eventType: "HIERARCHICAL_ACTIVITY",
           actor: { id: actor.id, name: actor.name, role: actor.role },
@@ -21314,7 +21407,10 @@ export class EnquiryService {
     actorId: string,
     cancellationReason: string,
   ): Promise<void> {
-    if (typeof (FollowUpTask as any).find !== "function") return;
+    const canQueryTasks =
+      mongoose.connection.readyState === 1 ||
+      (FollowUpTask as any).find !== (mongoose.Model as any).find;
+    if (!canQueryTasks) return;
     try {
       const activeTasks = await FollowUpTask.find({
         enquiryId,
@@ -21517,6 +21613,12 @@ export class EnquiryService {
       existingTask.statusChangedBy = actorObjId;
       await this.saveTaskRecord(existingTask);
       scheduledTask = existingTask;
+      await notificationJobService
+        .rescheduleJobsForTask({
+          task: scheduledTask,
+          customerName: enquiry.name,
+        })
+        .catch(() => {});
     } else {
       const taskOwnerRaw =
         enquiry.assignedTo?._id || enquiry.assignedTo || actorObjId;
@@ -22016,6 +22118,25 @@ export class EnquiryService {
           meetingResult: enquiry.meetingPlan?.meetingResult || effectiveNote,
           updatedAt: now,
         };
+        const activeMilestoneTasks = await this.fetchActiveTasksForEnquiry(
+          enquiry._id,
+          true,
+        );
+        for (const mTask of activeMilestoneTasks) {
+          if (String(mTask?.purpose || "").toUpperCase() === "MEETING") {
+            mTask.previousStatus = mTask.status;
+            mTask.status = "COMPLETED";
+            mTask.outcome = "CONNECTED";
+            mTask.statusChangedAt = now;
+            mTask.statusChangedBy = new Types.ObjectId(actor.id);
+            await this.saveTaskRecord(mTask);
+            if (mTask._id) {
+              await notificationJobService
+                .cancelJobsForTask(mTask._id.toString(), "MEETING_DONE")
+                .catch(() => {});
+            }
+          }
+        }
       } else if (
         outcome === "SITE_VISIT_COMPLETED" &&
         enquiry.siteVisitPlan?.siteVisitDate &&
@@ -22029,6 +22150,25 @@ export class EnquiryService {
           visitOutcome: enquiry.siteVisitPlan?.visitOutcome || effectiveNote,
           updatedAt: now,
         };
+        const activeMilestoneTasks = await this.fetchActiveTasksForEnquiry(
+          enquiry._id,
+          true,
+        );
+        for (const sTask of activeMilestoneTasks) {
+          if (String(sTask?.purpose || "").toUpperCase() === "SITE_VISIT") {
+            sTask.previousStatus = sTask.status;
+            sTask.status = "COMPLETED";
+            sTask.outcome = "SITE_VISIT_COMPLETED";
+            sTask.statusChangedAt = now;
+            sTask.statusChangedBy = new Types.ObjectId(actor.id);
+            await this.saveTaskRecord(sTask);
+            if (sTask._id) {
+              await notificationJobService
+                .cancelJobsForTask(sTask._id.toString(), "SITE_VISIT_COMPLETED")
+                .catch(() => {});
+            }
+          }
+        }
       }
 
       enquiry.lastFollowUpOutcome = outcome;
@@ -22203,12 +22343,69 @@ export class EnquiryService {
       });
       await activity.save();
 
-      // Dispatch hierarchical notifications cleanly (Assigned Manager + Admin; zero duplicates)
-      if (!isTerminalOutcome && nextDate && nextTime) {
+      // Dispatch hierarchical notifications cleanly (Assigned hierarchy + Admin; zero duplicates)
+      if (outcome === "DEAL_DONE" && enquiry.dealDone?.isConfirmed !== false) {
+        await notificationService.dispatchCrmEvent({
+          eventType: "DEAL_DONE",
+          actor: { id: actor.id, name: actor.name, role: actor.role },
+          enquiry,
+          payload: {
+            project: enquiry.dealDone?.project || enquiry.projectName,
+            activityId: activity._id?.toString(),
+          },
+        });
+      } else if (closureSpec) {
+        await notificationService.dispatchCrmEvent({
+          eventType: outcome === "DEAL_LOST" ? "DEAL_LOST" : "LEAD_REJECTED",
+          actor: { id: actor.id, name: actor.name, role: actor.role },
+          enquiry,
+          payload: {
+            reason: resolvedClosureReason || closureSpec.defaultReason,
+            closureType: closureSpec.closureType,
+            activityId: activity._id?.toString(),
+          },
+        });
+      } else if (hasMeetingScheduleInput && input.meetingDetails) {
+        await notificationService.dispatchCrmEvent({
+          eventType: "MEETING_SCHEDULED",
+          actor: { id: actor.id, name: actor.name, role: actor.role },
+          enquiry,
+          payload: {
+            date: input.meetingDetails.meetingDate.trim(),
+            time: input.meetingDetails.meetingTime.trim(),
+            project: enquiry.projectName || "General Enquiry",
+          },
+        });
+      } else if (hasSiteVisitScheduleInput && input.siteVisitDetails) {
+        await notificationService.dispatchCrmEvent({
+          eventType: "SITE_VISIT_SCHEDULED",
+          actor: { id: actor.id, name: actor.name, role: actor.role },
+          enquiry,
+          payload: {
+            date: input.siteVisitDetails.visitDate.trim(),
+            time: input.siteVisitDetails.visitTime.trim(),
+            address: input.siteVisitDetails.visitLocation.trim(),
+            proj:
+              input.siteVisitDetails.projectName?.trim() ||
+              enquiry.projectName ||
+              "Site",
+            visitMgrId:
+              input.siteVisitDetails.arrangement === "WITH_MANAGER"
+                ? resolvedVisitManagerId?.toString()
+                : undefined,
+          },
+        });
+      } else if (!isTerminalOutcome && nextDate && nextTime) {
         await notificationService.notifyNextFollowUpScheduled({
           actor: { id: actor.id, name: actor.name, role: actor.role },
           enquiry,
-          followUpId: (completedTask?._id || enquiry._id).toString(),
+          followUpId: (
+            futureScheduledTask?._id ||
+            scheduledMilestoneTask?._id ||
+            activity._id ||
+            completedTask?._id ||
+            enquiry._id
+          ).toString(),
           purpose,
           nextFollowUpDate: nextDate,
           nextFollowUpTime: nextTime,
@@ -22217,11 +22414,7 @@ export class EnquiryService {
           currentStage: currentStageAfter,
           notes: effectiveNote,
         });
-      } else if (
-        outcome !== "NO_ANSWER" &&
-        outcome !== "SWITCHED_OFF" &&
-        outcome !== "OTHER"
-      ) {
+      } else {
         await notificationService.dispatchCrmEvent({
           eventType: "HIERARCHICAL_ACTIVITY",
           actor: { id: actor.id, name: actor.name, role: actor.role },

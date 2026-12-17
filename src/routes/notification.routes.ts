@@ -71,4 +71,7 @@ notificationRouter.patch('/:id/read', writeLimiter, notificationController.markR
 // PATCH /api/v1/notifications/:id/clicked - Record notification click-through telemetry
 notificationRouter.patch('/:id/clicked', writeLimiter, notificationController.markClicked);
 
+// POST /api/v1/notifications/:id/ack - Record client/SW receipt or display-request telemetry
+notificationRouter.post('/:id/ack', writeLimiter, notificationController.acknowledgeDelivery);
+
 export { notificationRouter };

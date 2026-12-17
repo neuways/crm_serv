@@ -4,10 +4,12 @@ import {
   getFirebaseMessagingAdapter,
   isFirebasePushConfigured
 } from '../config/firebase.js';
+import { env } from '../config/env.js';
 import { isDatabaseError, sanitizeErrorMessage } from '../config/db.js';
 import {
   DeviceToken,
   DevicePlatform,
+  DeviceTokenEnvironment,
   IDeviceToken
 } from '../models/device-token.model.js';
 import {
@@ -85,97 +87,349 @@ const sanitizeTextForPush = (raw: string, maxLen: number): string => {
   return redacted.length > maxLen ? `${redacted.slice(0, maxLen - 3)}...` : redacted;
 };
 
+const isLocalhostOrigin = (origin?: string | null): boolean => {
+  if (!origin) return false;
+  try {
+    const parsed = new URL(origin);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '0.0.0.0' ||
+      host.endsWith('.local')
+    );
+  } catch {
+    return /localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(origin);
+  }
+};
+
+const normalizeOriginAndEnv = (
+  rawOrigin?: string | null
+): { origin: string | null; environment: DeviceTokenEnvironment } => {
+  if (!rawOrigin || typeof rawOrigin !== 'string') {
+    return { origin: null, environment: 'unknown' };
+  }
+  try {
+    const parsed = new URL(rawOrigin.trim());
+    const cleanOrigin = parsed.origin.slice(0, 255);
+    if (isLocalhostOrigin(cleanOrigin)) {
+      return { origin: cleanOrigin, environment: 'development' };
+    }
+    if (parsed.protocol === 'https:') {
+      return { origin: cleanOrigin, environment: 'production' };
+    }
+    return { origin: cleanOrigin, environment: 'unknown' };
+  } catch {
+    return { origin: null, environment: 'unknown' };
+  }
+};
+
+const resolveHttpsPublicOrigin = (): string | null => {
+  const candidates = String(env.CLIENT_ORIGIN || '')
+    .split(',')
+    .map((v) => v.trim())
+    .filter(Boolean);
+  for (const candidate of candidates) {
+    try {
+      const parsed = new URL(candidate);
+      if (parsed.protocol === 'https:' && !isLocalhostOrigin(parsed.origin)) {
+        return parsed.origin;
+      }
+    } catch {
+      // Ignore malformed origin entries
+    }
+  }
+  return null;
+};
+
+const formatLeadRefTag = (rawId: unknown): string => {
+  const idStr = rawId ? String(rawId).trim() : '';
+  if (!idStr || idStr.length < 4) return '';
+  return ` · #${idStr.slice(-6).toUpperCase()}`;
+};
+
+const formatDisplayTimeIst = (raw?: unknown): string => {
+  if (typeof raw === 'string' && raw.trim()) {
+    const clean = raw.trim();
+    return /\bIST\b/i.test(clean) ? clean : `${clean} IST`;
+  }
+  return '';
+};
+
+const resolveSafePushWebTtlSeconds = (type: NotificationType): number => {
+  if (
+    type === 'FOLLOW_UP_REMINDER' ||
+    type === 'TASK_DEADLINE_APPROACHING' ||
+    type === 'CALLBACK_REMINDER' ||
+    type === 'PERSONAL_REMINDER'
+  ) {
+    return 900;
+  }
+  if (
+    type === 'FOLLOW_UP_DUE' ||
+    type === 'MEETING_DUE' ||
+    type === 'SITE_VISIT_DUE' ||
+    type === 'PERSONAL_REMINDER_DUE'
+  ) {
+    return 3600;
+  }
+  if (type === 'TEST_NOTIFICATION') {
+    return 300;
+  }
+  return 86400;
+};
+
 const getSafePushCopy = (notification: {
   type: NotificationType;
   title: string;
   message: string;
+  relatedEnquiryId?: unknown;
+  entityId?: unknown;
+  senderName?: string;
+  metadata?: Record<string, unknown>;
 }): { title: string; body: string } => {
+  const meta = (notification.metadata || {}) as Record<string, unknown>;
+  const refSuffix = formatLeadRefTag(
+    meta.leadId || notification.relatedEnquiryId || notification.entityId
+  );
+  const msgLower = String(notification.message || '').toLowerCase();
+  const titleLower = String(notification.title || '').toLowerCase();
+  const actorRaw = String(meta.actorName || meta.scheduledBy || notification.senderName || 'Team member');
+  const actorSafe = sanitizeTextForPush(actorRaw, 48) || 'Team member';
+  const assigneeRaw = String(meta.assigneeName || meta.assignedToName || '');
+  const assigneeSafe = sanitizeTextForPush(assigneeRaw, 48);
+  const ownerSafe = sanitizeTextForPush(String(meta.ownerName || ''), 48) || 'Team member';
+  const timeIst = formatDisplayTimeIst(
+    meta.eventTimeIst || meta.reminderTimeIst || meta.nextFollowUpTime || meta.displayMeetingTime || meta.displaySiteVisitTime
+  );
+  const dateLabel = sanitizeTextForPush(
+    String(meta.nextFollowUpDate || meta.displayMeetingDate || meta.displaySiteVisitDate || ''),
+    32
+  );
+
   switch (notification.type) {
     case 'NEW_LEAD_ASSIGNED':
-    case 'LEAD_ASSIGNED':
+    case 'LEAD_ASSIGNED': {
+      const isSupervisor =
+        Boolean(meta.isSupervisorSummary) ||
+        (!msgLower.includes('to you') && (Boolean(assigneeSafe) || titleLower.includes('created')));
+      if (!isSupervisor) {
+        return {
+          title: sanitizeTextForPush(`New Lead Assigned${refSuffix}`, MAX_PUSH_TITLE_LEN),
+          body: 'A new lead has been assigned to you. Tap to open the workflow.'
+        };
+      }
+      if (meta.eventType === 'NEW_LEAD_CREATED' && (!assigneeSafe || titleLower === 'new lead created')) {
+        return {
+          title: sanitizeTextForPush(`New Lead Created${refSuffix}`, MAX_PUSH_TITLE_LEN),
+          body: sanitizeTextForPush(
+            `${actorSafe} created a new lead. Tap to view details.`,
+            MAX_PUSH_BODY_LEN
+          )
+        };
+      }
       return {
-        title: 'New Lead Assigned',
-        body: 'You have a new lead assignment in Neuways CRM. Tap to view workflow.'
-      };
-    case 'LEAD_REASSIGNED':
-      return {
-        title: 'Lead Reassigned',
-        body: 'A lead assignment has been updated for your queue. Tap to open.'
-      };
-    case 'RETURNING_CUSTOMER_RE_ENQUIRY':
-    case 'DUPLICATE_ENQUIRY':
-      return {
-        title: 'Returning Lead Alert',
-        body: 'A returning customer enquiry update requires review in Neuways CRM.'
-      };
-    case 'NEW_FOLLOW_UP':
-    case 'FOLLOW_UP_REMINDER':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Follow-up in 5 Minutes', MAX_PUSH_TITLE_LEN),
-        body: 'A scheduled customer follow-up requires your attention in Neuways CRM.'
-      };
-    case 'FOLLOW_UP_DUE':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Follow-up Due Now', MAX_PUSH_TITLE_LEN),
-        body: 'Your scheduled customer follow-up is due now. Tap to open workflow.'
-      };
-    case 'FOLLOW_UP_OVERDUE':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Overdue Follow-up Alert', MAX_PUSH_TITLE_LEN),
-        body: 'A scheduled follow-up is overdue. Open Neuways CRM to take action.'
-      };
-    case 'CALLBACK_REMINDER':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Callback Reminder', MAX_PUSH_TITLE_LEN),
-        body: 'A scheduled customer callback is due in Neuways CRM. Tap to view lead.'
-      };
-    case 'TASK_ASSIGNED':
-    case 'TASK_DEADLINE_APPROACHING':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Task Reminder', MAX_PUSH_TITLE_LEN),
-        body: 'You have an upcoming follow-up task due soon in Neuways CRM.'
-      };
-    case 'TASK_OVERDUE':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Task Overdue', MAX_PUSH_TITLE_LEN),
-        body: 'A follow-up task has passed its scheduled deadline. Tap to update.'
-      };
-    case 'TASK_COMPLETED':
-      return {
-        title: 'Task Completed',
-        body: 'A CRM follow-up task was marked completed.'
-      };
-    case 'PERSONAL_REMINDER':
-    case 'PERSONAL_REMINDER_DUE':
-      return {
-        title: sanitizeTextForPush(notification.title || 'Personal Reminder', MAX_PUSH_TITLE_LEN),
+        title: sanitizeTextForPush(`Lead Assigned${refSuffix}`, MAX_PUSH_TITLE_LEN),
         body: sanitizeTextForPush(
-          notification.message || 'You have a scheduled personal reminder in Neuways CRM.',
+          `${assigneeSafe || 'An employee'} received a new lead. Tap to view assignment details.`,
           MAX_PUSH_BODY_LEN
         )
       };
+    }
+    case 'LEAD_REASSIGNED': {
+      const isTargetAssignee = !meta.isSupervisorSummary && msgLower.includes('to you');
+      return {
+        title: sanitizeTextForPush(`Lead Reassigned${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: isTargetAssignee
+          ? 'A lead has been reassigned to you. Tap to open the workflow.'
+          : sanitizeTextForPush(
+              `${actorSafe} reassigned a lead${assigneeSafe ? ` to ${assigneeSafe}` : ''}. Tap to view details.`,
+              MAX_PUSH_BODY_LEN
+            )
+      };
+    }
+    case 'NEW_ACTIVITY': {
+      const outcomeSafe = sanitizeTextForPush(String(meta.outcomeLabel || 'Interaction Update'), 60) || 'Interaction Update';
+      const nextTime = formatDisplayTimeIst(meta.nextFollowUpTime);
+      return {
+        title: sanitizeTextForPush(`${outcomeSafe}${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          nextTime
+            ? `${actorSafe} updated the lead. Next follow-up at ${nextTime}.`
+            : `${actorSafe} updated the lead. Tap to view the interaction.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'RETURNING_CUSTOMER_RE_ENQUIRY':
+    case 'DUPLICATE_ENQUIRY':
+      return {
+        title: sanitizeTextForPush(
+          notification.type === 'DUPLICATE_ENQUIRY'
+            ? `Duplicate Enquiry${refSuffix}`
+            : `Returning Lead Alert${refSuffix}`,
+          MAX_PUSH_TITLE_LEN
+        ),
+        body: 'A returning customer enquiry update requires review in Neuways CRM.'
+      };
+    case 'NEW_FOLLOW_UP': {
+      const purposeRaw = String(meta.purpose || 'follow-up').toLowerCase();
+      const purposeNoun =
+        purposeRaw === 'call' ? 'callback' : purposeRaw === 'meeting' ? 'meeting' : purposeRaw === 'site_visit' ? 'site visit' : 'follow-up';
+      const scheduleSuffix = dateLabel && timeIst ? ` for ${dateLabel} at ${timeIst}` : timeIst ? ` at ${timeIst}` : '';
+      return {
+        title: sanitizeTextForPush(`Next Follow-up Scheduled${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          `${actorSafe} scheduled a ${purposeNoun}${scheduleSuffix}.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'FOLLOW_UP_REMINDER':
+    case 'CALLBACK_REMINDER':
+    case 'TASK_DEADLINE_APPROACHING': {
+      const sourceCat = String(meta.sourceCategory || (notification.type === 'CALLBACK_REMINDER' ? 'CALLBACK' : 'FOLLOW_UP'));
+      const noun = sourceCat === 'MEETING' ? 'Meeting' : sourceCat === 'SITE_VISIT' ? 'Site visit' : sourceCat === 'CALLBACK' ? 'Callback' : 'Follow-up';
+      const offsetMin = Number(meta.reminderOffsetMinutes || 5);
+      const offsetLabel = offsetMin >= 60 ? `${Math.round(offsetMin / 60)} Hour` : `${Math.max(1, offsetMin)} Minutes`;
+      return {
+        title: sanitizeTextForPush(`${noun} in ${offsetLabel}${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          timeIst ? `Your ${noun.toLowerCase()} is scheduled for ${timeIst}.` : `Your ${noun.toLowerCase()} is coming up soon.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'FOLLOW_UP_DUE':
+    case 'MEETING_DUE':
+    case 'SITE_VISIT_DUE': {
+      const noun = notification.type === 'MEETING_DUE' ? 'Meeting' : notification.type === 'SITE_VISIT_DUE' ? 'Site Visit' : 'Follow-up';
+      return {
+        title: sanitizeTextForPush(`${noun} Due Now${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          timeIst ? `Your scheduled ${noun.toLowerCase()} at ${timeIst} is due now.` : `Your scheduled ${noun.toLowerCase()} is due now. Tap to open workflow.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'FOLLOW_UP_OVERDUE':
+    case 'TASK_OVERDUE': {
+      const sourceCat = String(meta.sourceCategory || '');
+      const noun = sourceCat === 'MEETING' ? 'meeting' : sourceCat === 'SITE_VISIT' ? 'site visit' : sourceCat === 'CALLBACK' ? 'callback' : 'follow-up';
+      const isSup = Boolean(meta.isSupervisorSummary);
+      return {
+        title: sanitizeTextForPush(`Follow-up Overdue${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          isSup
+            ? `${ownerSafe}'s scheduled ${noun}${timeIst ? ` at ${timeIst}` : ''} is overdue.`
+            : `Your scheduled ${noun}${timeIst ? ` at ${timeIst}` : ''} is still pending.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'TASK_ASSIGNED':
+      return {
+        title: sanitizeTextForPush(`Task Assigned${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(`${actorSafe} assigned a follow-up task. Tap to open.`, MAX_PUSH_BODY_LEN)
+      };
+    case 'TASK_COMPLETED':
+      return {
+        title: sanitizeTextForPush(`Task Completed${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(`${actorSafe} completed a CRM follow-up task.`, MAX_PUSH_BODY_LEN)
+      };
+    case 'PERSONAL_REMINDER':
+    case 'PERSONAL_REMINDER_DUE': {
+      const isDue = notification.type === 'PERSONAL_REMINDER_DUE' || meta.timingPhase === 'DUE';
+      return {
+        title: isDue ? 'Personal Reminder Due' : 'Personal Reminder',
+        body: sanitizeTextForPush(
+          timeIst
+            ? `Your personal reminder is due at ${timeIst}. Open CRM to view.`
+            : 'Your personal reminder requires attention. Open CRM to view.',
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
     case 'SITE_VISIT_REQUESTED':
     case 'SITE_VISIT_APPROVAL_REQUIRED':
     case 'SITE_VISIT_CONFIRMED':
     case 'SITE_VISIT_SCHEDULED':
-    case 'SITE_VISIT_DUE':
     case 'SITE_VISIT_CANCELLED':
     case 'SITE_VISIT_COMPLETED':
     case 'MEETING_SCHEDULED':
-    case 'MEETING_DUE':
-    case 'MEETING_CANCELLED':
+    case 'MEETING_CANCELLED': {
+      const isSite = notification.type.startsWith('SITE_VISIT');
+      const isCancel = notification.type.endsWith('CANCELLED');
+      const noun = isSite ? 'Site Visit' : 'Meeting';
+      const label = isCancel ? `${noun} Cancelled` : `${noun} Scheduled`;
+      const whenPart = dateLabel && timeIst ? ` for ${dateLabel} at ${timeIst}` : timeIst ? ` at ${timeIst}` : '';
       return {
-        title: sanitizeTextForPush(notification.title || 'Schedule Update', MAX_PUSH_TITLE_LEN),
-        body: 'A scheduled meeting or site visit requires your attention in Neuways CRM.'
+        title: sanitizeTextForPush(`${label}${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          isCancel
+            ? `${actorSafe} cancelled the ${noun.toLowerCase()}${whenPart}.`
+            : `${actorSafe} scheduled a ${noun.toLowerCase()}${whenPart}.`,
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    }
+    case 'DAILY_WORK_REPORT_REMINDER':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Daily Work Report Pending', MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          notification.message ||
+            'Please submit your daily work report for today before the end of the day.',
+          MAX_PUSH_BODY_LEN
+        )
+      };
+    case 'WORK_REPORT_SUBMITTED':
+      return {
+        title: sanitizeTextForPush(notification.title || 'Daily Work Report Submitted', MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          notification.message || `${actorSafe} submitted the daily work report.`,
+          MAX_PUSH_BODY_LEN
+        )
       };
     case 'DEAL_COMPLETED':
     case 'DEAL_LOST':
     case 'LEAD_REJECTED':
-    case 'WORKFLOW_UPDATE':
+    case 'WORKFLOW_UPDATE': {
+      const evType = String(meta.eventType || '');
+      if (evType === 'DEAL_DONE' || notification.type === 'DEAL_COMPLETED') {
+        return {
+          title: sanitizeTextForPush(`Deal Closed${refSuffix}`, MAX_PUSH_TITLE_LEN),
+          body: sanitizeTextForPush(
+            `${assigneeSafe || actorSafe} closed a deal. Tap to view completed details.`,
+            MAX_PUSH_BODY_LEN
+          )
+        };
+      }
+      if (evType === 'DEAL_LOST' || notification.type === 'DEAL_LOST') {
+        return {
+          title: sanitizeTextForPush(`Deal Lost${refSuffix}`, MAX_PUSH_TITLE_LEN),
+          body: sanitizeTextForPush(`${actorSafe} marked this lead as Deal Lost.`, MAX_PUSH_BODY_LEN)
+        };
+      }
+      if (evType === 'LEAD_REJECTED' || notification.type === 'LEAD_REJECTED') {
+        return {
+          title: sanitizeTextForPush(`Lead Closed${refSuffix}`, MAX_PUSH_TITLE_LEN),
+          body: sanitizeTextForPush(`${actorSafe} updated the lead closure status.`, MAX_PUSH_BODY_LEN)
+        };
+      }
+      if (evType === 'WORK_REPORT_SUBMITTED') {
+        return {
+          title: 'Daily Work Summary',
+          body: sanitizeTextForPush(`${actorSafe} submitted a work summary report.`, MAX_PUSH_BODY_LEN)
+        };
+      }
       return {
-        title: sanitizeTextForPush(notification.title || 'Deal & Workflow Update', MAX_PUSH_TITLE_LEN),
-        body: 'Lead workflow progress was updated in Neuways CRM. Tap to open details.'
+        title: sanitizeTextForPush(`Workflow Updated${refSuffix}`, MAX_PUSH_TITLE_LEN),
+        body: sanitizeTextForPush(
+          `${actorSafe} updated the lead workflow. Tap to open details.`,
+          MAX_PUSH_BODY_LEN
+        )
       };
+    }
     case 'TEST_NOTIFICATION':
       return {
         title: sanitizeTextForPush(notification.title || 'Neuways CRM Test Push', MAX_PUSH_TITLE_LEN),
@@ -185,12 +439,15 @@ const getSafePushCopy = (notification: {
     case 'MANAGER_ESCALATION':
     case 'SYSTEM_ALERT':
       return {
-        title: sanitizeTextForPush(notification.title || 'Escalation Alert', MAX_PUSH_TITLE_LEN),
-        body: 'High-priority CRM escalation requires supervisor attention.'
+        title: sanitizeTextForPush(
+          notification.type === 'SYSTEM_ALERT' ? `CRM Alert${refSuffix}` : `Escalation Alert${refSuffix}`,
+          MAX_PUSH_TITLE_LEN
+        ),
+        body: 'High-priority CRM update requires supervisor attention.'
       };
     default:
       return {
-        title: sanitizeTextForPush(notification.title || 'Neuways CRM', MAX_PUSH_TITLE_LEN),
+        title: sanitizeTextForPush(`${notification.title || 'Neuways CRM'}${refSuffix}`, MAX_PUSH_TITLE_LEN),
         body: sanitizeTextForPush(notification.message || 'You have a new update in Neuways CRM.', MAX_PUSH_BODY_LEN)
       };
   }
@@ -203,11 +460,13 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'NEW_LEAD_ASSIGNED':
     case 'LEAD_ASSIGNED':
     case 'RETURNING_CUSTOMER_RE_ENQUIRY':
+    case 'DUPLICATE_ENQUIRY':
       return 'leadAssigned';
     case 'LEAD_REASSIGNED':
       return 'leadReassigned';
     case 'NEW_FOLLOW_UP':
     case 'FOLLOW_UP_REMINDER':
+    case 'NEW_ACTIVITY':
       return 'followUpReminder';
     case 'FOLLOW_UP_DUE':
     case 'MEETING_DUE':
@@ -221,6 +480,7 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'TASK_ASSIGNED':
     case 'TASK_DEADLINE_APPROACHING':
     case 'TASK_COMPLETED':
+    case 'DAILY_WORK_REPORT_REMINDER':
       return 'taskReminder';
     case 'TASK_OVERDUE':
     case 'FOLLOW_UP_OVERDUE':
@@ -235,6 +495,7 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'SITE_VISIT_COMPLETED':
       return 'siteVisit';
     case 'WORKFLOW_UPDATE':
+    case 'WORK_REPORT_SUBMITTED':
     case 'DEAL_COMPLETED':
     case 'DEAL_LOST':
     case 'LEAD_REJECTED':
@@ -242,8 +503,6 @@ export const mapNotificationTypeToPreferenceKey = (
     case 'SLA_BREACH':
     case 'MANAGER_ESCALATION':
     case 'SYSTEM_ALERT':
-    case 'DUPLICATE_ENQUIRY':
-    case 'NEW_ACTIVITY':
     default:
       return 'slaEscalation';
   }
@@ -330,6 +589,7 @@ export class FcmDispatchService {
     const deviceName = input.deviceName?.trim() || null;
     const browser = input.browser?.trim().slice(0, 120) || null;
     const userAgent = input.userAgent?.trim().slice(0, 300) || null;
+    const { origin, environment } = normalizeOriginAndEnv(input.origin);
     const now = new Date();
 
     try {
@@ -364,6 +624,8 @@ export class FcmDispatchService {
             deviceName,
             browser,
             userAgent,
+            origin,
+            environment,
             isActive: true,
             lastSeenAt: now,
             invalidatedAt: null,
@@ -384,6 +646,8 @@ export class FcmDispatchService {
               deviceId: saved.deviceId ?? null,
               deviceName: saved.deviceName ?? null,
               browser: saved.browser ?? null,
+              origin: saved.origin ?? origin,
+              environment: saved.environment ?? environment,
               isActive: saved.isActive,
               lastSeenAt: saved.lastSeenAt,
               lastSuccessfulDeliveryAt: saved.lastSuccessfulDeliveryAt ?? null
@@ -522,6 +786,8 @@ export class FcmDispatchService {
       deviceId: string | null;
       deviceName: string | null;
       browser: string | null;
+      origin: string | null;
+      environment: DeviceTokenEnvironment;
       isActive: boolean;
       lastSeenAt: Date;
       lastSuccessfulDeliveryAt: Date | null;
@@ -537,7 +803,7 @@ export class FcmDispatchService {
 
     try {
       const rows = (await DeviceToken.find({ userId: new Types.ObjectId(userId) })
-        .select('_id platform deviceId deviceName browser isActive lastSeenAt lastSuccessfulDeliveryAt')
+        .select('_id platform deviceId deviceName browser origin environment isActive lastSeenAt lastSuccessfulDeliveryAt')
         .sort({ isActive: -1, lastSeenAt: -1 })
         .limit(20)) as IDeviceToken[];
 
@@ -550,6 +816,8 @@ export class FcmDispatchService {
           deviceId: row.deviceId ?? null,
           deviceName: row.deviceName ?? null,
           browser: row.browser ?? null,
+          origin: row.origin ?? null,
+          environment: row.environment || 'unknown',
           isActive: Boolean(row.isActive),
           lastSeenAt: row.lastSeenAt,
           lastSuccessfulDeliveryAt: row.lastSuccessfulDeliveryAt ?? null
@@ -816,8 +1084,18 @@ export class FcmDispatchService {
     }
   ): Promise<void> {
     try {
+      const deliveryStage =
+        status === 'SENT' || status === 'PARTIAL'
+          ? 'FCM_ACCEPTED'
+          : status === 'FAILED'
+            ? options?.nextRetryAt
+              ? 'RETRY_PENDING'
+              : 'FAILED'
+            : 'SKIPPED';
+
       const setPayload: Record<string, unknown> = {
         deliveryStatus: status,
+        deliveryStage,
         deliveryAttempts: attempts,
         nextRetryAt: options?.nextRetryAt ?? null,
         lastDeliveryError: options?.lastError ?? null
@@ -903,29 +1181,50 @@ export class FcmDispatchService {
       userId: new Types.ObjectId(recipientIdStr),
       isActive: true
     };
+    const requestedDeviceId =
+      notif.metadata && typeof (notif.metadata as Record<string, unknown>).targetDeviceId === 'string'
+        ? String((notif.metadata as Record<string, unknown>).targetDeviceId)
+        : '';
+    if (requestedDeviceId) {
+      tokenFilter.deviceId = requestedDeviceId;
+    }
     if (targetTokens && targetTokens.length > 0) {
       tokenFilter.token = { $in: targetTokens };
     }
 
-    const tokenRows = (await DeviceToken.find(tokenFilter).select('token platform deviceId')) as Array<{
+    const tokenRows = (await DeviceToken.find(tokenFilter).select('token platform deviceId origin environment')) as Array<{
       token: string;
       platform: DevicePlatform;
       deviceId?: string | null;
+      origin?: string | null;
+      environment?: DeviceTokenEnvironment;
     }>;
 
     const alreadyAcceptedSuffixes = new Set(
       (notif.deviceResults || []).filter((r) => r.accepted).map((r) => r.tokenSuffix)
     );
 
+    const isProdRuntime = env.NODE_ENV === 'production';
+    const allowLocalhostPush = env.ALLOW_LOCALHOST_PUSH === 'true';
+    const allowProdFromDev = env.ALLOW_PROD_PUSH_FROM_DEV === 'true';
+    const isDevRuntime = env.NODE_ENV === 'development';
+
     const tokenMetaMap = new Map<string, { platform: DevicePlatform; deviceId: string | null }>();
     for (const row of tokenRows || []) {
-      if (row.token) {
-        if (!tokenMetaMap.has(row.token)) {
-          tokenMetaMap.set(row.token, {
-            platform: row.platform,
-            deviceId: row.deviceId ?? null
-          });
-        }
+      if (!row.token) continue;
+      const tokenEnv =
+        row.environment || (row.origin ? normalizeOriginAndEnv(row.origin).environment : 'unknown');
+      if (isProdRuntime && !allowLocalhostPush && (tokenEnv === 'development' || isLocalhostOrigin(row.origin))) {
+        continue;
+      }
+      if (isDevRuntime && !allowProdFromDev && tokenEnv === 'production') {
+        continue;
+      }
+      if (!tokenMetaMap.has(row.token)) {
+        tokenMetaMap.set(row.token, {
+          platform: row.platform,
+          deviceId: row.deviceId ?? null
+        });
       }
     }
 
@@ -959,14 +1258,22 @@ export class FcmDispatchService {
     const pushCopy = getSafePushCopy({
       type: notif.type,
       title: notif.title,
-      message: notif.message || notif.body || ''
+      message: notif.message || notif.body || '',
+      relatedEnquiryId: notif.relatedEnquiryId,
+      entityId: notif.entityId,
+      senderName: notif.senderName,
+      metadata: (notif.metadata || {}) as Record<string, unknown>
     });
 
     const entityIdStr = notif.entityId?.toString() || notif.relatedEnquiryId?.toString() || '';
     const linkPath = notif.link || '/notifications';
     const notifIdStr = notif._id ? notif._id.toString() : notificationId;
-    const notificationTag = `${notif.type}_${entityIdStr || notifIdStr}`;
+    const notificationTag = `crm_${notifIdStr}`;
     const timestampIso = new Date().toISOString();
+    const webPushTtlSeconds = resolveSafePushWebTtlSeconds(notif.type);
+    const httpsPublicOrigin = resolveHttpsPublicOrigin();
+    const webPushFcmLink =
+      httpsPublicOrigin && linkPath.startsWith('/') ? `${httpsPublicOrigin}${linkPath}` : undefined;
 
     const stringDataPayload: Record<string, string> = {
       notificationId: notifIdStr,
@@ -1041,11 +1348,9 @@ export class FcmDispatchService {
         webpush: {
           headers: {
             Urgency: isUrgentOrHigh ? 'high' : 'normal',
-            TTL: '86400'
+            TTL: String(webPushTtlSeconds)
           },
-          fcmOptions: {
-            link: linkPath
-          }
+          ...(webPushFcmLink ? { fcmOptions: { link: webPushFcmLink } } : {})
         }
       };
 
@@ -1093,6 +1398,9 @@ export class FcmDispatchService {
               this.metrics.quotaExceededEvents += 1;
               this.metrics.transientFailures += 1;
               transientFailedTokens.push(tok);
+            } else if (errCode === 'messaging/invalid-argument') {
+              // Payload error (never deactivate valid push tokens on invalid-argument)
+              this.metrics.transientFailures += 1;
             } else if (TRANSIENT_ERROR_CODES.has(errCode) || !errCode.startsWith('messaging/invalid-')) {
               this.metrics.transientFailures += 1;
               transientFailedTokens.push(tok);

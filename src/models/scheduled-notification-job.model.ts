@@ -7,6 +7,7 @@ export type ScheduledJobCategory =
   | 'SITE_VISIT'
   | 'CALLBACK'
   | 'PERSONAL_REMINDER'
+  | 'DAILY_WORK_REPORT_REMINDER'
   | 'TEST_REMINDER';
 
 export type ScheduledJobTimingPhase = 'ADVANCE' | 'DUE' | 'OVERDUE';
@@ -78,7 +79,7 @@ const scheduledNotificationJobSchema = new Schema<IScheduledNotificationJob>(
     sourceCategory: {
       type: String,
       required: true,
-      enum: ['FOLLOW_UP', 'MEETING', 'SITE_VISIT', 'CALLBACK', 'PERSONAL_REMINDER', 'TEST_REMINDER']
+      enum: ['FOLLOW_UP', 'MEETING', 'SITE_VISIT', 'CALLBACK', 'PERSONAL_REMINDER', 'DAILY_WORK_REPORT_REMINDER', 'TEST_REMINDER']
     },
     timingPhase: {
       type: String,

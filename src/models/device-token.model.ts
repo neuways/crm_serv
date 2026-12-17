@@ -1,6 +1,7 @@
 import { Schema, model, Document, Types } from 'mongoose';
 
 export type DevicePlatform = 'web' | 'android' | 'ios';
+export type DeviceTokenEnvironment = 'production' | 'development' | 'unknown';
 
 export interface IDeviceToken extends Document {
   userId: Types.ObjectId;
@@ -10,6 +11,8 @@ export interface IDeviceToken extends Document {
   deviceName?: string | null;
   browser?: string | null;
   userAgent?: string | null;
+  origin?: string | null;
+  environment?: DeviceTokenEnvironment;
   isActive: boolean;
   lastSeenAt: Date;
   lastSuccessfulDeliveryAt?: Date | null;
@@ -64,6 +67,17 @@ const deviceTokenSchema = new Schema<IDeviceToken>(
       default: null,
       trim: true,
       maxlength: [300, 'userAgent length exceeded']
+    },
+    origin: {
+      type: String,
+      default: null,
+      trim: true,
+      maxlength: [255, 'origin length exceeded']
+    },
+    environment: {
+      type: String,
+      enum: ['production', 'development', 'unknown'],
+      default: 'unknown'
     },
     isActive: {
       type: Boolean,

@@ -1,7 +1,7 @@
 import mongoose, { Types } from 'mongoose';
 import * as xlsx from 'xlsx';
 import { BulkImport, IBulkImport, IImportRowError, BulkImportStatus } from '../models/bulk-import.model.js';
-import { Enquiry, IEnquiry, PreferredContactMethod } from '../models/enquiry.model.js';
+import { Enquiry, IEnquiry, PreferredContactMethod, normalizeLeadSource } from '../models/enquiry.model.js';
 import { FollowUpTask } from '../models/follow-up-task.model.js';
 import { EnquiryActivity } from '../models/enquiry-activity.model.js';
 import { User, IUser, extractNormalized10DigitPhone } from '../models/user.model.js';
@@ -1190,7 +1190,7 @@ export class BulkImportService {
             budgetMin,
             budgetMax,
             description: rawDesc || undefined,
-            source: rawSource || 'Bulk Upload',
+            source: normalizeLeadSource(rawSource) || 'Bulk Upload',
             preferredContactMethod: validMethod,
             preferredContactTiming: rawTiming || undefined,
             status: 'ACTIVE',
@@ -1318,7 +1318,7 @@ export class BulkImportService {
                     requirement: rawReq,
                     budgetMin,
                     budgetMax,
-                    source: rawSource || 'Bulk Upload',
+                    source: normalizeLeadSource(rawSource) || 'Bulk Upload',
                     preferredContactMethod: validMethod,
                     preferredContactTiming: rawTiming
                   },

@@ -1,6 +1,7 @@
 import { Schema, model, Document, Types } from 'mongoose';
 import { env } from '../config/env.js';
 import {
+  NotificationDeliveryStage,
   NotificationDeliveryStatus,
   NotificationEntityType,
   NotificationPriority,
@@ -42,6 +43,8 @@ export const NOTIFICATION_TYPES: readonly NotificationType[] = [
   'LEAD_REJECTED',
   'SLA_BREACH',
   'MANAGER_ESCALATION',
+  'WORK_REPORT_SUBMITTED',
+  'DAILY_WORK_REPORT_REMINDER',
   'TEST_NOTIFICATION'
 ] as const;
 
@@ -72,6 +75,7 @@ export interface INotification extends Document {
   entityId?: Types.ObjectId | null;
   priority: NotificationPriority;
   deliveryStatus: NotificationDeliveryStatus;
+  deliveryStage?: NotificationDeliveryStage;
   deliveryAttempts: number;
   nextRetryAt?: Date | null;
   lastDeliveryError?: string | null;
@@ -79,6 +83,8 @@ export interface INotification extends Document {
   scheduledAt?: Date | null;
   dispatchedAt?: Date | null;
   fcmAcceptedAt?: Date | null;
+  deviceReceivedAt?: Date | null;
+  displayRequestedAt?: Date | null;
   clickedAt?: Date | null;
   deviceResults?: IDeviceDeliveryResult[];
   link?: string | null;
@@ -154,7 +160,7 @@ const notificationSchema = new Schema<INotification>(
     },
     entityType: {
       type: String,
-      enum: ['ENQUIRY', 'FOLLOW_UP_TASK', 'BULK_IMPORT', 'USER', 'SYSTEM', null],
+      enum: ['ENQUIRY', 'FOLLOW_UP_TASK', 'PERSONAL_REMINDER', 'BULK_IMPORT', 'DAILY_WORK_REPORT', 'USER', 'SYSTEM', null],
       default: null
     },
     entityId: {
@@ -179,6 +185,23 @@ const notificationSchema = new Schema<INotification>(
         'UNCONFIGURED'
       ],
       default: 'PENDING'
+    },
+    deliveryStage: {
+      type: String,
+      enum: [
+        'CREATED',
+        'SCHEDULED',
+        'PROCESSING',
+        'FCM_ACCEPTED',
+        'DEVICE_RECEIVED',
+        'DISPLAY_REQUESTED',
+        'READ',
+        'SKIPPED',
+        'RETRY_PENDING',
+        'FAILED',
+        'CANCELLED'
+      ],
+      default: 'CREATED'
     },
     deliveryAttempts: {
       type: Number,
@@ -206,6 +229,14 @@ const notificationSchema = new Schema<INotification>(
       default: null
     },
     fcmAcceptedAt: {
+      type: Date,
+      default: null
+    },
+    deviceReceivedAt: {
+      type: Date,
+      default: null
+    },
+    displayRequestedAt: {
       type: Date,
       default: null
     },

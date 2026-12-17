@@ -257,6 +257,72 @@ export const ALL_CLOSURE_REASONS = Array.from(
   ]),
 ) as string[];
 
+export const DATA_CALLING_LEAD_SOURCE = "DATA_CALLING" as const;
+export const DEFAULT_LEAD_SOURCE = "Website Enquiry" as const;
+
+export const LEAD_SOURCE_OPTIONS = [
+  { value: "Website Enquiry", label: "Website Enquiry" },
+  { value: "Phone Call", label: "Phone Call / Inbound" },
+  { value: "Walk-in", label: "Walk-in Customer" },
+  { value: "Referral", label: "Client Referral" },
+  { value: "Channel Partner", label: "Channel Partner / Broker" },
+  { value: "Digital Campaign", label: "Digital Ad Campaign" },
+  { value: "Social Media", label: "Social Media" },
+  { value: DATA_CALLING_LEAD_SOURCE, label: "Data Calling" },
+] as const;
+
+export const KNOWN_LEAD_SOURCE_VALUES = [
+  "Website Enquiry",
+  "Phone Call",
+  "Walk-in",
+  "Referral",
+  "Channel Partner",
+  "Digital Campaign",
+  "Social Media",
+  DATA_CALLING_LEAD_SOURCE,
+] as const;
+
+export type KnownLeadSource = (typeof KNOWN_LEAD_SOURCE_VALUES)[number];
+export type LeadSource = KnownLeadSource | (string & {});
+
+export const LEAD_SOURCE_LABELS: Record<KnownLeadSource, string> = {
+  "Website Enquiry": "Website Enquiry",
+  "Phone Call": "Phone Call / Inbound",
+  "Walk-in": "Walk-in Customer",
+  Referral: "Client Referral",
+  "Channel Partner": "Channel Partner / Broker",
+  "Digital Campaign": "Digital Ad Campaign",
+  "Social Media": "Social Media",
+  DATA_CALLING: "Data Calling",
+};
+
+/**
+ * Normalizes incoming lead source values while preserving backward compatibility
+ * for existing CRM sources, bulk import sources, and legacy strings.
+ */
+export function normalizeLeadSource(raw?: string | null): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (/^data[\s_-]*calling$/i.test(trimmed)) {
+    return DATA_CALLING_LEAD_SOURCE;
+  }
+  return trimmed;
+}
+
+/**
+ * Formats stored lead source values into human-readable display labels.
+ */
+export function formatLeadSourceLabel(source?: string | null): string {
+  if (typeof source !== "string") return "";
+  const trimmed = source.trim();
+  if (!trimmed) return "";
+  if (trimmed === DATA_CALLING_LEAD_SOURCE) {
+    return LEAD_SOURCE_LABELS.DATA_CALLING;
+  }
+  return LEAD_SOURCE_LABELS[trimmed as KnownLeadSource] || trimmed;
+}
+
 export interface IRejectionDetails {
   closureType?: ClosureType;
   reason: string;
@@ -1041,6 +1107,7 @@ enquirySchema.index({
 });
 enquirySchema.index({ unassignedReason: 1 });
 enquirySchema.index({ createdById: 1, createdAt: -1 });
+enquirySchema.index({ createdById: 1, source: 1, createdAt: -1 });
 enquirySchema.index({ createdAt: -1 });
 enquirySchema.index({ updatedAt: -1 });
 enquirySchema.index({ importId: 1, importRowNumber: 1 }, { sparse: true });

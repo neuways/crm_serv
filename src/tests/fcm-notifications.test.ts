@@ -599,7 +599,9 @@ async function runFcmTests(): Promise<void> {
         Boolean(sentPiiMsg.android?.notification?.title) &&
         sentPiiMsg.apns?.headers?.['apns-priority'] === '10' &&
         sentPiiMsg.webpush?.headers?.TTL === '86400' &&
-        sentPiiMsg.webpush?.fcmOptions?.link === '/sales/leads/123/workflow',
+        sentPiiMsg.data?.link === '/sales/leads/123/workflow' &&
+        (!sentPiiMsg.webpush?.fcmOptions?.link ||
+          sentPiiMsg.webpush.fcmOptions.link.startsWith('https://')),
       'Push notification strips phone/email/currency PII, uses SW-driven webpush data payload, and configures Android/APNs/Webpush delivery options'
     );
 

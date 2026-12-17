@@ -14,10 +14,15 @@ import {
   PersonalReminderRepeat
 } from '../models/personal-reminder.model.js';
 import { User } from '../models/user.model.js';
+import { DailyWorkReport } from '../models/daily-work-report.model.js';
 import { NotificationPreference } from '../models/notification-preference.model.js';
 import { NotificationType } from '../types/notification.types.js';
-import { buildLeadDetailRoute } from '../utils/notification-routes.js';
+import {
+  buildDailyWorkReportRoute,
+  buildLeadDetailRoute
+} from '../utils/notification-routes.js';
 import { zonedDateTimeToUtcDate, getZonedDateTimeParts } from '../utils/followUpSchedule.js';
+import { getIstDateKey } from '../utils/istDate.js';
 import { sanitizeErrorMessage } from '../config/db.js';
 import { notificationService } from './notification.service.js';
 
@@ -333,6 +338,138 @@ export class NotificationJobService {
   ): Promise<number> {
     if (!userId || !Types.ObjectId.isValid(userId)) return 0;
     return this.cancelPendingJobsByFilter({ recipientId: new Types.ObjectId(userId) }, reason, now);
+  }
+
+  /**
+   * Cancels any pending 7:00 PM Daily Work Report reminder job once an employee submits.
+   */
+  async cancelDailyWorkReportReminderJob(
+    employeeId: string,
+    reportDate: string,
+    now: Date = new Date()
+  ): Promise<number> {
+    if (!employeeId || !Types.ObjectId.isValid(employeeId) || !reportDate) return 0;
+    return this.cancelPendingJobsByFilter(
+      {
+        deduplicationKey: `daily_report_reminder_${employeeId}_${reportDate}`
+      },
+      'REPORT_SUBMITTED',
+      now
+    );
+  }
+
+  /**
+   * Ensures durable 7:00 PM IST Daily Work Report reminder jobs exist for all active
+   * required employees whose today report is PENDING or DRAFT.
+   * Safe for multi-worker execution, restarts, and same-day catch-up after downtime.
+   */
+  async ensureDailyWorkReportReminderJobs(
+    now: Date = new Date()
+  ): Promise<{ scheduled: number; skippedSubmitted: number }> {
+    if (!isDbOrMockAvailable(ScheduledNotificationJob) || !isDbOrMockAvailable(User)) {
+      return { scheduled: 0, skippedSubmitted: 0 };
+    }
+
+    const istParts = getZonedDateTimeParts(now, CRM_BUSINESS_TIMEZONE);
+    // Only schedule/trigger from 7:00 PM IST onwards on the current IST reporting day
+    if (istParts.hour < 19) {
+      return { scheduled: 0, skippedSubmitted: 0 };
+    }
+
+    const todayKey = istParts.dateKey;
+    const sevenPmUtc = zonedDateTimeToUtcDate(todayKey, '19:00', CRM_BUSINESS_TIMEZONE);
+    if (!sevenPmUtc) {
+      return { scheduled: 0, skippedSubmitted: 0 };
+    }
+
+    const execLean = async (q: any) => {
+      if (!q) return [];
+      const cur = typeof q.lean === 'function' ? q.lean() : q;
+      return (await cur) || [];
+    };
+
+    const activeEmployees = await execLean(
+      User.find({
+        role: { $in: ['MANAGER', 'TEAM_LEADER', 'SALES'] },
+        isActive: true
+      }).select('_id role name isActive createdAt')
+    );
+
+    if (!activeEmployees || activeEmployees.length === 0) {
+      return { scheduled: 0, skippedSubmitted: 0 };
+    }
+
+    const eligibleEmployees = activeEmployees.filter((emp: any) => {
+      if (emp.isActive === false) return false;
+      if (emp.createdAt) {
+        const joinedKey = getIstDateKey(new Date(emp.createdAt));
+        if (joinedKey > todayKey) return false;
+      }
+      return true;
+    });
+
+    if (eligibleEmployees.length === 0) {
+      return { scheduled: 0, skippedSubmitted: 0 };
+    }
+
+    const empObjectIds = eligibleEmployees
+      .map((e: any) => (e._id ? e._id.toString() : e.id))
+      .filter((id: string) => Types.ObjectId.isValid(id))
+      .map((id: string) => new Types.ObjectId(id));
+
+    const todaysReports = isDbOrMockAvailable(DailyWorkReport)
+      ? await execLean(
+          DailyWorkReport.find({
+            employeeId: { $in: empObjectIds },
+            reportDate: todayKey
+          }).select('employeeId status')
+        )
+      : [];
+
+    const submittedSet = new Set<string>();
+    for (const rep of todaysReports || []) {
+      if (rep.status === 'SUBMITTED') {
+        const eid = rep.employeeId ? rep.employeeId.toString() : '';
+        if (eid) submittedSet.add(eid);
+      }
+    }
+
+    let scheduled = 0;
+    let skippedSubmitted = 0;
+
+    for (const emp of eligibleEmployees) {
+      const empId = (emp._id || emp.id)?.toString();
+      if (!empId || !Types.ObjectId.isValid(empId)) continue;
+
+      if (submittedSet.has(empId)) {
+        skippedSubmitted += 1;
+        await this.cancelDailyWorkReportReminderJob(empId, todayKey, now);
+        continue;
+      }
+
+      const deduplicationKey = `daily_report_reminder_${empId}_${todayKey}`;
+      const job = await this.upsertScheduledJob({
+        recipientId: new Types.ObjectId(empId),
+        sourceCategory: 'DAILY_WORK_REPORT_REMINDER',
+        timingPhase: 'DUE',
+        notificationType: 'DAILY_WORK_REPORT_REMINDER',
+        scheduledAt: sevenPmUtc,
+        eventAt: sevenPmUtc,
+        reminderOffsetMinutes: 0,
+        scheduleVersion: 1,
+        deduplicationKey,
+        metadata: {
+          reportDate: todayKey,
+          employeeId: empId,
+          employeeRole: emp.role
+        }
+      });
+      if (job && job.status === 'PENDING') {
+        scheduled += 1;
+      }
+    }
+
+    return { scheduled, skippedSubmitted };
   }
 
   private async upsertScheduledJob(payload: {
@@ -770,8 +907,66 @@ export class NotificationJobService {
         return 'SKIPPED';
       }
 
+      if (job.sourceCategory === 'DAILY_WORK_REPORT_REMINDER') {
+        const reportDate = String(job.metadata?.reportDate || getIstDateKey(job.eventAt));
+        const currentIstDate = getIstDateKey(now);
+        // Never send reminders after the applicable reporting day has ended
+        if (currentIstDate !== reportDate) {
+          await this.markJobTerminal(job._id as Types.ObjectId, 'SKIPPED', now, {
+            cancelReason: 'REPORT_DAY_ENDED'
+          });
+          return 'SKIPPED';
+        }
+
+        // Recheck submission status immediately before dispatch
+        if (isDbOrMockAvailable(DailyWorkReport)) {
+          let reportQuery: any = DailyWorkReport.findOne({
+            employeeId: new Types.ObjectId(recipientIdStr),
+            reportDate
+          });
+          if (typeof reportQuery?.select === 'function') {
+            reportQuery = reportQuery.select('status');
+          }
+          if (typeof reportQuery?.lean === 'function') {
+            reportQuery = reportQuery.lean();
+          }
+          const latestReport = await reportQuery;
+          if (latestReport?.status === 'SUBMITTED') {
+            await this.markJobTerminal(job._id as Types.ObjectId, 'SKIPPED', now, {
+              cancelReason: 'REPORT_ALREADY_SUBMITTED'
+            });
+            return 'SKIPPED';
+          }
+        }
+
+        const created = await notificationService.createNotification({
+          recipient: recipientIdStr,
+          type: 'DAILY_WORK_REPORT_REMINDER',
+          title: 'Daily Work Report Pending',
+          message: 'Please submit your daily work report for today before the end of the day.',
+          entityType: 'DAILY_WORK_REPORT',
+          priority: 'HIGH',
+          link: buildDailyWorkReportRoute(user.role, {
+            tab: 'my-report',
+            date: reportDate
+          }),
+          scheduledAt: job.scheduledAt,
+          idempotencyKey: `daily_report_reminder_${recipientIdStr}_${reportDate}`,
+          metadata: {
+            eventType: 'DAILY_WORK_REPORT_REMINDER',
+            reportDate,
+            employeeId: recipientIdStr
+          }
+        });
+        if (!created) {
+          throw new Error('Daily work report reminder notification creation returned null');
+        }
+        await this.markJobTerminal(job._id as Types.ObjectId, 'SENT', now);
+        return 'SENT';
+      }
+
       if (job.sourceCategory === 'TEST_REMINDER') {
-        await notificationService.createNotification({
+        const created = await notificationService.createNotification({
           recipient: recipientIdStr,
           type: 'TEST_NOTIFICATION',
           title: '1-Minute Test Reminder Delivered',
@@ -787,6 +982,9 @@ export class NotificationJobService {
             dispatchedAt: now.toISOString()
           }
         });
+        if (!created) {
+          throw new Error('Test reminder notification creation returned null');
+        }
         await this.markJobTerminal(job._id as Types.ObjectId, 'SENT', now);
         return 'SENT';
       }
@@ -823,7 +1021,7 @@ export class NotificationJobService {
           ? buildLeadDetailRoute(user.role, reminder.relatedEnquiryId)
           : '/reminders';
 
-        await notificationService.createNotification({
+        const created = await notificationService.createNotification({
           recipient: recipientIdStr,
           type: job.notificationType,
           title,
@@ -843,6 +1041,9 @@ export class NotificationJobService {
             reminderTimeIst: timeLabel
           }
         });
+        if (!created) {
+          throw new Error('Personal reminder notification creation returned null');
+        }
 
         // Advance recurring reminders when the DUE phase completes
         if (isDue && reminder.repeatFrequency && reminder.repeatFrequency !== 'ONCE') {
@@ -942,8 +1143,9 @@ export class NotificationJobService {
           priority = 'URGENT';
         }
 
+        const taskIdStr = job.taskId.toString();
         const link = buildLeadDetailRoute(user.role, enquiry._id);
-        await notificationService.createNotification({
+        const created = await notificationService.createNotification({
           recipient: recipientIdStr,
           type: job.notificationType,
           title,
@@ -958,14 +1160,71 @@ export class NotificationJobService {
           scheduledAt: job.scheduledAt,
           idempotencyKey: `job_${job.deduplicationKey}`,
           metadata: {
-            taskId: job.taskId.toString(),
+            taskId: taskIdStr,
             timingPhase: job.timingPhase,
             sourceCategory: job.sourceCategory,
             eventAt: job.eventAt.toISOString(),
             eventTimeIst: timeLabel,
-            reminderOffsetMinutes: job.reminderOffsetMinutes
+            reminderOffsetMinutes: job.reminderOffsetMinutes,
+            ownerId: recipientIdStr,
+            ownerName: user.name
           }
         });
+        if (!created) {
+          throw new Error('Follow-up reminder notification creation returned null');
+        }
+
+        // Phase 1 Rule E: Overdue alerts (+15m) also notify authorized reporting hierarchy and active Admins
+        if (job.timingPhase === 'OVERDUE') {
+          try {
+            const supRecipients = await notificationService.resolveEventRecipients({
+              actor: { id: recipientIdStr, name: user.name || 'Employee', role: user.role },
+              enquiry: {
+                _id: enquiry._id,
+                assignedTo: recipientIdStr,
+                managerId: (enquiry as any).managerId
+              },
+              subjectUserId: recipientIdStr,
+              includeActorHierarchy: false,
+              includeSubjectHierarchy: true,
+              includeActiveAdmins: true
+            });
+            const ownerDisplayName = user.name || 'Assigned Agent';
+            await Promise.allSettled(
+              supRecipients
+                .filter((rec) => rec.id !== recipientIdStr)
+                .map((sup) =>
+                  notificationService.createNotification({
+                    recipient: sup.id,
+                    type: job.notificationType,
+                    title: `Overdue ${categoryNoun}: ${enquiry.name}`,
+                    message: `${ownerDisplayName}'s scheduled ${categoryNoun.toLowerCase()} for "${enquiry.name}" (${timeLabel} IST) is overdue.`,
+                    relatedEnquiryId: enquiry._id,
+                    relatedCustomerName: enquiry.name,
+                    relatedStage: enquiry.currentStage || 'FOLLOW_UP',
+                    entityType: 'FOLLOW_UP_TASK',
+                    entityId: job.taskId,
+                    priority: 'URGENT',
+                    link: buildLeadDetailRoute(sup.role, enquiry._id),
+                    scheduledAt: job.scheduledAt,
+                    idempotencyKey: `job_${job.deduplicationKey}_sup_${sup.id}`,
+                    metadata: {
+                      taskId: taskIdStr,
+                      timingPhase: job.timingPhase,
+                      sourceCategory: job.sourceCategory,
+                      eventAt: job.eventAt.toISOString(),
+                      eventTimeIst: timeLabel,
+                      ownerId: recipientIdStr,
+                      ownerName: ownerDisplayName,
+                      isSupervisorSummary: true
+                    }
+                  })
+                )
+            );
+          } catch {
+            // Non-blocking escalation: primary owner alert succeeded
+          }
+        }
 
         await this.markJobTerminal(job._id as Types.ObjectId, 'SENT', now);
         return 'SENT';

@@ -314,9 +314,26 @@ async function runAllTests() {
   };
 
   FollowUpTask.countDocuments = (async () => 0) as any;
+  (FollowUpTask as any).find = (query: any = {}) => {
+    const results = taskStore.filter(
+      (t) =>
+        (!query?.enquiryId || t.enquiryId?.toString() === query.enquiryId.toString()) &&
+        (!query?.status?.$in || query.status.$in.includes(t.status))
+    );
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      limit: () => chain,
+      lean: () => Promise.resolve(results),
+      then: (res: any) => res(results)
+    };
+    return chain;
+  };
   FollowUpTask.prototype.save = async function (this: any) {
     if (!this._id) this._id = new Types.ObjectId();
-    taskStore.push(this);
+    if (!taskStore.some((t) => t._id?.toString() === this._id.toString())) {
+      taskStore.push(this);
+    }
     return this;
   };
 
@@ -1616,13 +1633,27 @@ async function runAllTests() {
     currentStage: 'FOLLOW_UP',
     __v: 1
   });
-  const intraRes42 = await enquiryService.assignEnquiry(
+  // Active Assignment Lock enforces that a Manager cannot reassign a lead already assigned to an agent;
+  // Admin retains organization-wide override for intra-team reassignment.
+  const lockedIntraRes42 = await enquiryService.assignEnquiry(
     enq42IntraId.toString(),
     salesAgent2Id.toString(),
     managerActor
   );
-  assert.strictEqual(intraRes42.success, true, 'Manager intra-team reassignment from Sales Agent 1 to Sales Agent 2 succeeds in Scenario 42');
-  pass('Scenario 42: Manager assignment blocks cross-team leads (403) and notifies Sales Agent 2 and active Admins for authorized team leads');
+  assert.strictEqual(lockedIntraRes42.success, false, 'Manager intra-team reassignment of agent-held lead is blocked by Assignment Lock');
+  assert.strictEqual(lockedIntraRes42.statusCode, 403, 'Returns 403 Forbidden for locked agent-held lead');
+
+  const agent2BeforeAdmin42 = countNotifsFor(salesAgent2Id);
+  const adminBeforeAdmin42 = countNotifsFor(adminId);
+  const intraRes42 = await enquiryService.assignEnquiry(
+    enq42IntraId.toString(),
+    salesAgent2Id.toString(),
+    adminActor
+  );
+  assert.strictEqual(intraRes42.success, true, 'Admin intra-team reassignment from Sales Agent 1 to Sales Agent 2 succeeds in Scenario 42');
+  assert.strictEqual(countNotifsFor(salesAgent2Id), agent2BeforeAdmin42 + 1, 'Reassigned Sales Agent 2 receives notification');
+  assert.strictEqual(countNotifsFor(adminId), adminBeforeAdmin42 + 1, 'Active Admin receives reassignment notification');
+  pass('Scenario 42: Manager assignment blocks cross-team & locked agent leads (403) while authorized assignments & Admin intra-team reassignments notify recipients cleanly');
 
   // =============================================================
   // SECTION 9: Next Follow-up Scheduled Notifications

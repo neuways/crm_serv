@@ -11,6 +11,7 @@ import { propertyMappingRouter } from "./routes/property-mapping.routes.js";
 import { bulkImportRouter } from "./routes/bulk-import.routes.js";
 import { teamPerformanceRouter } from "./routes/team-performance.routes.js";
 import { personalReminderRouter } from "./routes/personal-reminder.routes.js";
+import { dailyWorkReportRouter } from "./routes/daily-work-report.routes.js";
 import { parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
@@ -114,6 +115,9 @@ export const createApp = (): Application => {
 
   // Protected Hierarchy-Based Team Performance & Assignment Attribution Routes
   app.use("/api/v1/team-performance", teamPerformanceRouter);
+
+  // Protected Daily Work Report (EOD) Routes
+  app.use("/api/v1/daily-work-reports", dailyWorkReportRouter);
 
   // 5. Centralized Error Handling Middleware (including HTTP 413 Payload Too Large)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

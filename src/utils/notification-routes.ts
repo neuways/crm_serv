@@ -6,7 +6,8 @@ export type NotificationRouteKind =
   | 'COMPLETED_DEAL'
   | 'REJECTED_LEADS'
   | 'LEADS_LIST'
-  | 'ACTIVITIES';
+  | 'ACTIVITIES'
+  | 'DAILY_WORK_REPORT';
 
 export interface BuildNotificationRouteOptions {
   role?: string | null;
@@ -195,6 +196,24 @@ export function buildActivitiesRoute(
 }
 
 /**
+ * Builds the authorized Daily Work Report route verified against AppRoutes.tsx:
+ * - ADMIN       -> /admin/daily-work-report
+ * - MANAGER     -> /manager/daily-work-report
+ * - TEAM_LEADER -> /team-leader/daily-work-report
+ * - SALES       -> /sales/daily-work-report
+ * - Fallback    -> /daily-work-report
+ */
+export function buildDailyWorkReportRoute(
+  role?: string | null,
+  query?: Record<string, string | number | null | undefined>
+): string {
+  const normalizedRole = normalizeNotificationRole(role);
+  const prefix = getRoleRoutePrefix(normalizedRole);
+  const basePath = prefix ? `${prefix}/daily-work-report` : '/daily-work-report';
+  return appendQueryParams(basePath, query);
+}
+
+/**
  * Centralized role-aware notification route builder entry point.
  */
 export function buildNotificationRoute(options: BuildNotificationRouteOptions): string {
@@ -213,6 +232,8 @@ export function buildNotificationRoute(options: BuildNotificationRouteOptions): 
       break;
     case 'ACTIVITIES':
       return buildActivitiesRoute(role, query);
+    case 'DAILY_WORK_REPORT':
+      return buildDailyWorkReportRoute(role, query);
     case 'LEAD_DETAIL':
     default:
       path = buildLeadDetailRoute(role, leadId);

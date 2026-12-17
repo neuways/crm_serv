@@ -27,6 +27,15 @@ import {
   BOOKED_OUTER_SIDE_REASONS,
   JourneyMilestoneKey,
   IJourneyMilestoneRecord,
+  DATA_CALLING_LEAD_SOURCE,
+  DEFAULT_LEAD_SOURCE,
+  LEAD_SOURCE_OPTIONS,
+  KNOWN_LEAD_SOURCE_VALUES,
+  KnownLeadSource,
+  LeadSource,
+  LEAD_SOURCE_LABELS,
+  normalizeLeadSource,
+  formatLeadSourceLabel,
 } from "../models/enquiry.model.js";
 import type { FollowUpBucket } from "../utils/followUpSchedule.js";
 
@@ -47,6 +56,15 @@ export {
   FollowUpOutcome,
   JourneyMilestoneKey,
   IJourneyMilestoneRecord,
+  DATA_CALLING_LEAD_SOURCE,
+  DEFAULT_LEAD_SOURCE,
+  LEAD_SOURCE_OPTIONS,
+  KNOWN_LEAD_SOURCE_VALUES,
+  KnownLeadSource,
+  LeadSource,
+  LEAD_SOURCE_LABELS,
+  normalizeLeadSource,
+  formatLeadSourceLabel,
 };
 import { IEnquiryActivity } from "../models/enquiry-activity.model.js";
 import { TaskStatus } from "../models/follow-up-task.model.js";
@@ -63,7 +81,7 @@ export interface CreateEnquiryInput {
   budgetMax?: number;
   description?: string;
   remark?: string;
-  source?: string;
+  source?: LeadSource;
   preferredContactMethod?: PreferredContactMethod;
   preferredContactTiming?: string;
   assignedToId?: string | null;

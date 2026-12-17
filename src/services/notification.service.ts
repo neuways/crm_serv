@@ -142,9 +142,12 @@ export class NotificationService {
       entityId: entityIdStr,
       priority: doc.priority || this.resolveDefaultPriority(doc.type),
       deliveryStatus: (doc.deliveryStatus as NotificationDeliveryStatus) || 'PENDING',
+      deliveryStage: doc.deliveryStage || (doc.isRead ? 'READ' : 'CREATED'),
       scheduledAt: doc.scheduledAt || null,
       dispatchedAt: doc.dispatchedAt || null,
       fcmAcceptedAt: doc.fcmAcceptedAt || null,
+      deviceReceivedAt: doc.deviceReceivedAt || null,
+      displayRequestedAt: doc.displayRequestedAt || null,
       clickedAt: doc.clickedAt || null,
       link: doc.link || null,
       isRead: Boolean(doc.isRead),
@@ -198,6 +201,8 @@ export class NotificationService {
         : enquiryId;
 
       const trimmedMessage = input.message.trim();
+      const isFutureScheduled =
+        Boolean(input.scheduledAt) && new Date(input.scheduledAt as Date).getTime() > Date.now() + 5_000;
       const notification = new Notification({
         recipient: recipientId,
         userId: recipientId,
@@ -213,6 +218,7 @@ export class NotificationService {
         entityType: input.entityType || (enquiryId ? 'ENQUIRY' : 'SYSTEM'),
         entityId,
         priority: input.priority || this.resolveDefaultPriority(input.type),
+        deliveryStage: isFutureScheduled ? 'SCHEDULED' : 'CREATED',
         scheduledAt: input.scheduledAt ?? null,
         link: input.link?.trim() || null,
         isRead: false,
@@ -221,7 +227,9 @@ export class NotificationService {
       });
 
       const saved = await notification.save();
-      fcmDispatchService.enqueueNotification(saved);
+      if (!input.skipAutoEnqueue) {
+        fcmDispatchService.enqueueNotification(saved);
+      }
       return saved;
     } catch (err: any) {
       // E11000 duplicate key race check for idempotencyKey
@@ -355,6 +363,7 @@ export class NotificationService {
 
       notification.isRead = true;
       notification.readAt = new Date();
+      notification.deliveryStage = 'READ';
       await notification.save();
 
       return {
@@ -409,6 +418,7 @@ export class NotificationService {
         notification.isRead = true;
         notification.readAt = now;
       }
+      notification.deliveryStage = 'READ';
       await notification.save();
 
       return {
@@ -426,6 +436,66 @@ export class NotificationService {
   }
 
   /**
+   * Records genuine client/service-worker acknowledgement without falsely marking the notification as read.
+   */
+  async acknowledgeDelivery(
+    notificationId: string,
+    actor: AuthUser,
+    stage: 'DEVICE_RECEIVED' | 'DISPLAY_REQUESTED'
+  ): Promise<MarkReadResult> {
+    try {
+      if (!notificationId || !Types.ObjectId.isValid(notificationId)) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: 'Invalid notification ID format'
+        };
+      }
+
+      const notification = await Notification.findById(notificationId);
+      if (!notification) {
+        return {
+          success: false,
+          statusCode: 404,
+          message: 'Notification not found'
+        };
+      }
+
+      if (notification.recipient.toString() !== actor.id) {
+        return {
+          success: false,
+          statusCode: 403,
+          message: 'Access denied: You cannot acknowledge another employee notification'
+        };
+      }
+
+      const now = new Date();
+      if (!notification.deviceReceivedAt) {
+        notification.deviceReceivedAt = now;
+      }
+      if (stage === 'DISPLAY_REQUESTED' && !notification.displayRequestedAt) {
+        notification.displayRequestedAt = now;
+      }
+      if (notification.deliveryStage !== 'READ') {
+        notification.deliveryStage = stage;
+      }
+      await notification.save();
+
+      return {
+        success: true,
+        notification: this.toResponseItem(notification)
+      };
+    } catch (err: unknown) {
+      console.error('[NotificationService] acknowledgeDelivery error:', sanitizeErrorMessage(err));
+      return {
+        success: false,
+        statusCode: 500,
+        message: 'Failed to record delivery acknowledgement'
+      };
+    }
+  }
+
+  /**
    * Marks all notifications for the authenticated user as read.
    */
   async markAllAsRead(actor: AuthUser): Promise<MarkAllReadResult> {
@@ -438,7 +508,8 @@ export class NotificationService {
         {
           $set: {
             isRead: true,
-            readAt: new Date()
+            readAt: new Date(),
+            deliveryStage: 'READ'
           }
         }
       );
@@ -506,7 +577,7 @@ export class NotificationService {
   /**
    * Resolves normalized recipient records (with roles for role-aware route construction).
    */
-  private async resolveEventRecipients(
+  async resolveEventRecipients(
     options: ResolveHierarchyRecipientsInput
   ): Promise<ResolvedNotificationRecipient[]> {
     return resolveActorAndSubjectRecipients(options);
@@ -635,6 +706,9 @@ export class NotificationService {
                   projectName: cleanProjectName || 'N/A',
                   salesAgentId: actorIdStr,
                   salesAgentName: actorName,
+                  assigneeId: cleanAssigneeId || actorIdStr,
+                  assigneeName: actorName,
+                  isSupervisorSummary: true,
                   creationDate,
                   createdAt: creationDate,
                   createdBy: actorName,
@@ -644,13 +718,18 @@ export class NotificationService {
               };
             }
 
+            const hasExplicitAssignee = Boolean(cleanAssigneeId);
             return {
               recipient: recipient.id,
               sender: actorIdStr,
               senderName: actorName,
-              type: 'NEW_LEAD_ASSIGNED',
-              title: `New Lead Assigned: ${customerName}`,
-              message: `New lead "${customerName}"${projectStr} was assigned to ${assigneeName || 'assignee'}${isRoundRobinAssignment ? ' via Round Robin' : ''}${actorIdStr ? ` by ${actorName} (${actorRoleLabel})` : ''}.`,
+              type: hasExplicitAssignee ? 'NEW_LEAD_ASSIGNED' : 'SYSTEM_ALERT',
+              title: hasExplicitAssignee
+                ? `New Lead Assigned: ${customerName}`
+                : `New Lead Created: ${customerName}`,
+              message: hasExplicitAssignee
+                ? `New lead "${customerName}"${projectStr} was assigned to ${assigneeName || 'assignee'}${isRoundRobinAssignment ? ' via Round Robin' : ''}${actorIdStr ? ` by ${actorName} (${actorRoleLabel})` : ''}.`
+                : `New lead "${customerName}"${projectStr} was created${actorIdStr ? ` by ${actorName} (${actorRoleLabel})` : ''} and awaits assignment.`,
               relatedEnquiryId: enquiryId,
               relatedCustomerName: customerName,
               relatedStage: stage,
@@ -661,6 +740,9 @@ export class NotificationService {
                 leadId: enquiryId,
                 customerName,
                 projectName: cleanProjectName || 'N/A',
+                assigneeId: cleanAssigneeId || undefined,
+                assigneeName: assigneeName || undefined,
+                isSupervisorSummary: true,
                 creationDate,
                 createdAt: creationDate,
                 createdBy: actorName,
@@ -738,6 +820,9 @@ export class NotificationService {
               idempotencyKey: `${keyPrefix}_${enquiryId}_${recipient.id}_${assignmentVersion}`,
               metadata: {
                 ...metadata,
+                assigneeId: cleanAssigneeId,
+                assigneeName: assigneeName || undefined,
+                isSupervisorSummary: true,
                 eventType: isReassignment ? 'LEAD_REASSIGNED' : 'LEAD_ASSIGNED',
                 actorName,
                 actorRole: actor?.role || 'SYSTEM',
@@ -1194,6 +1279,18 @@ export class NotificationService {
             : undefined;
           const assigneeDisplayName = payload.assignedUserName || assigneeNode?.name || 'Sales Agent';
 
+          const dealDoneMeta = {
+            leadId: enquiryId,
+            customerName,
+            projectName: project,
+            eventType: 'DEAL_DONE',
+            actorName,
+            actorRole: actorRoleLabel,
+            assignedUserName: assigneeDisplayName,
+            stage: 'DEAL_DONE',
+            timestamp: new Date().toISOString()
+          };
+
           await this.dispatchToResolvedRecipients(recipients, (recipient) => {
             const link = this.resolveRecipientLink(recipient.role, 'COMPLETED_DEAL', enquiryId);
             if (recipient.role === 'ADMIN') {
@@ -1208,7 +1305,8 @@ export class NotificationService {
                 relatedCustomerName: customerName,
                 relatedStage: 'DEAL_DONE',
                 link,
-                idempotencyKey: `deal_done_admin_${enquiryId}_${recipient.id}`
+                idempotencyKey: `deal_done_admin_${enquiryId}_${recipient.id}`,
+                metadata: dealDoneMeta
               };
             }
             if ((recipient.role === 'MANAGER' || recipient.role === 'TEAM_LEADER') && recipient.id !== assignedToStr) {
@@ -1223,7 +1321,8 @@ export class NotificationService {
                 relatedCustomerName: customerName,
                 relatedStage: 'DEAL_DONE',
                 link,
-                idempotencyKey: `deal_done_mgr_${enquiryId}_${recipient.id}`
+                idempotencyKey: `deal_done_mgr_${enquiryId}_${recipient.id}`,
+                metadata: dealDoneMeta
               };
             }
             return {
@@ -1237,7 +1336,8 @@ export class NotificationService {
               relatedCustomerName: customerName,
               relatedStage: 'DEAL_DONE',
               link,
-              idempotencyKey: `deal_done_${enquiryId}_${recipient.id}`
+              idempotencyKey: `deal_done_${enquiryId}_${recipient.id}`,
+              metadata: dealDoneMeta
             };
           });
           break;
@@ -1473,9 +1573,63 @@ export class NotificationService {
             activityId = Date.now().toString(),
             summaryNotes = '',
             statsSummary = '',
-            period = 'today'
+            period = 'today',
+            dailyWorkReportId,
+            reportDate,
+            formattedDate
           } = payload;
 
+          // Daily Work Report (EOD) submission event path
+          if (dailyWorkReportId || reportDate) {
+            const isAdminActor = actor?.role === 'ADMIN';
+            const resolvedRecipients = await this.resolveEventRecipients({
+              actor,
+              enquiry: null,
+              includeSubjectHierarchy: false,
+              includeActorHierarchy: !isAdminActor,
+              includeActiveAdmins: true
+            });
+
+            // Upward hierarchy + Admins for employees; follow existing Admin policy when Admin submits
+            const targetRecipients = isAdminActor
+              ? resolvedRecipients
+              : resolvedRecipients.filter((rec) => rec.id !== actorIdStr);
+
+            const dateLabel = formattedDate || reportDate || 'today';
+            await this.dispatchToResolvedRecipients(targetRecipients, (recipient) => ({
+              recipient: recipient.id,
+              sender: actorIdStr,
+              senderName: actorName,
+              type: 'WORK_REPORT_SUBMITTED',
+              title: 'Daily Work Report Submitted',
+              message: `${actorName} submitted the daily work report for ${dateLabel}.`,
+              relatedEnquiryId: null,
+              relatedCustomerName: null,
+              relatedStage: null,
+              entityType: 'DAILY_WORK_REPORT',
+              entityId: dailyWorkReportId ? String(dailyWorkReportId) : null,
+              priority: 'NORMAL',
+              link: this.resolveRecipientLink(recipient.role, 'DAILY_WORK_REPORT', undefined, {
+                tab: recipient.id === actorIdStr ? 'my-report' : 'team',
+                employeeId: actorIdStr,
+                date: reportDate ? String(reportDate) : undefined
+              }),
+              idempotencyKey: `daily_work_report_submitted_${actorIdStr || actorName}_${reportDate || 'today'}_${recipient.id}`,
+              metadata: {
+                eventType: 'WORK_REPORT_SUBMITTED',
+                dailyWorkReportId: dailyWorkReportId ? String(dailyWorkReportId) : undefined,
+                reportDate: reportDate ? String(reportDate) : undefined,
+                actorId: actorIdStr,
+                actorName,
+                actorRole: actor?.role,
+                statsSummary,
+                timestamp: new Date().toISOString()
+              }
+            }));
+            break;
+          }
+
+          // Legacy quick accountability work summary path (preserved for backward compatibility)
           const recipients = await this.resolveEventRecipients({
             actor,
             enquiry: null,

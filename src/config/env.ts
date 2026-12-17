@@ -67,6 +67,8 @@ const envSchema = z.object({
   FIREBASE_SERVICE_ACCOUNT_JSON: z.string().trim().min(1).optional(),
   FIREBASE_SERVICE_ACCOUNT_PATH: z.string().trim().min(1).optional(),
   FIREBASE_WEB_PROJECT_ID: z.string().trim().min(1).optional(),
+  ALLOW_LOCALHOST_PUSH: z.string().optional(),
+  ALLOW_PROD_PUSH_FROM_DEV: z.string().optional(),
   NOTIFICATION_RETENTION_DAYS: z
     .string()
     .default("90")

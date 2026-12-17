@@ -37,7 +37,8 @@ const registerDeviceSchema = z.object({
   platform: z.enum(['web', 'android', 'ios']).default('web'),
   deviceId: z.string().trim().min(1).max(255).optional(),
   deviceName: z.string().trim().min(1).max(255).optional(),
-  browser: z.string().trim().min(1).max(120).optional()
+  browser: z.string().trim().min(1).max(120).optional(),
+  origin: z.string().trim().min(1).max(255).optional()
 });
 
 const unregisterDeviceSchema = z
@@ -257,8 +258,10 @@ export class NotificationController {
         });
       }
 
+      const requestOrigin = parsed.data.origin || req.get('origin') || null;
       const result = await fcmDispatchService.registerDeviceToken(actor.id, {
         ...parsed.data,
+        origin: requestOrigin,
         userAgent: req.get('user-agent') || null
       });
 
@@ -500,6 +503,39 @@ export class NotificationController {
   }
 
   /**
+   * POST /api/v1/notifications/:id/ack
+   * Records genuine client/service-worker delivery or display-request acknowledgement without marking read.
+   */
+  async acknowledgeDelivery(req: Request, res: Response): Promise<Response> {
+    try {
+      const actor = req.user as AuthUser;
+      const rawStage = String(req.body?.deliveryStage || 'DEVICE_RECEIVED').toUpperCase();
+      const stage: 'DEVICE_RECEIVED' | 'DISPLAY_REQUESTED' =
+        rawStage === 'DISPLAY_REQUESTED' ? 'DISPLAY_REQUESTED' : 'DEVICE_RECEIVED';
+
+      const result = await notificationService.acknowledgeDelivery(req.params.id, actor, stage);
+      if (!result.success) {
+        return res.status(result.statusCode || 500).json({
+          success: false,
+          error: getErrorLabel(result.statusCode),
+          message: result.message || 'Failed to record notification acknowledgement.'
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        data: { notification: result.notification }
+      });
+    } catch (err: unknown) {
+      console.error('[NotificationController] acknowledgeDelivery error:', err);
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'Failed to record notification acknowledgement.'
+      });
+    }
+  }
+
+  /**
    * POST /api/v1/notifications/test-push
    * Sends a real push notification strictly to the authenticated user's own active devices.
    */
@@ -517,14 +553,30 @@ export class NotificationController {
         });
       }
 
+      const requestedDeviceId =
+        typeof req.body?.deviceId === 'string' && req.body.deviceId.trim()
+          ? req.body.deviceId.trim()
+          : undefined;
       const deviceSummary = await fcmDispatchService.getUserDevices(actor.id);
-      const activeCount = deviceSummary.devices.filter((d) => d.isActive).length;
+      const activeDevices = deviceSummary.devices.filter((d) => d.isActive);
+      const activeCount = activeDevices.length;
       if (activeCount === 0) {
         return res.status(400).json({
           success: false,
           error: 'BadRequest',
           message: 'No active push device is registered for your account on this browser/device.'
         });
+      }
+
+      if (requestedDeviceId) {
+        const ownsDevice = activeDevices.some((d) => d.deviceId === requestedDeviceId || d.id === requestedDeviceId);
+        if (!ownsDevice) {
+          return res.status(403).json({
+            success: false,
+            error: 'Forbidden',
+            message: 'Access denied: You can only send a test push to your own active registered device.'
+          });
+        }
       }
 
       const notif = await notificationService.createNotification({
@@ -538,9 +590,11 @@ export class NotificationController {
         priority: 'HIGH',
         link: '/notifications',
         scheduledAt: new Date(),
+        skipAutoEnqueue: true,
         metadata: {
           isTestPush: true,
           requestedBy: actor.id,
+          targetDeviceId: requestedDeviceId || undefined,
           triggeredAt: new Date().toISOString()
         }
       });

@@ -11,6 +11,7 @@ import { buildLeadDetailRoute } from '../utils/notification-routes.js';
 import { notificationService } from './notification.service.js';
 import { fcmDispatchService } from './fcm-dispatch.service.js';
 import { notificationJobService } from './notification-job.service.js';
+import { dailyWorkReportService } from './daily-work-report.service.js';
 
 const DEFAULT_SCHEDULER_INTERVAL_MS = 20_000;
 const OVERDUE_GRACE_MS = 15 * 60_000; // Trigger overdue after 15m past due
@@ -47,6 +48,9 @@ export class NotificationSchedulerService {
   private cyclesCompleted = 0;
   private lastCycleError: string | null = null;
   private lastCycleSummary: SchedulerCycleSummary | null = null;
+  private lastObservedLagMs = 0;
+  private maxObservedLagMs = 0;
+  private lastSleepDetectedAt: Date | null = null;
 
   getPollIntervalMs(): number {
     return env.SCHEDULER_POLL_INTERVAL_MS || DEFAULT_SCHEDULER_INTERVAL_MS;
@@ -134,6 +138,11 @@ export class NotificationSchedulerService {
     this.isTickRunning = true;
     const startedMs = Date.now();
     try {
+      await Promise.allSettled([
+        notificationJobService.ensureDailyWorkReportReminderJobs(referenceNow),
+        dailyWorkReportService.finalizePastUnfinalizedReports(referenceNow)
+      ]);
+
       const [jobStats, overdueStats, retriesProcessed] = await Promise.all([
         notificationJobService.processDueJobs({
           now: referenceNow,
@@ -156,7 +165,25 @@ export class NotificationSchedulerService {
         retriesProcessed
       };
 
-      this.lastHeartbeatAt = new Date();
+      const prevHeartbeat = this.lastHeartbeatAt;
+      const pollMs = this.getPollIntervalMs();
+      const nowWall = new Date();
+      const gapMs = prevHeartbeat ? nowWall.getTime() - prevHeartbeat.getTime() : 0;
+      const lagMs = Math.max(0, gapMs - pollMs);
+      this.lastObservedLagMs = lagMs;
+      if (lagMs > this.maxObservedLagMs) {
+        this.maxObservedLagMs = lagMs;
+      }
+      if (prevHeartbeat && gapMs > Math.max(120_000, pollMs * 4)) {
+        this.lastSleepDetectedAt = nowWall;
+        console.warn(
+          `[NotificationScheduler] Delayed scheduler wakeup detected (${Math.round(
+            gapMs / 1000
+          )}s since previous heartbeat; possible instance sleep or event-loop stall).`
+        );
+      }
+
+      this.lastHeartbeatAt = nowWall;
       this.lastCycleDurationMs = Date.now() - startedMs;
       this.cyclesCompleted += 1;
       this.lastCycleError = null;
@@ -164,7 +191,25 @@ export class NotificationSchedulerService {
 
       return summary;
     } catch (err: unknown) {
-      this.lastHeartbeatAt = new Date();
+      const prevHeartbeat = this.lastHeartbeatAt;
+      const pollMs = this.getPollIntervalMs();
+      const nowWall = new Date();
+      const gapMs = prevHeartbeat ? nowWall.getTime() - prevHeartbeat.getTime() : 0;
+      const lagMs = Math.max(0, gapMs - pollMs);
+      this.lastObservedLagMs = lagMs;
+      if (lagMs > this.maxObservedLagMs) {
+        this.maxObservedLagMs = lagMs;
+      }
+      if (prevHeartbeat && gapMs > Math.max(120_000, pollMs * 4)) {
+        this.lastSleepDetectedAt = nowWall;
+        console.warn(
+          `[NotificationScheduler] Delayed scheduler wakeup detected (${Math.round(
+            gapMs / 1000
+          )}s since previous heartbeat; possible instance sleep or event-loop stall).`
+        );
+      }
+
+      this.lastHeartbeatAt = nowWall;
       this.lastCycleDurationMs = Date.now() - startedMs;
       this.lastCycleError = sanitizeErrorMessage(err);
       console.warn('[NotificationScheduler] Cycle warning:', this.lastCycleError);
@@ -186,9 +231,10 @@ export class NotificationSchedulerService {
   }
 
   async getDiagnostics(): Promise<Record<string, unknown>> {
-    const [queueStats, firebaseHealth] = await Promise.all([
+    const [queueStats, firebaseHealth, reconciliation] = await Promise.all([
       notificationJobService.getJobQueueStats(),
-      Promise.resolve(getFirebaseHealthStatus())
+      Promise.resolve(getFirebaseHealthStatus()),
+      this.getMissingJobReconciliationReport()
     ]);
     return {
       schedulerRunning: Boolean(this.timer),
@@ -196,12 +242,92 @@ export class NotificationSchedulerService {
       lastHeartbeatAt: this.lastHeartbeatAt,
       lastCycleDurationMs: this.lastCycleDurationMs,
       cyclesCompleted: this.cyclesCompleted,
+      lastObservedLagMs: this.lastObservedLagMs,
+      maxObservedLagMs: this.maxObservedLagMs,
+      lastSleepDetectedAt: this.lastSleepDetectedAt,
+      hostSleepDetected: Boolean(this.lastSleepDetectedAt),
       lastCycleError: this.lastCycleError,
       lastCycleSummary: this.lastCycleSummary,
       queueStats,
+      reconciliation,
       dispatchMetrics: fcmDispatchService.getMetrics(),
       firebase: firebaseHealth
     };
+  }
+
+  /**
+   * Read-only diagnostic report detecting active pending FollowUpTasks or PersonalReminders
+   * missing active scheduled reminder jobs. Never modifies records or replays jobs automatically.
+   */
+  async getMissingJobReconciliationReport(): Promise<{
+    readOnly: true;
+    checkedTasks: number;
+    tasksMissingJobs: number;
+    sampleMissingTaskIds: string[];
+    overdueOrStalePendingJobs: number;
+  }> {
+    try {
+      const isConnected =
+        Boolean((ScheduledNotificationJob as unknown as { _isMocked?: boolean })._isMocked) ||
+        (mongoose.connection.readyState === 1 && Boolean((mongoose.connection as { db?: unknown }).db));
+      if (!isConnected) {
+        return {
+          readOnly: true,
+          checkedTasks: 0,
+          tasksMissingJobs: 0,
+          sampleMissingTaskIds: [],
+          overdueOrStalePendingJobs: 0
+        };
+      }
+
+      const now = new Date();
+      const pendingTasks = await FollowUpTask.find({
+        status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
+        followUpDate: { $gte: new Date(now.getTime() - 24 * 60 * 60_000) }
+      })
+        .select('_id')
+        .limit(200)
+        .lean();
+
+      const taskIds = (pendingTasks || []).map((t: any) => t._id);
+      const jobsForTasks =
+        taskIds.length > 0
+          ? await ScheduledNotificationJob.find({
+              taskId: { $in: taskIds },
+              status: { $in: ['PENDING', 'PROCESSING', 'SENT'] }
+            })
+              .select('taskId')
+              .lean()
+          : [];
+
+      const coveredTaskIds = new Set(
+        (jobsForTasks || []).map((j: any) => j.taskId?.toString()).filter(Boolean)
+      );
+      const missingIds = taskIds
+        .map((id: any) => id.toString())
+        .filter((id: string) => !coveredTaskIds.has(id));
+
+      const stalePendingCount = await ScheduledNotificationJob.countDocuments({
+        status: 'PENDING',
+        scheduledAt: { $lte: new Date(now.getTime() - 120_000) }
+      });
+
+      return {
+        readOnly: true,
+        checkedTasks: taskIds.length,
+        tasksMissingJobs: missingIds.length,
+        sampleMissingTaskIds: missingIds.slice(0, 20),
+        overdueOrStalePendingJobs: stalePendingCount || 0
+      };
+    } catch {
+      return {
+        readOnly: true,
+        checkedTasks: 0,
+        tasksMissingJobs: 0,
+        sampleMissingTaskIds: [],
+        overdueOrStalePendingJobs: 0
+      };
+    }
   }
 
   private async scanOverdueAndSlaEscalations(

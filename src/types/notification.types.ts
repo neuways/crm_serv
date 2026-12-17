@@ -1,5 +1,5 @@
 import { Types } from 'mongoose';
-import { DevicePlatform } from '../models/device-token.model.js';
+import { DevicePlatform, DeviceTokenEnvironment } from '../models/device-token.model.js';
 
 export type NotificationType =
   | 'NEW_LEAD_ASSIGNED'
@@ -36,6 +36,8 @@ export type NotificationType =
   | 'LEAD_REJECTED'
   | 'SLA_BREACH'
   | 'MANAGER_ESCALATION'
+  | 'WORK_REPORT_SUBMITTED'
+  | 'DAILY_WORK_REPORT_REMINDER'
   | 'TEST_NOTIFICATION';
 
 export type NotificationPriority = 'LOW' | 'NORMAL' | 'HIGH' | 'URGENT';
@@ -49,11 +51,25 @@ export type NotificationDeliveryStatus =
   | 'NO_ACTIVE_TOKENS'
   | 'UNCONFIGURED';
 
+export type NotificationDeliveryStage =
+  | 'CREATED'
+  | 'SCHEDULED'
+  | 'PROCESSING'
+  | 'FCM_ACCEPTED'
+  | 'DEVICE_RECEIVED'
+  | 'DISPLAY_REQUESTED'
+  | 'READ'
+  | 'SKIPPED'
+  | 'RETRY_PENDING'
+  | 'FAILED'
+  | 'CANCELLED';
+
 export type NotificationEntityType =
   | 'ENQUIRY'
   | 'FOLLOW_UP_TASK'
   | 'PERSONAL_REMINDER'
   | 'BULK_IMPORT'
+  | 'DAILY_WORK_REPORT'
   | 'USER'
   | 'SYSTEM';
 
@@ -108,6 +124,8 @@ export interface CreateNotificationInput {
   link?: string | null;
   idempotencyKey?: string | null;
   metadata?: LeadNotificationMetadata | Record<string, unknown>;
+  /** Skips automatic async enqueue when caller synchronously dispatches immediately (e.g. sendTestPush). */
+  skipAutoEnqueue?: boolean;
 }
 
 export interface GetNotificationsQuery {
@@ -135,9 +153,12 @@ export interface NotificationResponseItem {
   entityId?: string | null;
   priority?: NotificationPriority;
   deliveryStatus?: NotificationDeliveryStatus;
+  deliveryStage?: NotificationDeliveryStage;
   scheduledAt?: Date | null;
   dispatchedAt?: Date | null;
   fcmAcceptedAt?: Date | null;
+  deviceReceivedAt?: Date | null;
+  displayRequestedAt?: Date | null;
   clickedAt?: Date | null;
   link?: string | null;
   isRead: boolean;
@@ -188,6 +209,7 @@ export interface RegisterDeviceInput {
   deviceName?: string;
   browser?: string | null;
   userAgent?: string | null;
+  origin?: string | null;
 }
 
 export interface RegisterDeviceResult {
@@ -200,6 +222,8 @@ export interface RegisterDeviceResult {
     deviceId: string | null;
     deviceName: string | null;
     browser?: string | null;
+    origin?: string | null;
+    environment?: DeviceTokenEnvironment;
     isActive: boolean;
     lastSeenAt: Date;
     lastSuccessfulDeliveryAt?: Date | null;

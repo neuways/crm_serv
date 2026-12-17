@@ -247,7 +247,7 @@ export const createEnquirySchema = z
       .trim()
       .max(2000, { message: "Remark cannot exceed 2000 characters" })
       .optional(),
-    source: z.string().trim().optional(),
+    source: z.string().trim().max(200).optional(),
     preferredContactMethod: z
       .enum(["CALL", "WHATSAPP", "EMAIL"], {
         errorMap: () => ({
