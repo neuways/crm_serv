@@ -13634,6 +13634,8 @@ export class EnquiryService {
     ] as const;
     const editingDetails =
       textFields.some((key) => input[key] !== undefined) ||
+      input.name !== undefined ||
+      input.email !== undefined ||
       input.budgetMin !== undefined ||
       input.budgetMax !== undefined;
     if (
@@ -13650,6 +13652,110 @@ export class EnquiryService {
     }
 
     const changedFields: string[] = [];
+    const fieldChanges: Array<{
+      field: string;
+      previousValue: string | number | null;
+      updatedValue: string | number | null;
+    }> = [];
+
+    if (input.name !== undefined) {
+      const nextName = typeof input.name === "string" ? input.name.trim() : "";
+      if (!nextName) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: "Customer name is required",
+        };
+      }
+      if (nextName.length > 200) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: "Customer name cannot exceed 200 characters",
+        };
+      }
+      if (nextName !== enquiry.name) {
+        changedFields.push("name");
+        fieldChanges.push({
+          field: "name",
+          previousValue: enquiry.name ?? null,
+          updatedValue: nextName,
+        });
+        enquiry.name = nextName;
+      }
+    }
+
+    if (input.email !== undefined) {
+      const rawEmail =
+        typeof input.email === "string" ? input.email.trim() : "";
+      if (rawEmail) {
+        if (
+          rawEmail.length > 254 ||
+          !/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(rawEmail)
+        ) {
+          return {
+            success: false,
+            statusCode: 400,
+            message: "Please provide a valid email address",
+          };
+        }
+      }
+      const nextEmail = rawEmail ? rawEmail : undefined;
+      const nextNormalizedEmail = rawEmail
+        ? normalizeEmail(rawEmail)
+        : undefined;
+      const prevEmail = enquiry.email || undefined;
+      const prevNormalizedEmail =
+        enquiry.normalizedEmail ||
+        (prevEmail ? normalizeEmail(prevEmail) : undefined);
+
+      if (
+        nextNormalizedEmail &&
+        enquiry.isActive !== false &&
+        nextNormalizedEmail !== prevNormalizedEmail &&
+        (mongoose.connection.readyState === 1 ||
+          Boolean((Enquiry.findOne as any)?._isMocked) ||
+          Enquiry.findOne !== mongoose.Model.findOne)
+      ) {
+        const duplicateQuery: any = Enquiry.findOne({
+          _id: { $ne: enquiry._id },
+          isActive: true,
+          normalizedEmail: nextNormalizedEmail,
+        });
+        const duplicateEmailEnquiry =
+          duplicateQuery && typeof duplicateQuery.select === "function"
+            ? await duplicateQuery.select("_id name").lean()
+            : await duplicateQuery;
+        if (duplicateEmailEnquiry) {
+          return {
+            success: false,
+            statusCode: 409,
+            message: "Another active lead already uses this email address.",
+          };
+        }
+      }
+
+      if (
+        nextEmail !== prevEmail ||
+        nextNormalizedEmail !== prevNormalizedEmail
+      ) {
+        changedFields.push("email");
+        fieldChanges.push({
+          field: "email",
+          previousValue: prevEmail ?? null,
+          updatedValue: nextEmail ?? null,
+        });
+        enquiry.email = nextEmail;
+        enquiry.normalizedEmail = nextNormalizedEmail;
+      } else if (
+        !nextEmail &&
+        (enquiry.email !== undefined || enquiry.normalizedEmail !== undefined)
+      ) {
+        enquiry.email = undefined;
+        enquiry.normalizedEmail = undefined;
+      }
+    }
+
     if (input.budgetMin !== undefined || input.budgetMax !== undefined) {
       const min =
         input.budgetMin === undefined ? enquiry.budgetMin : input.budgetMin;
@@ -13711,9 +13817,34 @@ export class EnquiryService {
       enquiry.remark = nextRemark;
     }
 
-    await enquiry.save();
+    try {
+      await enquiry.save();
+    } catch (saveError: any) {
+      if (
+        saveError?.code === 11000 ||
+        saveError?.codeName === "DuplicateKey" ||
+        saveError?.message?.includes("E11000")
+      ) {
+        return {
+          success: false,
+          statusCode: 409,
+          message: "Another active lead already uses this email address.",
+        };
+      }
+      throw saveError;
+    }
     if (changedFields.length > 0 && Types.ObjectId.isValid(actor.id)) {
       try {
+        const fieldLabels: Record<string, string> = {
+          name: "Customer Name",
+          email: "Email Address",
+        };
+        const fieldChangeSummary = fieldChanges
+          .map(
+            (change) =>
+              `${fieldLabels[change.field] || change.field}: "${change.previousValue ?? "Not provided"}" -> "${change.updatedValue ?? "Not provided"}"`,
+          )
+          .join("; ");
         const updateActivity = new EnquiryActivity({
           enquiryId: enquiry._id,
           performedBy: new Types.ObjectId(actor.id),
@@ -13722,9 +13853,12 @@ export class EnquiryService {
           isSystem: false,
           managerId: enquiry.managerId || null,
           type: "LEAD_UPDATED",
-          note: `Updated lead fields: ${changedFields.join(", ")}`,
+          note: fieldChangeSummary
+            ? `Updated lead fields (${changedFields.join(", ")}): ${fieldChangeSummary}`
+            : `Updated lead fields: ${changedFields.join(", ")}`,
           metadata: {
             updatedFields: changedFields,
+            ...(fieldChanges.length > 0 ? { fieldChanges } : {}),
             leadSourceEdited: changedFields.includes("source"),
           },
         });

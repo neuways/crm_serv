@@ -10,6 +10,7 @@ import {
   normalizeDashboardDatePeriod,
   normalizeFutureActivityKey,
 } from "../utils/followUpSchedule.js";
+import { normalizeEmail } from "../utils/normalization.js";
 
 /**
  * Zod schema for enquiry assignment payload validation.
@@ -275,6 +276,26 @@ export const createEnquirySchema = z
   );
 
 export const updateEnquirySchema = z.object({
+  name: z
+    .string()
+    .trim()
+    .min(1, { message: "Customer name is required" })
+    .max(200, { message: "Customer name cannot exceed 200 characters" })
+    .optional(),
+  email: z
+    .union([
+      z
+        .string()
+        .trim()
+        .max(254, { message: "Email address cannot exceed 254 characters" })
+        .refine(
+          (val) =>
+            val === "" || /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(val),
+          { message: "Please provide a valid email address" },
+        ),
+      z.null(),
+    ])
+    .optional(),
   source: z.string().trim().max(200).nullish(),
   projectName: z.string().trim().nullish(),
   requirement: z.string().trim().nullish(),
@@ -438,7 +459,9 @@ export class EnquiryController {
             ? "Not Found"
             : result.statusCode === 403
               ? "Forbidden"
-              : "Validation Error";
+              : result.statusCode === 409
+                ? "Conflict"
+                : "Validation Error";
         return res.status(result.statusCode).json({
           success: false,
           error: errorTitle,
@@ -460,6 +483,15 @@ export class EnquiryController {
         }
         const record = latest.enquiry;
         const mismatches = changes.filter(([key, value]) => {
+          if (key === "email") {
+            const expectedEmail =
+              normalizeEmail(typeof value === "string" ? value : null) ?? null;
+            const actualEmail =
+              normalizeEmail(
+                typeof record.email === "string" ? record.email : null,
+              ) ?? null;
+            return actualEmail !== expectedEmail;
+          }
           const expected = value === "" ? null : value;
           return (record[key as keyof typeof record] ?? null) !== expected;
         });

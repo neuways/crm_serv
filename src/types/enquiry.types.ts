@@ -458,6 +458,8 @@ export interface ListEnquiriesResult {
 }
 
 export interface UpdateEnquiryInput {
+  name?: string;
+  email?: string | null;
   projectName?: string | null;
   requirement?: string | null;
   preferredLocation?: string | null;
