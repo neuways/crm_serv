@@ -41,9 +41,10 @@ const matchesCondition = (fieldVal: unknown, cond: unknown): boolean => {
       const target = toComparable(fieldVal);
       return op.$in.some((item) => toComparable(item) === target);
     }
-    if ('$lt' in op) return Number(toComparable(fieldVal)) < Number(toComparable(op.$lt));
-    if ('$lte' in op) return Number(toComparable(fieldVal)) <= Number(toComparable(op.$lte));
-    if ('$gte' in op) return Number(toComparable(fieldVal)) >= Number(toComparable(op.$gte));
+    if ('$lt' in op) return fieldVal !== null && fieldVal !== undefined && Number(toComparable(fieldVal)) < Number(toComparable(op.$lt));
+    if ('$lte' in op) return fieldVal !== null && fieldVal !== undefined && Number(toComparable(fieldVal)) <= Number(toComparable(op.$lte));
+    if ('$gt' in op) return fieldVal !== null && fieldVal !== undefined && Number(toComparable(fieldVal)) > Number(toComparable(op.$gt));
+    if ('$gte' in op) return fieldVal !== null && fieldVal !== undefined && Number(toComparable(fieldVal)) >= Number(toComparable(op.$gte));
   }
   return toComparable(fieldVal) === toComparable(cond);
 };
@@ -113,6 +114,7 @@ const makeChainableQuery = <T>(resolver: () => T | Promise<T>) => {
   const chain: any = {
     select: () => chain,
     lean: () => chain,
+    populate: () => chain,
     sort: (spec: Record<string, number>) => {
       sortSpec = spec;
       return chain;
@@ -125,7 +127,10 @@ const makeChainableQuery = <T>(resolver: () => T | Promise<T>) => {
       limitCount = n;
       return chain;
     },
-    then: (onFulfilled: any, onRejected: any) => exec().then(onFulfilled, onRejected)
+    exec: () => exec(),
+    then: (onFulfilled: any, onRejected: any) => exec().then(onFulfilled, onRejected),
+    catch: (onRejected?: any) => exec().catch(onRejected),
+    finally: (onFinally?: any) => exec().finally(onFinally)
   };
   return chain;
 };

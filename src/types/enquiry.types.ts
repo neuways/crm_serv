@@ -87,6 +87,7 @@ export interface CreateEnquiryInput {
   assignedToId?: string | null;
   assignmentMethod?: "ROUND_ROBIN" | "MANUAL";
   allowReEnquiry?: boolean;
+  confirmAddToDuplicateData?: boolean;
   previousEnquiryId?: string;
   isBulkUpload?: boolean;
 }
@@ -120,13 +121,118 @@ export interface PreviousEnquirySummary {
   previousRemarks?: string;
 }
 
+export type DuplicateResponseCode =
+  | "ACTIVE_LEAD_EXISTS"
+  | "INACTIVE_LEAD_FOUND"
+  | "PENDING_DUPLICATE_EXISTS"
+  | "PREVIOUS_DEAL_COMPLETED"
+  | "DNC_RESTRICTED"
+  | "IDENTITY_CONFLICT"
+  | "DUPLICATE_ADDED"
+  | "DUPLICATE_REOPENED"
+  | "ALREADY_REOPENED";
+
+export interface DuplicateLeadSummary {
+  id?: string;
+  leadReferenceId?: string;
+  customerName: string;
+  maskedMobile: string;
+  createdByName?: string;
+  assignedAgentName: string;
+  reportingTeamLeader?: string;
+  reportingManager?: string;
+  leadStatus: "ACTIVE" | "CLOSED";
+  currentStage?: string;
+  currentStageLabel?: string;
+  interestedProject?: string;
+  leadCreationDate?: Date | string;
+  lastFollowUpDate?: Date | string;
+  lastFollowUpOutcome?: string;
+  lastFollowUpOutcomeLabel?: string;
+  lastFollowUpRemark?: string;
+  nextFollowUpDate?: Date | string;
+  nextFollowUpTime?: string;
+  closureDate?: Date | string;
+  closureReason?: string;
+  dealCompletionDate?: Date | string;
+  previousBudget?: string;
+  matchType: "MOBILE" | "EMAIL" | "BOTH";
+  matchTypeLabel: string;
+  isDealDone: boolean;
+  isDoNotContact: boolean;
+  isRestrictedCrossTeam: boolean;
+  canViewLead: boolean;
+  canViewExistingLead?: boolean;
+  authorizedDestination?: string;
+}
+
+export interface PendingDuplicateSummary {
+  duplicateId: string;
+  previousEnquiryId: string;
+  previousCustomerName: string;
+  maskedMobile: string;
+  existingDuplicateStatus: string;
+  firstDetectionDate: Date | string;
+  previousLeadStatus: "ACTIVE" | "CLOSED";
+  previousAssignedAgent?: string;
+  isDoNotContact?: boolean;
+  attemptCount?: number;
+  canViewDuplicateRecord: boolean;
+  authorizedDestination?: string;
+}
+
+export type DuplicateListingCategory =
+  | "PENDING"
+  | "REOPENED"
+  | "DNC"
+  | "ACTIVE_CONFLICT"
+  | "ALL";
+
+export interface DuplicateHistoricalAttempt {
+  attemptedAt: Date | string;
+  attemptedByName: string;
+  attemptedName?: string;
+  attemptedMobile?: string;
+  attemptedEmail?: string;
+  attemptedProjectName?: string;
+  attemptedSource?: string;
+}
+
 export interface DuplicateRecordItem {
   id: string;
   createdAt: Date | string;
+  firstDetectedAt?: Date | string;
+  latestAttemptAt?: Date | string;
+  attemptCount?: number;
+  historicalAttempts?: DuplicateHistoricalAttempt[];
   matchReason: "MOBILE" | "EMAIL" | "BOTH";
   performedByName: string;
   performedById?: string | null;
-  reviewStatus?: "PENDING_REVIEW" | "REVIEWED" | "REOPENED" | "DISMISSED";
+  canViewDuplicateRecord?: boolean;
+  category?: "PENDING" | "REOPENED" | "DNC" | "ACTIVE_CONFLICT";
+  isDoNotContact?: boolean;
+  hasActiveLeadConflict?: boolean;
+  activeLeadConflict?: {
+    exists: true;
+    customerName?: string;
+    maskedMobile?: string;
+    assignedAgentName?: string;
+    currentStage?: string;
+    matchType?: string;
+    authorizedDestination?: string;
+  };
+  reviewStatus?:
+    | "PENDING_REVIEW"
+    | "REVIEWED"
+    | "REOPENED"
+    | "DISMISSED"
+    | "ACTIVE_LEAD_EXISTS"
+    | "DNC_RESTRICTED"
+    | "DEAL_DONE"
+    | "REJECTED";
+  reopenedEnquiryId?: string;
+  reopenedAt?: Date | string;
+  reopenedByName?: string;
   duplicateReference?: string;
   importId?: string;
   importRowNumber?: number;
@@ -147,6 +253,7 @@ export interface DuplicateRecordItem {
     currentStage?: string;
     isDealDone: boolean;
     isRejected: boolean;
+    isDoNotContact?: boolean;
     rejectionReason?: string;
     assignedTo?: {
       id: string;
@@ -168,6 +275,13 @@ export interface DuplicateRecordItem {
 export interface GetDuplicateRecordsResult {
   duplicateRecords: DuplicateRecordItem[];
   totalCount: number;
+  counts?: {
+    pending: number;
+    reopened: number;
+    dnc: number;
+    activeConflict: number;
+    total: number;
+  };
   pagination: {
     total: number;
     page: number;
@@ -209,8 +323,12 @@ export interface MatchedEnquirySummary {
 }
 
 export interface DuplicateEnquiryResult {
-  success: false;
+  success: boolean;
+  statusCode?: number;
   isDuplicate: true;
+  responseCode?: DuplicateResponseCode;
+  requiresConfirmation?: boolean;
+  isDncRestricted?: boolean;
   duplicateType: DuplicateType;
   message: string;
   matches: DuplicateMatches;
@@ -218,6 +336,15 @@ export interface DuplicateEnquiryResult {
   isRedFlag?: boolean;
   hasActiveLead?: boolean;
   previousEnquiry?: PreviousEnquirySummary;
+  leadSummary?: DuplicateLeadSummary;
+  pendingDuplicate?: PendingDuplicateSummary;
+  crossFieldMatches?: {
+    mobileSummary?: DuplicateLeadSummary;
+    emailSummary?: DuplicateLeadSummary;
+  };
+  duplicateId?: string;
+  duplicateRecord?: DuplicateRecordItem;
+  pendingCount?: number;
 }
 
 export interface SuccessEnquiryResult {
@@ -1587,3 +1714,40 @@ export interface RemoveTeamMemberResult {
     };
   };
 }
+
+export interface ReopenDuplicateInput {
+  duplicateId: string;
+  assignedToId?: string | null;
+}
+
+export interface ReopenDuplicateSuccessResult {
+  success: true;
+  statusCode: 201;
+  responseCode?: DuplicateResponseCode;
+  message: string;
+  data: {
+    id: string;
+    status: "ACTIVE";
+    enquiry: IEnquiry;
+    duplicateId: string;
+    previousEnquiryId: string;
+    isReEnquiry: boolean;
+    authorizedDestination?: string;
+  };
+}
+
+export interface ReopenDuplicateErrorResult {
+  success: false;
+  statusCode: 400 | 403 | 404 | 409 | 500;
+  responseCode?: DuplicateResponseCode;
+  error?: string;
+  message: string;
+  hasActiveLead?: boolean;
+  existingLeadId?: string;
+  reopenedEnquiryId?: string;
+  leadSummary?: DuplicateLeadSummary;
+}
+
+export type ReopenDuplicateResult =
+  | ReopenDuplicateSuccessResult
+  | ReopenDuplicateErrorResult;

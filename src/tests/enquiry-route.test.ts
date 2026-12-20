@@ -338,6 +338,140 @@ async function runRouteTests() {
       postOversizedBody.error === "Payload Too Large",
       "Error type is Payload Too Large",
     );
+
+    // ---------------------------------------------------------------
+    // 9. POST /api/v1/enquiries/duplicates/reopen Route Registration & Contract
+    // ---------------------------------------------------------------
+    console.log("\n--- Test 9: POST /api/v1/enquiries/duplicates/reopen ---");
+
+    const unauthReopenRes = await fetch(
+      `${baseUrl}/api/v1/enquiries/duplicates/reopen`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ duplicateId: new Types.ObjectId().toString() }),
+      },
+    );
+    assert(
+      unauthReopenRes.status === 401,
+      "Unauthenticated POST /api/v1/enquiries/duplicates/reopen returns HTTP 401",
+    );
+
+    const invalidReopenRes = await fetch(
+      `${baseUrl}/api/v1/enquiries/duplicates/reopen`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ duplicateId: "not-a-valid-object-id" }),
+      },
+    );
+    assert(
+      invalidReopenRes.status === 400,
+      "Invalid duplicateId on POST /api/v1/enquiries/duplicates/reopen returns HTTP 400 (not 404)",
+    );
+
+    const mockDuplicateId = new Types.ObjectId().toString();
+    const mockReopenedId = new Types.ObjectId().toString();
+    const originalReopen = enquiryService.reopenDuplicateAsNewLead;
+    enquiryService.reopenDuplicateAsNewLead = async () => ({
+      success: true,
+      statusCode: 201,
+      message: "Duplicate enquiry reopened as a new lead successfully.",
+      data: {
+        id: mockReopenedId,
+        status: "ACTIVE",
+        enquiry: createMockEnquiry({ _id: new Types.ObjectId(mockReopenedId), id: mockReopenedId } as any),
+        duplicateId: mockDuplicateId,
+        previousEnquiryId: new Types.ObjectId().toString(),
+        isReEnquiry: true,
+        authorizedDestination: `/sales/leads/${mockReopenedId}/workflow`,
+      },
+    });
+
+    const reopenSuccessRes = await fetch(
+      `${baseUrl}/api/v1/enquiries/duplicates/reopen`,
+      {
+        method: "POST",
+        headers: authHeaders,
+        body: JSON.stringify({ duplicateId: mockDuplicateId }),
+      },
+    );
+    const reopenSuccessBody = (await reopenSuccessRes.json()) as any;
+    assert(
+      reopenSuccessRes.status === 201,
+      "Authorized POST /api/v1/enquiries/duplicates/reopen returns HTTP 201",
+    );
+    assert(
+      reopenSuccessBody.success === true && reopenSuccessBody.data?.id === mockReopenedId,
+      "Reopen response returns created lead id and ACTIVE status",
+    );
+
+    enquiryService.reopenDuplicateAsNewLead = originalReopen;
+
+    // ---------------------------------------------------------------
+    // 10. Static duplicate check & confirm routes resolve before /:id
+    // ---------------------------------------------------------------
+    console.log(
+      "\n--- Test 10: Duplicate Pre-Check & Confirm Routes Before /:id ---",
+    );
+    const originalCheck = enquiryService.checkDuplicateBeforeSave;
+    const originalConfirm = enquiryService.confirmAddToDuplicateData;
+    enquiryService.checkDuplicateBeforeSave = async () => ({
+      success: true,
+      isDuplicate: false,
+      isDncRestricted: false,
+      message: "No existing duplicate enquiry found.",
+    });
+    enquiryService.confirmAddToDuplicateData = async () => ({
+      success: false,
+      statusCode: 201,
+      isDuplicate: true,
+      responseCode: "DUPLICATE_ADDED",
+      isDncRestricted: false,
+      duplicateType: "MOBILE_MATCH",
+      message: "Enquiry added to Duplicate Data successfully.",
+      duplicateId: mockDuplicateId,
+      pendingCount: 1,
+      matches: {},
+      matchedEnquiries: [],
+    });
+
+    try {
+      const preCheckRes = await fetch(
+        `${baseUrl}/api/v1/enquiries/duplicates/check`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({ mobile: "9876543210" }),
+        },
+      );
+      const preCheckBody = (await preCheckRes.json()) as any;
+      assert(
+        preCheckRes.status === 200 && preCheckBody.isDuplicate === false,
+        "POST /api/v1/enquiries/duplicates/check resolves cleanly and returns 200",
+      );
+
+      const confirmRes = await fetch(
+        `${baseUrl}/api/v1/enquiries/duplicates/confirm`,
+        {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify({
+            name: "Inactive Returning",
+            mobile: "9876543210",
+          }),
+        },
+      );
+      const confirmBody = (await confirmRes.json()) as any;
+      assert(
+        confirmRes.status === 201 &&
+          confirmBody.responseCode === "DUPLICATE_ADDED",
+        "POST /api/v1/enquiries/duplicates/confirm resolves cleanly and returns 201 DUPLICATE_ADDED",
+      );
+    } finally {
+      enquiryService.checkDuplicateBeforeSave = originalCheck;
+      enquiryService.confirmAddToDuplicateData = originalConfirm;
+    }
   } finally {
     User.findById = originalFindById;
     if (server) {

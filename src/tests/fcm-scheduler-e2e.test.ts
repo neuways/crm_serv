@@ -5,6 +5,8 @@
 import assert from 'node:assert';
 import http from 'node:http';
 import mongoose, { Types } from 'mongoose';
+import { FirebaseError } from 'firebase-admin/app';
+import type { BatchResponse, SendResponse } from 'firebase-admin/messaging';
 import { createApp } from '../app.js';
 import {
   advanceRecurringIstSchedule,
@@ -15,8 +17,10 @@ import {
 } from '../services/notification-job.service.js';
 import { NotificationSchedulerService } from '../services/notification-scheduler.service.js';
 import { fcmDispatchService } from '../services/fcm-dispatch.service.js';
+import { notificationService } from '../services/notification.service.js';
 import { personalReminderService } from '../services/personal-reminder.service.js';
 import { authService } from '../services/auth.service.js';
+import { env } from '../config/env.js';
 import {
   getFirebaseHealthStatus,
   setFirebaseMessagingAdapterForTests,
@@ -58,10 +62,10 @@ const matchCond = (val: unknown, cond: unknown): boolean => {
     if ('$ne' in op) return toComp(val) !== toComp(op.$ne);
     if ('$in' in op) return op.$in.some((x: unknown) => toComp(x) === toComp(val));
     if ('$nin' in op) return !op.$nin.some((x: unknown) => toComp(x) === toComp(val));
-    if ('$lt' in op) return Number(toComp(val)) < Number(toComp(op.$lt));
+    if ('$lt' in op) return val !== null && val !== undefined && Number(toComp(val)) < Number(toComp(op.$lt));
     if ('$lte' in op) return val !== null && val !== undefined && Number(toComp(val)) <= Number(toComp(op.$lte));
-    if ('$gt' in op) return Number(toComp(val)) > Number(toComp(op.$gt));
-    if ('$gte' in op) return Number(toComp(val)) >= Number(toComp(op.$gte));
+    if ('$gt' in op) return val !== null && val !== undefined && Number(toComp(val)) > Number(toComp(op.$gt));
+    if ('$gte' in op) return val !== null && val !== undefined && Number(toComp(val)) >= Number(toComp(op.$gte));
   }
   return toComp(val) === toComp(cond);
 };
@@ -129,6 +133,7 @@ const makeChain = (resolver: () => any | Promise<any>) => {
   const q: any = {
     select: () => q,
     lean: () => q,
+    populate: () => q,
     sort: (s: Record<string, number>) => {
       sortObj = s;
       return q;
@@ -141,7 +146,10 @@ const makeChain = (resolver: () => any | Promise<any>) => {
       limitN = n;
       return q;
     },
-    then: (res: any, rej?: any) => run().then(res, rej)
+    exec: () => run(),
+    then: (res: any, rej?: any) => run().then(res, rej),
+    catch: (rej?: any) => run().catch(rej),
+    finally: (cb?: any) => run().finally(cb)
   };
   return q;
 };
@@ -706,10 +714,17 @@ async function runTests() {
       const actorA = { id: agentAId.toString(), email: 'alpha@test.local', name: 'Agent Alpha', role: 'SALES' as const };
       const actorB = { id: agentBId.toString(), email: 'beta@test.local', name: 'Agent Beta', role: 'SALES' as const };
 
+      const futureDateKey = new Intl.DateTimeFormat('en-CA', {
+        timeZone: CRM_BUSINESS_TIMEZONE,
+        year: 'numeric',
+        month: '2-digit',
+        day: '2-digit'
+      }).format(new Date(Date.now() + 2 * 24 * 60 * 60_000));
+
       const createRes = await personalReminderService.createReminder(actorA, {
         title: 'Call NRI Buyer',
         description: 'Confirm floor plan options',
-        reminderDate: '2026-12-20',
+        reminderDate: futureDateKey,
         reminderTime: '11:00 AM',
         notifyBeforeMinutes: 5,
         priority: 'HIGH'
@@ -722,9 +737,9 @@ async function runTests() {
       assert.strictEqual(forbidden.statusCode, 403, 'Personal reminder is private to owner');
 
       // Reschedule personal reminder from 11:00 AM -> 03:00 PM IST
-      const t1500 = zonedDateTimeToUtcDate('2026-12-20', '03:00 PM', CRM_BUSINESS_TIMEZONE)!;
+      const t1500 = zonedDateTimeToUtcDate(futureDateKey, '03:00 PM', CRM_BUSINESS_TIMEZONE)!;
       const updateRes = await personalReminderService.updateReminder(remId, actorA, {
-        reminderDate: '2026-12-20',
+        reminderDate: futureDateKey,
         reminderTime: '03:00 PM'
       });
       assert.strictEqual(updateRes.success, true, 'Personal reminder update must persist cleanly');
@@ -851,6 +866,313 @@ async function runTests() {
       const health = getFirebaseHealthStatus();
       assert.strictEqual(health.messagingReady, true);
       pass('7. New API routes (/reminders, /devices, /test-push, /test-reminder, /diagnostics) verified');
+    }
+
+    // STEP 5: Push Delivery Regression Suite (Origin Isolation, Android Chrome, Targeted Test Push, Rotation, Legacy, Rejections, Dedup)
+    {
+      const origNodeEnv = env.NODE_ENV;
+      const origAllowLocalhost = env.ALLOW_LOCALHOST_PUSH;
+      const origAllowProdFromDev = env.ALLOW_PROD_PUSH_FROM_DEV;
+      const origProcNodeEnv = process.env.NODE_ENV;
+      const origProcAllowLocalhost = process.env.ALLOW_LOCALHOST_PUSH;
+      const origProcAllowProdFromDev = process.env.ALLOW_PROD_PUSH_FROM_DEV;
+      const applyPushEnv = (mode: 'production' | 'development') => {
+        const allowLocalhost = mode === 'development' ? 'true' : 'false';
+        env.NODE_ENV = mode;
+        env.ALLOW_LOCALHOST_PUSH = allowLocalhost;
+        env.ALLOW_PROD_PUSH_FROM_DEV = 'false';
+        process.env.NODE_ENV = mode;
+        process.env.ALLOW_LOCALHOST_PUSH = allowLocalhost;
+        process.env.ALLOW_PROD_PUSH_FROM_DEV = 'false';
+      };
+      let regressionServer: http.Server | undefined;
+
+      try {
+        stores.devices.length = 0;
+        stores.notifications.length = 0;
+        stores.jobs.length = 0;
+        stores.tasks.length = 0;
+        stores.enquiries.length = 0;
+        stores.reminders.length = 0;
+        pushedPayloads.length = 0;
+
+        // Register mixed localhost + production Android Chrome + production Desktop Chrome for Agent A, plus Agent B device
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'localhost-desktop-token-1234567890',
+          platform: 'web',
+          deviceId: 'dev-localhost-desktop',
+          deviceName: 'Google Chrome on Windows',
+          browser: 'Google Chrome',
+          origin: 'http://localhost:5173'
+        });
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'prod-android-chrome-token-1234567890',
+          platform: 'web',
+          deviceId: 'prod-android-chrome',
+          deviceName: 'Google Chrome on Android',
+          browser: 'Google Chrome',
+          origin: 'https://neuwayscrm.vercel.app'
+        });
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'prod-desktop-chrome-token-1234567890',
+          platform: 'web',
+          deviceId: 'prod-desktop-chrome',
+          deviceName: 'Google Chrome on Windows',
+          browser: 'Google Chrome',
+          origin: 'https://neuwayscrm.vercel.app'
+        });
+        await fcmDispatchService.registerDeviceToken(agentBId.toString(), {
+          token: 'agentB-prod-device-token-1234567890',
+          platform: 'web',
+          deviceId: 'agentB-prod-device',
+          deviceName: 'Google Chrome on Android',
+          browser: 'Google Chrome',
+          origin: 'https://neuwayscrm.vercel.app'
+        });
+
+        // 5.1 Production excludes localhost tokens & includes valid Android Chrome + desktop prod tokens with high urgency
+        applyPushEnv('production');
+
+        const prodNotif = await notificationService.createNotification({
+          recipient: agentAId,
+          type: 'NEW_FOLLOW_UP',
+          title: 'Follow-up Scheduled',
+          message: 'Follow-up scheduled for today.',
+          priority: 'NORMAL',
+          skipAutoEnqueue: true
+        });
+        assert.ok(prodNotif);
+        const prodStatus = await fcmDispatchService.dispatchNotificationById(prodNotif!._id.toString());
+        assert.strictEqual(prodStatus, 'SENT');
+        const lastProdPayload = pushedPayloads[pushedPayloads.length - 1];
+        assert.strictEqual(lastProdPayload.tokens.length, 2, 'Production must dispatch to both prod Android and prod Desktop');
+        assert.ok(lastProdPayload.tokens.includes('prod-android-chrome-token-1234567890'), 'Android Chrome prod token included');
+        assert.ok(lastProdPayload.tokens.includes('prod-desktop-chrome-token-1234567890'), 'Desktop prod token included');
+        assert.ok(!lastProdPayload.tokens.includes('localhost-desktop-token-1234567890'), 'Localhost token excluded in production');
+        assert.strictEqual(lastProdPayload.webpush?.headers?.Urgency, 'high', 'CRM alerts wake locked Android Chrome with high urgency');
+        pass('8. Production excludes localhost tokens and delivers high-urgency webpush to Android Chrome & Desktop');
+
+        // 5.2 Development excludes production tokens when ALLOW_PROD_PUSH_FROM_DEV=false
+        applyPushEnv('development');
+        pushedPayloads.length = 0;
+
+        const devNotif = await notificationService.createNotification({
+          recipient: agentAId,
+          type: 'NEW_ACTIVITY',
+          title: 'Local Dev Activity',
+          message: 'Local activity test.',
+          skipAutoEnqueue: true
+        });
+        assert.strictEqual(await fcmDispatchService.dispatchNotificationById(devNotif!._id.toString()), 'SENT');
+        assert.deepStrictEqual(
+          pushedPayloads[0].tokens,
+          ['localhost-desktop-token-1234567890'],
+          'Local dev must never send pushes to production tokens when ALLOW_PROD_PUSH_FROM_DEV=false'
+        );
+        pass('9. Mixed prod/dev isolation: local dev excludes production devices');
+
+        // 5.3 Current-device-only test push & ownership authorization
+        applyPushEnv('production');
+        pushedPayloads.length = 0;
+
+        const app2 = createApp();
+        let baseUrl2 = '';
+        await new Promise<void>((resolve) => {
+          regressionServer = app2.listen(0, () => {
+            const addr = regressionServer?.address();
+            if (addr && typeof addr !== 'string') baseUrl2 = `http://127.0.0.1:${addr.port}`;
+            resolve();
+          });
+        });
+
+        const reqJson2 = async (method: string, routePath: string, token: string, body?: unknown) => {
+          const res = await fetch(`${baseUrl2}${routePath}`, {
+            method,
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+            body: body !== undefined ? JSON.stringify(body) : undefined
+          });
+          return { status: res.status, json: (await res.json().catch(() => ({}))) as any };
+        };
+
+        const agentAJwt = authService.generateToken({
+          id: agentAId.toString(),
+          email: 'alpha@test.local',
+          role: 'SALES'
+        });
+
+        const targetedRes = await reqJson2('POST', '/api/v1/notifications/test-push', agentAJwt, {
+          deviceId: 'prod-android-chrome'
+        });
+        assert.strictEqual(targetedRes.status, 200);
+        assert.strictEqual(targetedRes.json?.data?.targetedCurrentDevice, true);
+        assert.strictEqual(targetedRes.json?.data?.activeDevicesCount, 1);
+        assert.deepStrictEqual(
+          pushedPayloads[pushedPayloads.length - 1].tokens,
+          ['prod-android-chrome-token-1234567890'],
+          'Targeted test push must only target the current deviceId'
+        );
+
+        const forbiddenForeign = await reqJson2('POST', '/api/v1/notifications/test-push', agentAJwt, {
+          deviceId: 'agentB-prod-device'
+        });
+        assert.strictEqual(forbiddenForeign.status, 403, 'Cannot target another employee deviceId');
+
+        const missingCurrent = await reqJson2('POST', '/api/v1/notifications/test-push', agentAJwt, {
+          deviceId: 'unregistered-device-xyz'
+        });
+        assert.strictEqual(missingCurrent.status, 400, 'Unregistered current device returns clear 400 guidance');
+        pass('10. Current-device-only test push & cross-user device ownership authorization enforced');
+
+        // 5.4 Token rotation, legacy unknown origin handling, and origin metadata refresh
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'prod-android-chrome-rotated-token-9999',
+          platform: 'web',
+          deviceId: 'prod-android-chrome',
+          deviceName: 'Google Chrome on Android',
+          browser: 'Google Chrome',
+          origin: 'https://neuwayscrm.vercel.app'
+        });
+        const oldRotated = stores.devices.find((d) => d.token === 'prod-android-chrome-token-1234567890');
+        const newRotated = stores.devices.find((d) => d.token === 'prod-android-chrome-rotated-token-9999');
+        assert.strictEqual(oldRotated?.isActive, false);
+        assert.strictEqual(oldRotated?.invalidationReason, 'TOKEN_ROTATED');
+        assert.strictEqual(newRotated?.isActive, true);
+
+        // Legacy token without origin -> preserved as unknown for prod safety, then refreshed on re-registration
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'legacy-unknown-origin-token-123456',
+          platform: 'web',
+          deviceId: 'legacy-web-device',
+          browser: 'Google Chrome'
+        });
+        const legacyDoc = stores.devices.find((d) => d.token === 'legacy-unknown-origin-token-123456');
+        assert.strictEqual(legacyDoc?.environment, 'unknown');
+
+        // Token with origin='http://localhost:5173' even if environment field was stale 'unknown' must still be excluded in prod
+        stores.devices.push({
+          _id: new Types.ObjectId(),
+          userId: agentAId,
+          token: 'stale-env-localhost-token-123456789',
+          platform: 'web',
+          deviceId: 'stale-env-localhost',
+          browser: 'Google Chrome',
+          origin: 'http://localhost:5173',
+          environment: 'unknown',
+          isActive: true,
+          lastSeenAt: new Date()
+        });
+
+        pushedPayloads.length = 0;
+        const legacyCheckNotif = await notificationService.createNotification({
+          recipient: agentAId,
+          type: 'SYSTEM_ALERT',
+          title: 'Legacy Origin Check',
+          message: 'Checking legacy handling.',
+          skipAutoEnqueue: true
+        });
+        await fcmDispatchService.dispatchNotificationById(legacyCheckNotif!._id.toString());
+        const legacySentTokens = pushedPayloads[pushedPayloads.length - 1].tokens;
+        assert.ok(legacySentTokens.includes('legacy-unknown-origin-token-123456'), 'Legacy unknown origin safely allowed in prod');
+        assert.ok(!legacySentTokens.includes('stale-env-localhost-token-123456789'), 'Localhost origin with stale unknown env excluded in prod');
+
+        // Refresh missing origin metadata during registration
+        await fcmDispatchService.registerDeviceToken(agentAId.toString(), {
+          token: 'legacy-unknown-origin-token-123456',
+          platform: 'web',
+          deviceId: 'legacy-web-device',
+          browser: 'Google Chrome',
+          origin: 'https://neuwayscrm.vercel.app'
+        });
+        assert.strictEqual(legacyDoc?.origin, 'https://neuwayscrm.vercel.app');
+        assert.strictEqual(legacyDoc?.environment, 'production');
+        pass('11. Token rotation, legacy unknown-origin safety, and origin metadata refresh verified');
+
+        // 5.5 Firebase rejection/invalid token deactivation, retry dedup, and SW ack stage transition
+        setFirebaseMessagingAdapterForTests({
+          send: async () => 'single-id',
+          sendEachForMulticast: async (msg): Promise<BatchResponse> => {
+            pushedPayloads.push(msg);
+            const responses: SendResponse[] = msg.tokens.map((t, idx): SendResponse =>
+              t.includes('legacy-unknown')
+                ? {
+                    success: false,
+                    error: new FirebaseError({
+                      code: 'messaging/registration-token-not-registered',
+                      message: 'Requested entity was not found.'
+                    })
+                  }
+                : { success: true, messageId: `ok-${idx}` }
+            );
+            return {
+              successCount: msg.tokens.filter((t) => !t.includes('legacy-unknown')).length,
+              failureCount: msg.tokens.filter((t) => t.includes('legacy-unknown')).length,
+              responses
+            };
+          }
+        });
+
+        const partialNotif = await notificationService.createNotification({
+          recipient: agentAId,
+          type: 'PERSONAL_REMINDER',
+          title: 'Call Client',
+          message: 'Reminder test.',
+          idempotencyKey: 'dedup_regression_key_1',
+          skipAutoEnqueue: true
+        });
+        const dupNotif = await notificationService.createNotification({
+          recipient: agentAId,
+          type: 'PERSONAL_REMINDER',
+          title: 'Call Client',
+          message: 'Reminder test.',
+          idempotencyKey: 'dedup_regression_key_1',
+          skipAutoEnqueue: true
+        });
+        assert.strictEqual(partialNotif!._id.toString(), dupNotif!._id.toString(), 'Duplicate idempotencyKey returns single notification');
+
+        const partialStatus = await fcmDispatchService.dispatchNotificationById(partialNotif!._id.toString());
+        assert.strictEqual(partialStatus, 'SENT', 'All healthy devices accepted while permanently invalid token deactivated');
+        assert.strictEqual(legacyDoc?.isActive, false, 'Permanent FCM rejection deactivates invalid token');
+        assert.strictEqual(legacyDoc?.invalidationReason, 'FCM_INVALID_OR_UNREGISTERED');
+        const persistedPartial = stores.notifications.find(
+          (n) => n._id.toString() === partialNotif!._id.toString()
+        );
+        assert.strictEqual(persistedPartial?.deliveryStage, 'FCM_ACCEPTED', 'Stage stays FCM_ACCEPTED before device ack');
+
+        // Retry must not re-send to already-accepted devices
+        pushedPayloads.length = 0;
+        const retryStatus = await fcmDispatchService.dispatchNotificationById(partialNotif!._id.toString(), {
+          attempt: 2
+        });
+        assert.strictEqual(retryStatus, 'SENT');
+        assert.strictEqual(pushedPayloads.length, 0, 'Retry skips already-accepted devices to prevent duplicates');
+
+        // Simulate Service Worker ack endpoint
+        const ackRes = await reqJson2(
+          'POST',
+          `/api/v1/notifications/${partialNotif!._id.toString()}/ack`,
+          agentAJwt,
+          { deliveryStage: 'DISPLAY_REQUESTED', deviceId: 'prod-android-chrome', platform: 'web' }
+        );
+        assert.strictEqual(ackRes.status, 200);
+        const persistedAfterAck = stores.notifications.find(
+          (n) => n._id.toString() === partialNotif!._id.toString()
+        );
+        assert.strictEqual(persistedAfterAck?.deliveryStage, 'DISPLAY_REQUESTED', 'SW ack transitions stage from FCM_ACCEPTED to DISPLAY_REQUESTED');
+        pass('12. Firebase rejection cleanup, duplicate prevention, and FCM_ACCEPTED vs SW ack verified');
+      } finally {
+        if (regressionServer) {
+          await new Promise<void>((resolve) => regressionServer!.close(() => resolve()));
+        }
+        env.NODE_ENV = origNodeEnv;
+        env.ALLOW_LOCALHOST_PUSH = origAllowLocalhost;
+        env.ALLOW_PROD_PUSH_FROM_DEV = origAllowProdFromDev;
+        if (origProcNodeEnv === undefined) delete process.env.NODE_ENV;
+        else process.env.NODE_ENV = origProcNodeEnv;
+        if (origProcAllowLocalhost === undefined) delete process.env.ALLOW_LOCALHOST_PUSH;
+        else process.env.ALLOW_LOCALHOST_PUSH = origProcAllowLocalhost;
+        if (origProcAllowProdFromDev === undefined) delete process.env.ALLOW_PROD_PUSH_FROM_DEV;
+        else process.env.ALLOW_PROD_PUSH_FROM_DEV = origProcAllowProdFromDev;
+      }
     }
 
     console.log(`\nAll ${passed} FCM & deterministic scheduler tests passed.`);

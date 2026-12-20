@@ -441,7 +441,8 @@ export class NotificationService {
   async acknowledgeDelivery(
     notificationId: string,
     actor: AuthUser,
-    stage: 'DEVICE_RECEIVED' | 'DISPLAY_REQUESTED'
+    stage: 'DEVICE_RECEIVED' | 'DISPLAY_REQUESTED',
+    telemetry?: { deviceId?: string | null; platform?: string | null; origin?: string | null }
   ): Promise<MarkReadResult> {
     try {
       if (!notificationId || !Types.ObjectId.isValid(notificationId)) {
@@ -480,6 +481,18 @@ export class NotificationService {
         notification.deliveryStage = stage;
       }
       await notification.save();
+
+      if (process.env.NODE_ENV !== 'test') {
+        const rawDev = typeof telemetry?.deviceId === 'string' ? telemetry.deviceId.trim() : '';
+        const maskedDev = !rawDev
+          ? 'unknown'
+          : rawDev.length <= 8
+            ? `***${rawDev.slice(-4)}`
+            : `${rawDev.slice(0, 6)}...${rawDev.slice(-4)}`;
+        console.log(
+          `[FCM_DISPATCH][ACK] notificationId=${notificationId} stage=${stage} deviceId=${maskedDev} platform=${telemetry?.platform || 'unknown'} origin=${telemetry?.origin || 'unknown'}`
+        );
+      }
 
       return {
         success: true,

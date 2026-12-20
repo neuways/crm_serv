@@ -31,6 +31,7 @@ import {
 import { notificationService } from '../services/notification.service.js';
 import { enquiryService } from '../services/enquiry.service.js';
 import { fcmDispatchService } from '../services/fcm-dispatch.service.js';
+import type { CreateEnquiryResult, SuccessEnquiryResult } from '../types/enquiry.types.js';
 import {
   setFirebaseMessagingAdapterForTests,
   setFirebaseUnconfiguredForTests
@@ -45,6 +46,14 @@ function pass(label: string) {
   console.log(`[PASS] ${label}`);
 }
 
+function assertCreatedEnquiry(
+  res: CreateEnquiryResult,
+  message: string
+): asserts res is SuccessEnquiryResult {
+  assert.strictEqual(res.success, true, message);
+  assert.strictEqual(res.isDuplicate, false, message);
+}
+
 function makeChainQuery<T>(resolver: () => T) {
   const chain: any = {
     select: () => chain,
@@ -54,7 +63,9 @@ function makeChainQuery<T>(resolver: () => T) {
     populate: () => chain,
     lean: () => Promise.resolve(resolver()),
     exec: () => Promise.resolve(resolver()),
-    then: (res: any, rej?: any) => Promise.resolve(resolver()).then(res, rej)
+    then: (res: any, rej?: any) => Promise.resolve(resolver()).then(res, rej),
+    catch: (rej?: any) => Promise.resolve(resolver()).catch(rej),
+    finally: (cb?: any) => Promise.resolve(resolver()).finally(cb)
   };
   return chain;
 }
@@ -647,7 +658,8 @@ async function runPhase1Tests() {
       },
       { id: salesAlphaUnderTlId.toString(), email: 's@test.local', name: 'Sales Under TL', role: 'SALES' }
     );
-    assert.strictEqual(selfLead.success, true);
+    assertCreatedEnquiry(selfLead, 'Self-created lead must succeed');
+    const createdSelfEnquiry = selfLead.enquiry;
     const createdLeadRecipients = new Set(notificationsStore.map((n) => n.recipient.toString()));
     assert.deepStrictEqual(
       Array.from(createdLeadRecipients).sort(),
@@ -655,11 +667,11 @@ async function runPhase1Tests() {
     );
     assert.strictEqual(
       notificationsStore.find((n) => n.recipient.toString() === admin1Id.toString())?.link,
-      `/admin/leads/${selfLead.enquiry._id}/workflow`
+      `/admin/leads/${createdSelfEnquiry._id}/workflow`
     );
     assert.strictEqual(
       notificationsStore.find((n) => n.recipient.toString() === tlAlphaId.toString())?.link,
-      `/team-leader/leads/${selfLead.enquiry._id}/workflow`
+      `/team-leader/leads/${createdSelfEnquiry._id}/workflow`
     );
 
     notificationsStore.length = 0;

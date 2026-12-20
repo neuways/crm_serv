@@ -375,6 +375,7 @@ export interface IEnquiry extends Document {
   rejection?: IRejectionDetails;
   previousEnquiryId?: Types.ObjectId | null;
   isReEnquiry?: boolean;
+  reopenedFromDuplicateId?: Types.ObjectId | null;
   importId?: string;
   importRowNumber?: number;
   unassignedReason?: string | null;
@@ -826,6 +827,11 @@ const enquirySchema = new Schema<IEnquiry>(
       type: Boolean,
       default: false,
     },
+    reopenedFromDuplicateId: {
+      type: Schema.Types.ObjectId,
+      ref: "EnquiryActivity",
+      default: null,
+    },
     importId: {
       type: String,
       trim: true,
@@ -1111,5 +1117,15 @@ enquirySchema.index({ createdById: 1, source: 1, createdAt: -1 });
 enquirySchema.index({ createdAt: -1 });
 enquirySchema.index({ updatedAt: -1 });
 enquirySchema.index({ importId: 1, importRowNumber: 1 }, { sparse: true });
+enquirySchema.index(
+  { reopenedFromDuplicateId: 1 },
+  {
+    unique: true,
+    partialFilterExpression: {
+      reopenedFromDuplicateId: { $type: "objectId" },
+    },
+    name: "unique_reopened_duplicate_record",
+  },
+);
 
 export const Enquiry = model<IEnquiry>("Enquiry", enquirySchema, "enquiries");

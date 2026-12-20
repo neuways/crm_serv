@@ -47,9 +47,10 @@ const matchCond = (val: unknown, cond: unknown): boolean => {
       const target = toComp(val);
       return op.$in.some((item) => toComp(item) === target);
     }
-    if ('$lt' in op) return Number(toComp(val)) < Number(toComp(op.$lt));
-    if ('$lte' in op) return Number(toComp(val)) <= Number(toComp(op.$lte));
-    if ('$gte' in op) return Number(toComp(val)) >= Number(toComp(op.$gte));
+    if ('$lt' in op) return val !== null && val !== undefined && Number(toComp(val)) < Number(toComp(op.$lt));
+    if ('$lte' in op) return val !== null && val !== undefined && Number(toComp(val)) <= Number(toComp(op.$lte));
+    if ('$gt' in op) return val !== null && val !== undefined && Number(toComp(val)) > Number(toComp(op.$gt));
+    if ('$gte' in op) return val !== null && val !== undefined && Number(toComp(val)) >= Number(toComp(op.$gte));
   }
   return toComp(val) === toComp(cond);
 };
@@ -95,7 +96,11 @@ const makeChain = <T>(resolver: () => T) => {
     lean: async () => resolver(),
     exec: async () => resolver(),
     then: (res: (v: T) => unknown, rej?: (e: unknown) => unknown) =>
-      Promise.resolve(resolver()).then(res, rej)
+      Promise.resolve(resolver()).then(res, rej),
+    catch: (rej?: (e: unknown) => unknown) =>
+      Promise.resolve(resolver()).catch(rej),
+    finally: (cb?: () => void) =>
+      Promise.resolve(resolver()).finally(cb)
   };
   return c;
 };
@@ -113,6 +118,11 @@ async function runPhase8Tests() {
 
   const orig = {
     envNode: env.NODE_ENV,
+    envAllowLocalhostPush: env.ALLOW_LOCALHOST_PUSH,
+    envAllowProdFromDev: env.ALLOW_PROD_PUSH_FROM_DEV,
+    procNodeEnv: process.env.NODE_ENV,
+    procAllowLocalhostPush: process.env.ALLOW_LOCALHOST_PUSH,
+    procAllowProdFromDev: process.env.ALLOW_PROD_PUSH_FROM_DEV,
     userFind: User.find,
     userFindById: User.findById,
     userFindOne: User.findOne,
@@ -178,6 +188,29 @@ async function runPhase8Tests() {
 
   let forceNullNotifCreate = false;
   let server: http.Server | undefined;
+
+  const setPushRuntimeEnv = (mode: 'production' | 'development') => {
+    const allowLocalhost = mode === 'development' ? 'true' : 'false';
+    const allowProdFromDev = 'false';
+    env.NODE_ENV = mode;
+    env.ALLOW_LOCALHOST_PUSH = allowLocalhost;
+    env.ALLOW_PROD_PUSH_FROM_DEV = allowProdFromDev;
+    process.env.NODE_ENV = mode;
+    process.env.ALLOW_LOCALHOST_PUSH = allowLocalhost;
+    process.env.ALLOW_PROD_PUSH_FROM_DEV = allowProdFromDev;
+  };
+
+  const restorePushRuntimeEnv = () => {
+    env.NODE_ENV = orig.envNode;
+    env.ALLOW_LOCALHOST_PUSH = orig.envAllowLocalhostPush;
+    env.ALLOW_PROD_PUSH_FROM_DEV = orig.envAllowProdFromDev;
+    if (orig.procNodeEnv === undefined) delete process.env.NODE_ENV;
+    else process.env.NODE_ENV = orig.procNodeEnv;
+    if (orig.procAllowLocalhostPush === undefined) delete process.env.ALLOW_LOCALHOST_PUSH;
+    else process.env.ALLOW_LOCALHOST_PUSH = orig.procAllowLocalhostPush;
+    if (orig.procAllowProdFromDev === undefined) delete process.env.ALLOW_PROD_PUSH_FROM_DEV;
+    else process.env.ALLOW_PROD_PUSH_FROM_DEV = orig.procAllowProdFromDev;
+  };
 
   try {
     // 1. REAL MONGOOSE SCHEMA VALIDATION CHECKS (no mocking of validateSync!)
@@ -427,7 +460,7 @@ async function runPhase8Tests() {
       origin: 'https://neuwayscrm.vercel.app'
     });
 
-    (env as any).NODE_ENV = 'production';
+    setPushRuntimeEnv('production');
     dispatchedPayloads.length = 0;
     const ownTestPush = await reqJson('POST', '/api/v1/notifications/test-push', agentJwt, { deviceId: 'mohit-prod-win' });
     await fcmDispatchService.waitForIdle();
@@ -464,7 +497,7 @@ async function runPhase8Tests() {
       deviceId: 'mohit-legacy-android'
     });
 
-    (env as any).NODE_ENV = 'production';
+    setPushRuntimeEnv('production');
     dispatchedPayloads.length = 0;
     const prodOnlyNotif = await notificationService.createNotification({
       recipient: agentId.toString(),
@@ -490,7 +523,7 @@ async function runPhase8Tests() {
     const prodDevRow = stores.devices.find((d) => d.token === 'prod-web-token-mohit-123456');
     assert.strictEqual(prodDevRow?.isActive, true, 'messaging/invalid-argument does NOT destroy healthy token');
     simulateInvalidArgument = false;
-    (env as any).NODE_ENV = orig.envNode;
+    restorePushRuntimeEnv();
     pass('3. Production/localhost origin separation, legacy safety, deliveryStage=FCM_ACCEPTED, and token error safety verified');
 
     // 4. executeClaimedJob retry when createNotification fails (never falsely marks SENT) + Overdue hierarchy escalation
@@ -612,7 +645,7 @@ async function runPhase8Tests() {
     }
     setFirebaseMessagingAdapterForTests(null);
     setFirebaseUnconfiguredForTests(false);
-    (env as any).NODE_ENV = orig.envNode;
+    restorePushRuntimeEnv();
     User.find = orig.userFind;
     User.findById = orig.userFindById;
     User.findOne = orig.userFindOne;

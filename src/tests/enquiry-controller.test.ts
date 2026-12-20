@@ -259,6 +259,69 @@ async function runControllerTests() {
   }
 
   // -----------------------------------------------------------------
+  // 6. Duplicate Pre-Check, Confirmation & ResponseCode Contract
+  // -----------------------------------------------------------------
+  console.log('\n--- Suite 6: Duplicate Pre-Check & Confirmation Endpoints ---');
+  {
+    const mockService = {
+      checkDuplicateBeforeSave: async () => ({
+        success: false,
+        statusCode: 409,
+        isDuplicate: true,
+        responseCode: 'ACTIVE_LEAD_EXISTS',
+        requiresConfirmation: false,
+        isDncRestricted: false,
+        duplicateType: 'MOBILE_MATCH',
+        message: 'This customer is already registered and currently being handled by a sales agent.',
+        hasActiveLead: true,
+        isRedFlag: false,
+        matches: {},
+        matchedEnquiries: [],
+      }),
+      confirmAddToDuplicateData: async () => ({
+        success: false,
+        statusCode: 201,
+        isDuplicate: true,
+        responseCode: 'DUPLICATE_ADDED',
+        isDncRestricted: false,
+        duplicateType: 'MOBILE_MATCH',
+        message: 'Enquiry added to Duplicate Data successfully.',
+        duplicateId: '650000000000000000000999',
+        pendingCount: 1,
+        matches: {},
+        matchedEnquiries: [],
+      }),
+    } as unknown as EnquiryService;
+
+    const controller = new EnquiryController(mockService);
+
+    // 6A: Empty pre-check payload rejected with 400
+    const badCheckReq = createMockRequest({});
+    (badCheckReq as any).user = { id: '507f1f77bcf86cd799439011', name: 'Tester', role: 'SALES' };
+    const badCheckRes = createMockResponse();
+    await controller.checkDuplicates(badCheckReq, badCheckRes as any);
+    assert(badCheckRes.statusCode === 400, 'checkDuplicates rejects empty mobile and email with 400');
+
+    // 6B: Valid pre-check returns 200 with ACTIVE_LEAD_EXISTS classification
+    const checkReq = createMockRequest({ mobile: '9876543210' });
+    (checkReq as any).user = { id: '507f1f77bcf86cd799439011', name: 'Tester', role: 'SALES' };
+    const checkRes = createMockResponse();
+    await controller.checkDuplicates(checkReq, checkRes as any);
+    assert(checkRes.statusCode === 200, 'checkDuplicates returns HTTP 200');
+    assert(checkRes.body.isDuplicate === true, 'checkDuplicates flags isDuplicate: true');
+    assert(checkRes.body.responseCode === 'ACTIVE_LEAD_EXISTS', 'Preserves ACTIVE_LEAD_EXISTS responseCode');
+
+    // 6C: Explicit confirmation returns HTTP 201 with DUPLICATE_ADDED
+    const confirmReq = createMockRequest({ name: 'Returning Lead', mobile: '9876543210' });
+    (confirmReq as any).user = { id: '507f1f77bcf86cd799439011', name: 'Tester', role: 'SALES' };
+    const confirmRes = createMockResponse();
+    await controller.confirmAddDuplicate(confirmReq, confirmRes as any);
+    assert(confirmRes.statusCode === 201, 'confirmAddDuplicate returns HTTP 201 on DUPLICATE_ADDED');
+    assert(confirmRes.body.responseCode === 'DUPLICATE_ADDED', 'Preserves DUPLICATE_ADDED responseCode');
+    assert(confirmRes.body.data.duplicateId === '650000000000000000000999', 'Includes created duplicateId');
+  }
+
+  // -----------------------------------------------------------------
   // Summary
   // -----------------------------------------------------------------
   console.log('\n====================================================');

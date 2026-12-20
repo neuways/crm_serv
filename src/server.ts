@@ -9,16 +9,6 @@ const startServer = async () => {
   // Fail-Fast: Require successful database connection before starting HTTP listener
   try {
     await connectDB();
-    // Non-blocking background initial follow-up task reconciliation for existing active leads
-    enquiryService.ensureInitialTasksForActiveEnquiries().catch((initErr) => {
-      console.warn('[Neuways CRM] Initial follow-up task reconciliation warning:', initErr);
-    });
-    // Non-blocking background recovery for any interrupted bulk imports after server restart
-    bulkImportService.recoverInterruptedImports().catch((recErr) => {
-      console.warn('[Neuways CRM] Bulk import recovery warning:', recErr);
-    });
-    // Background reminder, overdue/SLA, and failed-push retry scheduler
-    notificationSchedulerService.start();
   } catch (_error) {
     console.error("\n======================================================");
     console.error("[Neuways CRM] Fatal Database Connection Failure");
@@ -48,6 +38,21 @@ const startServer = async () => {
     console.log(
       `[Neuways CRM] Healthcheck available at http://localhost:${env.PORT}/api/v1/health`,
     );
+
+    // Defer non-critical startup reconciliation and scheduler initialization so the
+    // very first incoming /auth/me or /auth/refresh request on cold start is never starved.
+    const startupJobsTimer = setTimeout(() => {
+      enquiryService.ensureInitialTasksForActiveEnquiries().catch((initErr) => {
+        console.warn('[Neuways CRM] Initial follow-up task reconciliation warning:', initErr);
+      });
+      bulkImportService.recoverInterruptedImports().catch((recErr) => {
+        console.warn('[Neuways CRM] Bulk import recovery warning:', recErr);
+      });
+      notificationSchedulerService.start();
+    }, 3_000);
+    if (typeof startupJobsTimer.unref === "function") {
+      startupJobsTimer.unref();
+    }
   });
 
   const gracefulShutdown = async (signal: string) => {

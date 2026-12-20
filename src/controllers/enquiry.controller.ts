@@ -67,6 +67,14 @@ export const changeStatusSchema = z.object({
   reason: z.string().trim().optional(),
 });
 
+export const reopenDuplicateSchema = z.object({
+  duplicateId: z
+    .string({ required_error: "duplicateId is required" })
+    .trim()
+    .min(1, { message: "duplicateId is required" }),
+  assignedToId: z.string().trim().optional().nullable(),
+});
+
 /**
  * Zod schema for follow-up creation payload validation.
  */
@@ -216,6 +224,22 @@ export const updateTaskStatusSchema = z
     },
   );
 
+export const checkDuplicateSchema = z
+  .object({
+    mobile: z.string().trim().optional().or(z.literal("")),
+    email: z.string().trim().optional().or(z.literal("")),
+  })
+  .refine(
+    (data) =>
+      Boolean(
+        (data.mobile && data.mobile.trim().length > 0) ||
+          (data.email && data.email.trim().length > 0),
+      ),
+    {
+      message: "Either mobile number or email address is required.",
+    },
+  );
+
 export const createEnquirySchema = z
   .object({
     name: z
@@ -233,6 +257,7 @@ export const createEnquirySchema = z
       .optional()
       .or(z.literal("")),
     projectName: z.string().trim().optional(),
+    preferredLocation: z.string().trim().optional(),
     requirement: z.string().trim().optional(),
     budgetMin: z
       .number({ invalid_type_error: "Minimum budget must be a number" })
@@ -258,6 +283,9 @@ export const createEnquirySchema = z
       .optional(),
     preferredContactTiming: z.string().trim().optional(),
     assignedToId: z.string().trim().optional(),
+    allowReEnquiry: z.boolean().optional(),
+    previousEnquiryId: z.string().trim().optional(),
+    confirmAddToDuplicateData: z.boolean().optional(),
   })
   .refine(
     (data) => {
@@ -341,16 +369,60 @@ export class EnquiryController {
       // 2. Delegate to Enquiry Service
       const result = await this.service.createEnquiry(input, req.user);
 
-      // 3. Handle Duplicate / Conflict Result (HTTP 409 Conflict)
+      // 3. Handle Confirmed Pending Duplicate Added Result (HTTP 201)
+      if (result.isDuplicate && result.responseCode === "DUPLICATE_ADDED") {
+        return res.status(201).json({
+          success: true,
+          responseCode: result.responseCode,
+          isDuplicate: true,
+          isDncRestricted: result.isDncRestricted,
+          duplicateType: result.duplicateType,
+          message: result.message,
+          data: {
+            duplicateId: result.duplicateId,
+            pendingCount: result.pendingCount,
+            responseCode: result.responseCode,
+            isDncRestricted: result.isDncRestricted,
+            matches: result.matches,
+            matchedEnquiries: result.matchedEnquiries,
+            ...(result.leadSummary ? { leadSummary: result.leadSummary } : {}),
+            ...(result.previousEnquiry
+              ? { previousEnquiry: result.previousEnquiry }
+              : {}),
+          },
+        });
+      }
+
+      // 4. Handle Duplicate / Conflict / Confirmation Required Result (HTTP 409 Conflict)
       if (result.isDuplicate) {
-        return res.status(409).json({
+        return res.status(result.statusCode || 409).json({
           success: false,
           isDuplicate: true,
+          responseCode: result.responseCode,
+          requiresConfirmation: result.requiresConfirmation,
+          isDncRestricted: result.isDncRestricted,
+          hasActiveLead: result.hasActiveLead,
+          isRedFlag: result.isRedFlag,
           duplicateType: result.duplicateType,
           message: result.message,
           data: {
             matches: result.matches,
             matchedEnquiries: result.matchedEnquiries,
+            responseCode: result.responseCode,
+            requiresConfirmation: result.requiresConfirmation,
+            isDncRestricted: result.isDncRestricted,
+            hasActiveLead: result.hasActiveLead,
+            isRedFlag: result.isRedFlag,
+            ...(result.leadSummary ? { leadSummary: result.leadSummary } : {}),
+            ...(result.pendingDuplicate
+              ? { pendingDuplicate: result.pendingDuplicate }
+              : {}),
+            ...(result.crossFieldMatches
+              ? { crossFieldMatches: result.crossFieldMatches }
+              : {}),
+            ...(result.previousEnquiry
+              ? { previousEnquiry: result.previousEnquiry }
+              : {}),
           },
         });
       }
@@ -1763,9 +1835,12 @@ export class EnquiryController {
           ? req.query.includeBulk === "true"
           : undefined;
       const source = req.query.source as string | undefined;
+      const category = (req.query.category || req.query.status) as
+        | string
+        | undefined;
 
       const result = await this.service.getDuplicateRecords(
-        { page, limit, search, matchReason, includeBulk, source },
+        { page, limit, search, matchReason, includeBulk, source, category },
         req.user,
       );
       return res.status(200).json({
@@ -1789,6 +1864,178 @@ export class EnquiryController {
   };
 
   /**
+   * HTTP POST handler for read-only blur/debounce duplicate pre-check.
+   * Path: POST /api/v1/enquiries/duplicates/check
+   */
+  checkDuplicates = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      const parseResult = checkDuplicateSchema.safeParse(req.body);
+      if (!parseResult.success) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: parseResult.error.issues.map((i) => i.message).join(". "),
+        });
+      }
+
+      const result = await this.service.checkDuplicateBeforeSave(
+        parseResult.data,
+        req.user,
+      );
+
+      if (!result.isDuplicate) {
+        return res.status(200).json({
+          success: true,
+          isDuplicate: false,
+          isDncRestricted: result.isDncRestricted,
+          message: result.message,
+          data: result,
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        isDuplicate: true,
+        responseCode: result.responseCode,
+        requiresConfirmation: result.requiresConfirmation,
+        isDncRestricted: result.isDncRestricted,
+        hasActiveLead: result.hasActiveLead,
+        isRedFlag: result.isRedFlag,
+        duplicateType: result.duplicateType,
+        message: result.message,
+        data: result,
+      });
+    } catch (err: unknown) {
+      console.error(
+        "[EnquiryController] checkDuplicates error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while checking duplicate enquiries.",
+      });
+    }
+  };
+
+  /**
+   * HTTP POST handler to explicitly confirm and add an inactive / DNC enquiry attempt to Duplicate Data.
+   * Path: POST /api/v1/enquiries/duplicates/confirm
+   */
+  confirmAddDuplicate = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      const parseResult = createEnquirySchema.safeParse(req.body);
+      if (!parseResult.success) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: parseResult.error.issues.map((i) => i.message).join(". "),
+        });
+      }
+
+      const validatedData = parseResult.data;
+      const input: CreateEnquiryInput = {
+        ...validatedData,
+        email: validatedData.email ? validatedData.email : undefined,
+        confirmAddToDuplicateData: true,
+      };
+
+      const result = await this.service.confirmAddToDuplicateData(
+        input,
+        req.user,
+      );
+
+      if (result.isDuplicate && result.responseCode === "DUPLICATE_ADDED") {
+        return res.status(201).json({
+          success: true,
+          responseCode: result.responseCode,
+          isDuplicate: true,
+          isDncRestricted: result.isDncRestricted,
+          duplicateType: result.duplicateType,
+          message: result.message,
+          data: {
+            duplicateId: result.duplicateId,
+            pendingCount: result.pendingCount,
+            responseCode: result.responseCode,
+            isDncRestricted: result.isDncRestricted,
+            matches: result.matches,
+            matchedEnquiries: result.matchedEnquiries,
+            ...(result.leadSummary ? { leadSummary: result.leadSummary } : {}),
+            ...(result.previousEnquiry
+              ? { previousEnquiry: result.previousEnquiry }
+              : {}),
+          },
+        });
+      }
+
+      if (result.isDuplicate) {
+        return res.status(result.statusCode || 409).json({
+          success: false,
+          isDuplicate: true,
+          responseCode: result.responseCode,
+          requiresConfirmation: result.requiresConfirmation,
+          isDncRestricted: result.isDncRestricted,
+          hasActiveLead: result.hasActiveLead,
+          isRedFlag: result.isRedFlag,
+          duplicateType: result.duplicateType,
+          message: result.message,
+          data: result,
+        });
+      }
+
+      return res.status(201).json({
+        success: true,
+        message: "Enquiry created successfully.",
+        data: { enquiry: result.enquiry },
+      });
+    } catch (err: unknown) {
+      const errorMessage = (err as Error)?.message || "An error occurred";
+      if (
+        errorMessage.includes("required") ||
+        errorMessage.includes("Invalid") ||
+        errorMessage.includes("cannot exceed") ||
+        errorMessage.includes("not a valid")
+      ) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: errorMessage,
+        });
+      }
+      console.error(
+        "[EnquiryController] confirmAddDuplicate error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while confirming duplicate enquiry entry.",
+      });
+    }
+  };
+
+  /**
    * HTTP GET handler to retrieve quick total duplicate count.
    * Path: GET /api/v1/enquiries/duplicates/count
    */
@@ -1806,9 +2053,11 @@ export class EnquiryController {
       }
       const includeBulk = req.query.includeBulk === "true";
       const source = req.query.source as string | undefined;
+      const category = (req.query.category as string | undefined) || "PENDING";
       const count = await this.service.getDuplicateCount(req.user, {
         includeBulk,
         source,
+        category,
       });
       return res.status(200).json({
         success: true,
@@ -1827,6 +2076,185 @@ export class EnquiryController {
         success: false,
         error: "Internal Server Error",
         message: "An unexpected error occurred while counting duplicates.",
+      });
+    }
+  };
+
+  /**
+   * HTTP GET handler for direct single duplicate record access with strict backend authorization.
+   * Path: GET /api/v1/enquiries/duplicates/:id
+   */
+  getDuplicateById = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      const { id: duplicateId } = req.params;
+      if (!duplicateId || !Types.ObjectId.isValid(duplicateId)) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: "Invalid duplicateId: must be a valid MongoDB ObjectId",
+        });
+      }
+
+      const result = await this.service.getDuplicateRecordById(
+        duplicateId,
+        req.user,
+      );
+
+      if (!result.success) {
+        return res.status(result.statusCode || 403).json({
+          success: false,
+          error:
+            result.error ||
+            (result.statusCode === 404
+              ? "Not Found"
+              : result.statusCode === 400
+                ? "Validation Error"
+                : "Forbidden"),
+          message:
+            result.message ||
+            "Access denied: You do not have permission to view this duplicate record.",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "Duplicate record retrieved successfully.",
+        data: {
+          duplicateRecord: result.duplicateRecord,
+        },
+      });
+    } catch (err: unknown) {
+      console.error(
+        "[EnquiryController] getDuplicateById error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while retrieving the duplicate record.",
+      });
+    }
+  };
+
+  /**
+   * HTTP POST handler to reopen a duplicate enquiry record as a new linked lead.
+   * Path: POST /api/v1/enquiries/duplicates/reopen
+   */
+  reopenDuplicate = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      const parseResult = reopenDuplicateSchema.safeParse(req.body);
+      if (!parseResult.success) {
+        const messages = parseResult.error.issues.map((i) => i.message);
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: messages.join(". "),
+        });
+      }
+
+      const { duplicateId, assignedToId } = parseResult.data;
+      if (!Types.ObjectId.isValid(duplicateId)) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: "Invalid duplicateId: must be a valid MongoDB ObjectId",
+        });
+      }
+
+      if (assignedToId && !Types.ObjectId.isValid(assignedToId)) {
+        return res.status(400).json({
+          success: false,
+          error: "Validation Error",
+          message: "Invalid assignedToId: must be a valid MongoDB ObjectId",
+        });
+      }
+
+      const result = await this.service.reopenDuplicateAsNewLead(
+        { duplicateId, assignedToId },
+        req.user,
+      );
+
+      if (!result.success) {
+        const errorTitle =
+          result.error ||
+          (result.statusCode === 404
+            ? "Not Found"
+            : result.statusCode === 403
+              ? "Forbidden"
+              : result.statusCode === 409
+                ? "Conflict"
+                : result.statusCode === 400
+                  ? "Validation Error"
+                  : "Internal Server Error");
+
+        return res.status(result.statusCode).json({
+          success: false,
+          error: errorTitle,
+          responseCode: result.responseCode,
+          message: result.message,
+          ...(result.existingLeadId ||
+          result.reopenedEnquiryId ||
+          result.leadSummary ||
+          result.responseCode
+            ? {
+                data: {
+                  ...(result.responseCode
+                    ? { responseCode: result.responseCode }
+                    : {}),
+                  ...(result.existingLeadId
+                    ? { existingLeadId: result.existingLeadId }
+                    : {}),
+                  ...(result.reopenedEnquiryId
+                    ? { reopenedEnquiryId: result.reopenedEnquiryId }
+                    : {}),
+                  ...(result.leadSummary
+                    ? { leadSummary: result.leadSummary }
+                    : {}),
+                  ...(typeof result.hasActiveLead === "boolean"
+                    ? { hasActiveLead: result.hasActiveLead }
+                    : {}),
+                },
+              }
+            : {}),
+        });
+      }
+
+      return res.status(result.statusCode || 201).json({
+        success: true,
+        responseCode: result.responseCode || "DUPLICATE_REOPENED",
+        message: result.message,
+        data: result.data,
+      });
+    } catch (err: unknown) {
+      console.error(
+        "[EnquiryController] reopenDuplicate error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message:
+          "An unexpected error occurred while reopening the duplicate enquiry.",
       });
     }
   };

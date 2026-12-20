@@ -96,11 +96,44 @@ const isLocalhostOrigin = (origin?: string | null): boolean => {
       host === 'localhost' ||
       host === '127.0.0.1' ||
       host === '0.0.0.0' ||
+      host === '::1' ||
+      host === '[::1]' ||
       host.endsWith('.local')
     );
   } catch {
-    return /localhost|127\.0\.0\.1|0\.0\.0\.0/i.test(origin);
+    return /localhost|127\.0\.0\.1|0\.0\.0\.0|\[?::1\]?/i.test(origin);
   }
+};
+
+const resolveEffectiveTokenEnvironment = (row: {
+  origin?: string | null;
+  environment?: DeviceTokenEnvironment;
+}): DeviceTokenEnvironment => {
+  const derivedEnv = row.origin ? normalizeOriginAndEnv(row.origin).environment : 'unknown';
+  return row.environment && row.environment !== 'unknown' ? row.environment : derivedEnv;
+};
+
+const maskDeviceIdForLog = (deviceId?: string | null): string => {
+  const clean = typeof deviceId === 'string' ? deviceId.trim() : '';
+  if (!clean) return 'none';
+  if (clean.length <= 8) return `***${clean.slice(-4)}`;
+  return `${clean.slice(0, 6)}...${clean.slice(-4)}`;
+};
+
+const formatDiagFields = (
+  fields: Record<string, string | number | boolean | null | undefined>
+): string => {
+  return Object.entries(fields)
+    .map(([key, value]) => `${key}=${value === undefined || value === null ? 'null' : String(value)}`)
+    .join(' ');
+};
+
+const logPushDiagnostic = (
+  phase: 'ELIGIBILITY' | 'RESULT',
+  fields: Record<string, string | number | boolean | null | undefined>
+): void => {
+  if (env.NODE_ENV === 'test') return;
+  console.log(`[FCM_DISPATCH][${phase}] ${formatDiagFields(fields)}`);
 };
 
 const normalizeOriginAndEnv = (
@@ -613,6 +646,21 @@ export class FcmDispatchService {
         );
       }
 
+      // Refresh missing origin metadata when supplied, without erasing existing valid origin metadata
+      const existingTokenDoc = !origin
+        ? ((await DeviceToken.findOne({ token }).select('origin environment').lean()) as {
+            origin?: string | null;
+            environment?: DeviceTokenEnvironment;
+          } | null)
+        : null;
+      const effectiveOrigin = origin ?? existingTokenDoc?.origin ?? null;
+      const effectiveEnvironment: DeviceTokenEnvironment =
+        origin !== null
+          ? environment
+          : existingTokenDoc?.environment && existingTokenDoc.environment !== 'unknown'
+            ? existingTokenDoc.environment
+            : 'unknown';
+
       const saved = (await DeviceToken.findOneAndUpdate(
         { token },
         {
@@ -624,8 +672,8 @@ export class FcmDispatchService {
             deviceName,
             browser,
             userAgent,
-            origin,
-            environment,
+            origin: effectiveOrigin,
+            environment: effectiveEnvironment,
             isActive: true,
             lastSeenAt: now,
             invalidatedAt: null,
@@ -646,8 +694,8 @@ export class FcmDispatchService {
               deviceId: saved.deviceId ?? null,
               deviceName: saved.deviceName ?? null,
               browser: saved.browser ?? null,
-              origin: saved.origin ?? origin,
-              environment: saved.environment ?? environment,
+              origin: saved.origin ?? effectiveOrigin,
+              environment: saved.environment ?? effectiveEnvironment,
               isActive: saved.isActive,
               lastSeenAt: saved.lastSeenAt,
               lastSuccessfulDeliveryAt: saved.lastSuccessfulDeliveryAt ?? null
@@ -1181,21 +1229,38 @@ export class FcmDispatchService {
       userId: new Types.ObjectId(recipientIdStr),
       isActive: true
     };
+    const notifMeta = (notif.metadata || {}) as Record<string, unknown>;
     const requestedDeviceId =
-      notif.metadata && typeof (notif.metadata as Record<string, unknown>).targetDeviceId === 'string'
-        ? String((notif.metadata as Record<string, unknown>).targetDeviceId)
+      typeof notifMeta.targetDeviceId === 'string' ? notifMeta.targetDeviceId.trim() : '';
+    const requestedDeviceRecordId =
+      typeof notifMeta.targetDeviceRecordId === 'string'
+        ? notifMeta.targetDeviceRecordId.trim()
         : '';
-    if (requestedDeviceId) {
+    if (
+      requestedDeviceId &&
+      requestedDeviceRecordId &&
+      Types.ObjectId.isValid(requestedDeviceRecordId)
+    ) {
+      tokenFilter.$or = [
+        { deviceId: requestedDeviceId },
+        { _id: new Types.ObjectId(requestedDeviceRecordId) }
+      ];
+    } else if (requestedDeviceId) {
       tokenFilter.deviceId = requestedDeviceId;
+    } else if (requestedDeviceRecordId && Types.ObjectId.isValid(requestedDeviceRecordId)) {
+      tokenFilter._id = new Types.ObjectId(requestedDeviceRecordId);
     }
     if (targetTokens && targetTokens.length > 0) {
       tokenFilter.token = { $in: targetTokens };
     }
 
-    const tokenRows = (await DeviceToken.find(tokenFilter).select('token platform deviceId origin environment')) as Array<{
+    const tokenRows = (await DeviceToken.find(tokenFilter).select(
+      'token platform deviceId browser origin environment'
+    )) as Array<{
       token: string;
       platform: DevicePlatform;
       deviceId?: string | null;
+      browser?: string | null;
       origin?: string | null;
       environment?: DeviceTokenEnvironment;
     }>;
@@ -1208,32 +1273,65 @@ export class FcmDispatchService {
     const allowLocalhostPush = env.ALLOW_LOCALHOST_PUSH === 'true';
     const allowProdFromDev = env.ALLOW_PROD_PUSH_FROM_DEV === 'true';
     const isDevRuntime = env.NODE_ENV === 'development';
+    const notifIdForLog = notif._id ? notif._id.toString() : notificationId;
 
-    const tokenMetaMap = new Map<string, { platform: DevicePlatform; deviceId: string | null }>();
+    const tokenMetaMap = new Map<
+      string,
+      {
+        platform: DevicePlatform;
+        deviceId: string | null;
+        browser: string | null;
+        origin: string | null;
+        environment: DeviceTokenEnvironment;
+      }
+    >();
     for (const row of tokenRows || []) {
       if (!row.token) continue;
-      const tokenEnv =
-        row.environment || (row.origin ? normalizeOriginAndEnv(row.origin).environment : 'unknown');
+      const tokenEnv = resolveEffectiveTokenEnvironment(row);
+      const tokenSuffix = row.token.slice(-6);
+      let exclusionReason: string | null = null;
+
       if (isProdRuntime && !allowLocalhostPush && (tokenEnv === 'development' || isLocalhostOrigin(row.origin))) {
+        exclusionReason = 'EXCLUDED_LOCALHOST_IN_PROD';
+      } else if (isDevRuntime && !allowProdFromDev && tokenEnv === 'production') {
+        exclusionReason = 'EXCLUDED_PROD_IN_DEV';
+      } else if (!(targetTokens && targetTokens.length > 0) && attempt > 1 && alreadyAcceptedSuffixes.has(tokenSuffix)) {
+        exclusionReason = 'SKIPPED_RETRY_ALREADY_ACCEPTED';
+      }
+
+      const eligible = exclusionReason === null;
+      logPushDiagnostic('ELIGIBILITY', {
+        notificationId: notifIdForLog,
+        type: notif.type,
+        nodeEnv: env.NODE_ENV,
+        allowLocalhostPush,
+        allowProdFromDev,
+        deviceId: maskDeviceIdForLog(row.deviceId),
+        platform: row.platform,
+        browser: row.browser || 'unknown',
+        origin: row.origin || 'null',
+        tokenEnv,
+        tokenSuffix,
+        eligible,
+        exclusionReason: exclusionReason || (tokenEnv === 'unknown' ? 'NONE_LEGACY_UNKNOWN_ORIGIN' : 'NONE')
+      });
+
+      if (!eligible) {
         continue;
       }
-      if (isDevRuntime && !allowProdFromDev && tokenEnv === 'production') {
-        continue;
-      }
+
       if (!tokenMetaMap.has(row.token)) {
         tokenMetaMap.set(row.token, {
           platform: row.platform,
-          deviceId: row.deviceId ?? null
+          deviceId: row.deviceId ?? null,
+          browser: row.browser ?? null,
+          origin: row.origin ?? null,
+          environment: tokenEnv
         });
       }
     }
 
-    const uniqueTokens = Array.from(tokenMetaMap.keys()).filter((tok) => {
-      if (targetTokens && targetTokens.length > 0) return true;
-      // On retry/redelivery, skip devices that already accepted this exact notification
-      if (attempt > 1 && alreadyAcceptedSuffixes.has(tok.slice(-6))) return false;
-      return true;
-    });
+    const uniqueTokens = Array.from(tokenMetaMap.keys());
 
     if (uniqueTokens.length === 0) {
       await this.updateDeliveryRecord(
@@ -1347,7 +1445,7 @@ export class FcmDispatchService {
         },
         webpush: {
           headers: {
-            Urgency: isUrgentOrHigh ? 'high' : 'normal',
+            Urgency: priority === 'LOW' ? 'normal' : 'high',
             TTL: String(webPushTtlSeconds)
           },
           ...(webPushFcmLink ? { fcmOptions: { link: webPushFcmLink } } : {})
@@ -1360,6 +1458,7 @@ export class FcmDispatchService {
         batchResponse.responses.forEach((resp, idx) => {
           const tok = tokenChunk[idx];
           const tokMeta = tokenMetaMap.get(tok);
+          const tokenSuffix = tok.slice(-6);
           if (resp.success) {
             successCount += 1;
             this.metrics.deliveredTokens += 1;
@@ -1371,10 +1470,23 @@ export class FcmDispatchService {
             deviceResults.push({
               deviceId: tokMeta?.deviceId ?? null,
               platform: tokMeta?.platform ?? null,
-              tokenSuffix: tok.slice(-6),
+              tokenSuffix,
               accepted: true,
               messageId: resp.messageId || null,
               attemptedAt: attemptTime
+            });
+            logPushDiagnostic('RESULT', {
+              notificationId: notifIdStr,
+              nodeEnv: env.NODE_ENV,
+              deviceId: maskDeviceIdForLog(tokMeta?.deviceId),
+              platform: tokMeta?.platform || 'unknown',
+              browser: tokMeta?.browser || 'unknown',
+              origin: tokMeta?.origin || 'null',
+              tokenEnv: tokMeta?.environment || 'unknown',
+              tokenSuffix,
+              fcmStatus: 'FCM_ACCEPTED',
+              firebaseErrorCode: 'none',
+              messageId: resp.messageId || 'none'
             });
           } else {
             const errCode = resp.error?.code || '';
@@ -1384,11 +1496,24 @@ export class FcmDispatchService {
             deviceResults.push({
               deviceId: tokMeta?.deviceId ?? null,
               platform: tokMeta?.platform ?? null,
-              tokenSuffix: tok.slice(-6),
+              tokenSuffix,
               accepted: false,
               errorCode: errCode || null,
               errorMessage: errMsg.slice(0, 180),
               attemptedAt: attemptTime
+            });
+            logPushDiagnostic('RESULT', {
+              notificationId: notifIdStr,
+              nodeEnv: env.NODE_ENV,
+              deviceId: maskDeviceIdForLog(tokMeta?.deviceId),
+              platform: tokMeta?.platform || 'unknown',
+              browser: tokMeta?.browser || 'unknown',
+              origin: tokMeta?.origin || 'null',
+              tokenEnv: tokMeta?.environment || 'unknown',
+              tokenSuffix,
+              fcmStatus: 'FCM_REJECTED',
+              firebaseErrorCode: errCode || 'unknown',
+              messageId: 'none'
             });
 
             if (PERMANENT_TOKEN_ERROR_CODES.has(errCode)) {
@@ -1422,14 +1547,28 @@ export class FcmDispatchService {
         transientFailedTokens.push(...tokenChunk);
         for (const tok of tokenChunk) {
           const tokMeta = tokenMetaMap.get(tok);
+          const tokenSuffix = tok.slice(-6);
           deviceResults.push({
             deviceId: tokMeta?.deviceId ?? null,
             platform: tokMeta?.platform ?? null,
-            tokenSuffix: tok.slice(-6),
+            tokenSuffix,
             accepted: false,
             errorCode: code,
             errorMessage: lastErrorMessage.slice(0, 180),
             attemptedAt: attemptTime
+          });
+          logPushDiagnostic('RESULT', {
+            notificationId: notifIdStr,
+            nodeEnv: env.NODE_ENV,
+            deviceId: maskDeviceIdForLog(tokMeta?.deviceId),
+            platform: tokMeta?.platform || 'unknown',
+            browser: tokMeta?.browser || 'unknown',
+            origin: tokMeta?.origin || 'null',
+            tokenEnv: tokMeta?.environment || 'unknown',
+            tokenSuffix,
+            fcmStatus: 'FCM_REJECTED',
+            firebaseErrorCode: code,
+            messageId: 'none'
           });
         }
       }

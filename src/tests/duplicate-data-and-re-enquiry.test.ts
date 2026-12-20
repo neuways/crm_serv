@@ -16,6 +16,7 @@ import assert from 'node:assert';
 import mongoose, { Types } from 'mongoose';
 import { Enquiry } from '../models/enquiry.model.js';
 import { EnquiryActivity } from '../models/enquiry-activity.model.js';
+import { DoNotContact } from '../models/do-not-contact.model.js';
 import { User } from '../models/user.model.js';
 import { Notification } from '../models/notification.model.js';
 import { FollowUpTask } from '../models/follow-up-task.model.js';
@@ -38,15 +39,82 @@ async function runTests() {
   console.log('Starting Neuways CRM - Duplicate Data & Re-Enquiry Tests');
   console.log('====================================================\n');
 
+  // Capture original Mongoose & service methods so cleanup restores them unconditionally
+  const originalReadyState = (mongoose.connection as any).readyState;
+  const origEnquiry = Enquiry;
+  const origActivity = EnquiryActivity;
+  const origTask = FollowUpTask;
+  const originalDncMethods = {
+    findOne: DoNotContact.findOne,
+    find: DoNotContact.find,
+    updateOne: DoNotContact.updateOne,
+  };
+  const originalUserMethods = {
+    find: User.find,
+    findById: User.findById,
+    findOne: User.findOne
+  };
+  const originalEnquiryMethods = {
+    find: Enquiry.find,
+    findOne: Enquiry.findOne,
+    findById: Enquiry.findById,
+    prototypeSave: (origEnquiry as any).prototype.save,
+    prototypePopulate: (origEnquiry as any).prototype.populate
+  };
+  const originalActivityMethods = {
+    find: EnquiryActivity.find,
+    findById: EnquiryActivity.findById,
+    countDocuments: EnquiryActivity.countDocuments,
+    prototypeSave: (origActivity as any).prototype.save
+  };
+  const originalNotificationMethods = {
+    find: Notification.find,
+    findById: Notification.findById,
+    countDocuments: Notification.countDocuments,
+    updateMany: Notification.updateMany,
+    createNotification: notificationService.createNotification
+  };
+
+  try {
   // Set mongoose readyState to 1 to simulate connected database
   (mongoose.connection as any).readyState = 1;
 
   // In-memory mock stores
   const enquiryStore: any[] = [];
   const activityStore: any[] = [];
+  const dncStore: any[] = [];
   const userStore: any[] = [];
   const notificationStore: any[] = [];
   const taskStore: any[] = [];
+
+  // Mock DoNotContact in-memory store
+  (DoNotContact as any).findOne = function (filter: any = {}) {
+    const match = dncStore.find((d) => {
+      if (filter.normalizedMobile && d.normalizedMobile !== filter.normalizedMobile) return false;
+      if (filter.isDoNotContact !== undefined && d.isDoNotContact !== filter.isDoNotContact) return false;
+      return true;
+    }) || null;
+    const chain: any = {
+      select: () => chain,
+      lean: () => Promise.resolve(match),
+      then: (resolve: any) => Promise.resolve(match).then(resolve),
+    };
+    return chain;
+  };
+  (DoNotContact as any).find = function (filter: any = {}) {
+    const matches = dncStore.filter((d) => {
+      if (filter.normalizedMobile?.$in && !filter.normalizedMobile.$in.includes(d.normalizedMobile)) return false;
+      if (filter.isDoNotContact !== undefined && d.isDoNotContact !== filter.isDoNotContact) return false;
+      return true;
+    });
+    const chain: any = {
+      select: () => chain,
+      lean: () => Promise.resolve(matches),
+      then: (resolve: any) => Promise.resolve(matches).then(resolve),
+    };
+    return chain;
+  };
+  (DoNotContact as any).updateOne = async () => ({ modifiedCount: 0 });
 
   // -------------------------------------------------------------------
   // Setup Mock Models
@@ -121,6 +189,12 @@ async function runTests() {
       }
       if (filter.$or) {
         const matchesOr = filter.$or.some((cond: any) => {
+          if (cond.normalizedMobile?.$in) {
+            return Boolean(e.normalizedMobile && cond.normalizedMobile.$in.includes(e.normalizedMobile));
+          }
+          if (cond.normalizedEmail?.$in) {
+            return Boolean(e.normalizedEmail && cond.normalizedEmail.$in.includes(e.normalizedEmail));
+          }
           if (cond.normalizedMobile && e.normalizedMobile === cond.normalizedMobile) return true;
           if (cond.normalizedEmail && e.normalizedEmail === cond.normalizedEmail) return true;
           return false;
@@ -160,40 +234,112 @@ async function runTests() {
     return chain;
   };
 
-  (Enquiry as any).findOne = function (filter: any) {
-    let match = null;
-    if (filter.$or) {
-      match = enquiryStore.find((e) => {
-        for (const cond of filter.$or) {
-          if (cond.normalizedMobile && e.normalizedMobile === cond.normalizedMobile) {
-            if (cond.status && e.status !== cond.status) continue;
-            return true;
+  (Enquiry as any).findOne = function (filter: any = {}) {
+    let populateField: any = null;
+    let selectedFields: string | Record<string, number> | undefined;
+    let useLean = false;
+
+    const executeQuery = async (): Promise<any> => {
+      let match: any = null;
+      if (filter.$or) {
+        match = enquiryStore.find((e) => {
+          for (const cond of filter.$or) {
+            if (cond.normalizedMobile && e.normalizedMobile === cond.normalizedMobile) {
+              if (cond.status && e.status !== cond.status) continue;
+              return true;
+            }
+            if (cond.normalizedEmail && e.normalizedEmail === cond.normalizedEmail) {
+              if (cond.status && e.status !== cond.status) continue;
+              return true;
+            }
           }
-          if (cond.normalizedEmail && e.normalizedEmail === cond.normalizedEmail) {
-            if (cond.status && e.status !== cond.status) continue;
-            return true;
-          }
+          return false;
+        });
+      } else if (filter._id) {
+        match = enquiryStore.find((e) => e._id.toString() === filter._id.toString());
+      } else if (filter.normalizedMobile) {
+        match = enquiryStore.find((e) => e.normalizedMobile === filter.normalizedMobile);
+      } else if (filter.reopenedFromDuplicateId) {
+        if (filter.reopenedFromDuplicateId.$in) {
+          const inIds = filter.reopenedFromDuplicateId.$in.map((id: any) => id.toString());
+          match = enquiryStore.find(
+            (e) => e.reopenedFromDuplicateId && inIds.includes(e.reopenedFromDuplicateId.toString())
+          );
+        } else {
+          const targetDupId = filter.reopenedFromDuplicateId.toString();
+          match = enquiryStore.find(
+            (e) => e.reopenedFromDuplicateId?.toString() === targetDupId
+          );
         }
-        return false;
-      });
-    } else if (filter._id) {
-      match = enquiryStore.find((e) => e._id.toString() === filter._id.toString());
-    } else if (filter.normalizedMobile) {
-      match = enquiryStore.find((e) => e.normalizedMobile === filter.normalizedMobile);
-    }
+      }
+
+      if (!match) {
+        return null;
+      }
+
+      let result: any = { ...match };
+      if (populateField === 'assignedTo' && result.assignedTo) {
+        const rawAssigneeId = (result.assignedTo._id || result.assignedTo).toString();
+        const user = userStore.find((u) => u._id.toString() === rawAssigneeId);
+        result.assignedTo = user || result.assignedTo;
+      }
+
+      if (selectedFields && typeof selectedFields === 'string') {
+        const tokens = selectedFields.trim().split(/\s+/).filter(Boolean);
+        const isExclusion = tokens.some((t) => t.startsWith('-'));
+        if (isExclusion) {
+          for (const token of tokens) {
+            if (token.startsWith('-')) {
+              delete result[token.slice(1)];
+            }
+          }
+        } else if (tokens.length > 0) {
+          const projected: any = {};
+          if (result._id !== undefined) {
+            projected._id = result._id;
+          }
+          for (const token of tokens) {
+            const field = token.startsWith('+') ? token.slice(1) : token;
+            if (field in result) {
+              projected[field] = result[field];
+            }
+          }
+          result = projected;
+        }
+      }
+
+      return useLean ? { ...result } : result;
+    };
+
+    let cachedPromise: Promise<any> | null = null;
+    const getPromise = (): Promise<any> => {
+      if (!cachedPromise) {
+        cachedPromise = executeQuery();
+      }
+      return cachedPromise;
+    };
 
     const chain: any = {
-      populate: (field: any, sel?: any) => {
-        if (!match) return Promise.resolve(null);
-        const clone = { ...match };
-        if (field === 'assignedTo' && clone.assignedTo) {
-          const user = userStore.find((u) => u._id.toString() === clone.assignedTo.toString());
-          clone.assignedTo = user || clone.assignedTo;
-        }
-        return Promise.resolve(clone);
+      populate: (field: any, _sel?: any) => {
+        populateField = field;
+        return chain;
+      },
+      select: (fields?: string | Record<string, number>) => {
+        selectedFields = fields;
+        return chain;
+      },
+      lean: () => {
+        useLean = true;
+        return chain;
       },
       sort: () => chain,
-      then: (resolve: any) => Promise.resolve(match || null).then(resolve)
+      exec: () => getPromise(),
+      then: (
+        onFulfilled?: ((value: any) => any) | null,
+        onRejected?: ((reason: any) => any) | null
+      ) => getPromise().then(onFulfilled ?? undefined, onRejected ?? undefined),
+      catch: (onRejected?: ((reason: any) => any) | null) =>
+        getPromise().catch(onRejected ?? undefined)
     };
     return chain;
   };
@@ -217,7 +363,6 @@ async function runTests() {
   };
 
   // Mock Enquiry constructor & save
-  const origEnquiry = Enquiry;
   (origEnquiry as any).prototype.save = async function (this: any) {
     if (!this._id) this._id = new Types.ObjectId();
     const thisId = this._id.toString();
@@ -264,7 +409,6 @@ async function runTests() {
   Object.assign(Enquiry, origEnquiry);
 
   // Mock EnquiryActivity
-  const origActivity = EnquiryActivity;
   (origActivity as any).prototype.save = async function (this: any) {
     if (!this._id) this._id = new Types.ObjectId();
     if (!this.createdAt) this.createdAt = new Date();
@@ -293,28 +437,38 @@ async function runTests() {
     return Promise.resolve(filtered.length);
   };
 
+  (EnquiryActivity as any).findById = function (id: any) {
+    const idStr = id ? (id._id || id.id || id).toString() : '';
+    const match = activityStore.find((a) => (a?._id ? a._id.toString() : '') === idStr) || null;
+    const chain: any = {
+      lean: () => Promise.resolve(match ? { ...match } : null),
+      then: (resolve: any, reject?: any) => Promise.resolve(match ? { ...match } : null).then(resolve, reject),
+    };
+    return chain;
+  };
+
   (EnquiryActivity as any).find = function (filter: any) {
-    const filtered = filterActivities(filter);
+    let rows = filterActivities(filter);
+    let usePopulate = false;
+    const resolveRows = async () => (usePopulate ? rows.map(populateActivity) : rows);
     const chain: any = {
       sort: () => chain,
+      select: () => chain,
+      lean: () => chain,
       skip: (s: number) => {
-        const sliced = filtered.slice(s);
-        return {
-          limit: (l: number) => {
-            const lim = sliced.slice(0, l);
-            return {
-              populate: () => Promise.resolve(lim.map(populateActivity))
-            };
-          }
-        };
+        rows = rows.slice(s);
+        return chain;
       },
       limit: (l: number) => {
-        const lim = filtered.slice(0, l);
-        return {
-          populate: () => Promise.resolve(lim.map(populateActivity))
-        };
+        rows = rows.slice(0, l);
+        return chain;
       },
-      populate: () => Promise.resolve(filtered.map(populateActivity))
+      populate: () => {
+        usePopulate = true;
+        return chain;
+      },
+      then: (resolve: any, reject?: any) => resolveRows().then(resolve, reject),
+      catch: (reject: any) => resolveRows().catch(reject),
     };
     return chain;
   };
@@ -338,6 +492,7 @@ async function runTests() {
   function filterActivities(filter: any) {
     return activityStore.filter((act) => {
       if (filter.type && act.type !== filter.type) return false;
+      if (filter.enquiryId && act.enquiryId?.toString() !== filter.enquiryId.toString()) return false;
       if (filter['metadata.isBulkUpload'] && filter['metadata.isBulkUpload'].$ne !== undefined) {
         if (act.metadata?.isBulkUpload === filter['metadata.isBulkUpload'].$ne) return false;
       }
@@ -486,7 +641,6 @@ async function runTests() {
   };
 
   // Mock FollowUpTask
-  const origTask = FollowUpTask;
   (FollowUpTask as any) = function (this: any, doc: any) {
     this._id = new Types.ObjectId();
     Object.assign(this, doc);
@@ -844,7 +998,8 @@ async function runTests() {
   assert.ok(mgrAssignNotifs.includes(adminUser._id.toString()), 'Notification sent to Admin');
   pass('Scenario 10: Manager re-enquiry with assignment notifies Assigned Agent, Manager, and Admin');
 
-  // Scenario 11: Inactive/resigned employee receives 0 notifications
+  // Scenario 11: Assigning re-enquiry to inactive/resigned employee rejects cleanly, persists nothing,
+  // leaves historical data unchanged, and inactive employee exclusion holds across notification paths
   notificationStore.length = 0;
   const closedForInactive = {
     _id: new Types.ObjectId('650000000000000000000107'),
@@ -853,40 +1008,142 @@ async function runTests() {
     normalizedMobile: normalizeMobile('9877788899'),
     status: 'CLOSED',
     isActive: false,
+    assignedTo: inactiveSalesAgent._id,
     rejection: { reason: 'Not interested' }
   };
   enquiryStore.push(closedForInactive);
 
-  await enquiryService.createEnquiry({
-    name: 'Resigned Lead Re-Attempt',
-    mobile: '9877788899',
-    assignedToId: inactiveSalesAgent._id.toString(),
-    allowReEnquiry: true,
-    previousEnquiryId: closedForInactive._id.toString()
-  }, adminActor);
+  const enquiryCountBeforeInactiveAttempt = enquiryStore.length;
 
-  const notifsInactive = notificationStore.map((n) => n.recipient.toString());
-  assert.ok(!notifsInactive.includes(inactiveSalesAgent._id.toString()), 'Inactive employee must NOT receive notifications');
-  pass('Scenario 11: Inactive/resigned employees receive 0 notifications');
+  await assert.rejects(
+    async () =>
+      enquiryService.createEnquiry({
+        name: 'Resigned Lead Re-Attempt',
+        mobile: '9877788899',
+        assignedToId: inactiveSalesAgent._id.toString(),
+        allowReEnquiry: true,
+        previousEnquiryId: closedForInactive._id.toString()
+      }, adminActor),
+    (err: unknown) =>
+      err instanceof Error &&
+      err.message === 'Cannot assign enquiry to a deactivated employee account',
+    'Must reject re-enquiry assignment targeting a deactivated employee account'
+  );
+
+  // Verify no new enquiry was persisted
+  assert.strictEqual(
+    enquiryStore.length,
+    enquiryCountBeforeInactiveAttempt,
+    'No new enquiry must be persisted when assignment to an inactive employee is rejected'
+  );
+  assert.ok(
+    !enquiryStore.some((e) => e.name === 'Resigned Lead Re-Attempt'),
+    'Rejected enquiry attempt must not exist in enquiryStore'
+  );
+
+  // Verify inactive employee received 0 notifications on rejected assignment
+  assert.strictEqual(notificationStore.length, 0, 'Rejected assignment must dispatch 0 notifications');
+  assert.ok(
+    !notificationStore.some((n) => n.recipient.toString() === inactiveSalesAgent._id.toString()),
+    'Inactive employee must NOT receive notifications on rejected assignment'
+  );
+
+  // Verify historical enquiry data remains completely unchanged
+  const historicalInactiveEnquiry = enquiryStore.find(
+    (e) => e._id.toString() === closedForInactive._id.toString()
+  );
+  assert.ok(historicalInactiveEnquiry, 'Historical enquiry record must remain present');
+  assert.strictEqual(historicalInactiveEnquiry.name, 'Resigned Lead', 'Historical customer name unchanged');
+  assert.strictEqual(historicalInactiveEnquiry.mobile, '9877788899', 'Historical mobile unchanged');
+  assert.strictEqual(historicalInactiveEnquiry.status, 'CLOSED', 'Historical status remains CLOSED');
+  assert.strictEqual(historicalInactiveEnquiry.isActive, false, 'Historical isActive remains false');
+  assert.strictEqual(historicalInactiveEnquiry.rejection?.reason, 'Not interested', 'Historical rejection reason unchanged');
+  assert.strictEqual(
+    historicalInactiveEnquiry.assignedTo?.toString(),
+    inactiveSalesAgent._id.toString(),
+    'Historical assignee reference remains intact'
+  );
+
+  // Separate coverage: inactive notification recipient exclusion in both duplicate & re-enquiry notification dispatch
+  await enquiryService.sendDuplicateEnquiryNotifications(
+    [closedForInactive as any],
+    {
+      name: 'Resigned Lead Duplicate Ping',
+      mobile: '9877788899',
+      source: 'Website Form'
+    },
+    adminActor
+  );
+  const dupNotifsAfterInactive = notificationStore.map((n) => n.recipient.toString());
+  assert.ok(
+    dupNotifsAfterInactive.includes(adminUser._id.toString()),
+    'Active Admin still receives duplicate notification for lead previously owned by inactive agent'
+  );
+  assert.ok(
+    !dupNotifsAfterInactive.includes(inactiveSalesAgent._id.toString()),
+    'Inactive previous assignee must NOT receive duplicate notifications'
+  );
+
+  notificationStore.length = 0;
+  await notificationService.dispatchCrmEvent({
+    eventType: 'RE_ENQUIRY',
+    actor: adminActor,
+    enquiry: closedForInactive,
+    payload: {
+      recipientIds: [inactiveSalesAgent._id.toString(), adminUser._id.toString()],
+      previousStatus: 'Rejected',
+      metadata: {
+        customerName: closedForInactive.name,
+        previousStatus: 'Rejected'
+      }
+    }
+  });
+  const reEnquiryNotifsAfterInactive = notificationStore.map((n) => n.recipient.toString());
+  assert.ok(
+    reEnquiryNotifsAfterInactive.includes(adminUser._id.toString()),
+    'Active Admin receives RE_ENQUIRY notification when inactive agent is excluded'
+  );
+  assert.ok(
+    !reEnquiryNotifsAfterInactive.includes(inactiveSalesAgent._id.toString()),
+    'Inactive employee must NOT receive RE_ENQUIRY notifications even when referenced in payload/enquiry'
+  );
+  pass('Scenario 11: Inactive employee assignment rejects safely, preserves history, and excludes inactive recipients from notifications');
 
   // ===================================================================
   // SECTION 4: DUPLICATE DATA ROLE SCOPING & BULK EXCLUSION TESTS
   // ===================================================================
 
-  // Populate duplicate activities for testing role filters & bulk exclusion
+  // Populate duplicate activities for distinct eligible inactive customers (no active collision)
   activityStore.length = 0; // reset
+
+  const inactiveScopeA1 = {
+    _id: new Types.ObjectId('650000000000000000000119'),
+    name: 'Inactive Lead Agent A1',
+    mobile: '9800011101',
+    normalizedMobile: normalizeMobile('9800011101'),
+    status: 'CLOSED',
+    isActive: false,
+    currentStage: 'DEAL_DONE',
+    dealDone: {
+      isConfirmed: true,
+      confirmedAt: new Date('2026-05-10'),
+      project: 'Emerald Heights Tower A',
+    },
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-04-01')
+  };
 
   // 1. Duplicate on Sales Agent A1 lead (Team A)
   const actAgentA1 = {
     _id: new Types.ObjectId(),
     type: 'DUPLICATE_MATCH_DETECTED',
-    enquiryId: dealDoneEnquiry._id, // assigned to Sales Agent A1
+    enquiryId: inactiveScopeA1._id, // assigned to Sales Agent A1
     performedBy: salesAgentA1._id,
     performedByName: salesAgentA1.name,
-    note: 'Duplicate mobile match: 9876543210',
+    note: 'Duplicate mobile match: 9800011101',
     metadata: {
       attemptedName: 'Test Dup Agent A1',
-      attemptedMobile: '9876543210',
+      attemptedMobile: '9800011101',
       isBulkUpload: false
     },
     createdAt: new Date('2026-10-01')
@@ -896,9 +1153,14 @@ async function runTests() {
   const enqAgentA2 = {
     _id: new Types.ObjectId('650000000000000000000120'),
     name: 'Lead Agent A2',
-    assignedTo: salesAgentA2._id
+    mobile: '9800011102',
+    normalizedMobile: normalizeMobile('9800011102'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Budget mismatch' },
+    assignedTo: salesAgentA2._id,
+    createdAt: new Date('2026-04-02')
   };
-  enquiryStore.push(enqAgentA2);
 
   const actAgentA2 = {
     _id: new Types.ObjectId(),
@@ -906,26 +1168,39 @@ async function runTests() {
     enquiryId: enqAgentA2._id, // assigned to Sales Agent A2
     performedBy: salesAgentA2._id,
     performedByName: salesAgentA2.name,
-    note: 'Duplicate mobile match: 9822211100',
+    note: 'Duplicate mobile match: 9800011102',
     metadata: {
       attemptedName: 'Test Dup Agent A2',
-      attemptedMobile: '9822211100',
+      attemptedMobile: '9800011102',
       isBulkUpload: false
     },
     createdAt: new Date('2026-10-02')
   };
 
   // 3. Duplicate on Sales Agent B1 lead (Team B)
+  const inactiveScopeB1 = {
+    _id: new Types.ObjectId('650000000000000000000121'),
+    name: 'Inactive Lead Agent B1',
+    mobile: '9800011103',
+    normalizedMobile: normalizeMobile('9800011103'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Not interested' },
+    assignedTo: salesAgentB1._id,
+    createdAt: new Date('2026-04-03')
+  };
+  enquiryStore.push(inactiveScopeA1, enqAgentA2, inactiveScopeB1);
+
   const actAgentB1 = {
     _id: new Types.ObjectId(),
     type: 'DUPLICATE_MATCH_DETECTED',
-    enquiryId: rejectedEnquiry._id, // assigned to Sales Agent B1
+    enquiryId: inactiveScopeB1._id, // assigned to Sales Agent B1
     performedBy: salesAgentB1._id,
     performedByName: salesAgentB1.name,
-    note: 'Duplicate mobile match: 9811122233',
+    note: 'Duplicate mobile match: 9800011103',
     metadata: {
       attemptedName: 'Test Dup Agent B1',
-      attemptedMobile: '9811122233',
+      attemptedMobile: '9800011103',
       isBulkUpload: false
     },
     createdAt: new Date('2026-10-03')
@@ -935,13 +1210,13 @@ async function runTests() {
   const actBulkUpload = {
     _id: new Types.ObjectId(),
     type: 'DUPLICATE_MATCH_DETECTED',
-    enquiryId: dealDoneEnquiry._id,
+    enquiryId: inactiveScopeA1._id,
     performedBy: adminUser._id,
     performedByName: 'Admin',
     note: 'Bulk upload duplicate conflict',
     metadata: {
       attemptedName: 'Bulk Record 1',
-      attemptedMobile: '9876543210',
+      attemptedMobile: '9800011101',
       isBulkUpload: true,
       attemptedSource: 'Bulk Upload CSV'
     },
@@ -1030,8 +1305,9 @@ async function runTests() {
   enquiryStore.push(lisaLead);
 
   notificationStore.length = 0; // Clear notifications before Section 5
+  activityStore.length = 0; // Clean duplicate activity store before Section 5
 
-  // 1. Scenario 19 (Scenario 1 of Section 10): Admin submits duplicate matching Lisa Mitchell's active lead -> Lisa receives persistent notification
+  // 1. Scenario 19 (New Policy): Active lead duplicate blocks immediately with ACTIVE_LEAD_EXISTS, 0 duplicate records, 0 notifications
   const dupSubmissionAdmin = await enquiryService.createEnquiry({
     name: 'Lisa Mitchell Prospective Duplicate',
     mobile: '9870001122',
@@ -1044,46 +1320,65 @@ async function runTests() {
   assert.strictEqual(dupSubmissionAdmin.isDuplicate, true, 'Duplicate must be detected');
   if (dupSubmissionAdmin.isDuplicate) {
     assert.strictEqual(dupSubmissionAdmin.hasActiveLead, true, 'Active lead match detected');
+    assert.strictEqual(dupSubmissionAdmin.responseCode, 'ACTIVE_LEAD_EXISTS', 'Classified as ACTIVE_LEAD_EXISTS');
+    assert.strictEqual(dupSubmissionAdmin.leadSummary?.maskedMobile, '98XXXX1122', 'Masked mobile rendered safely');
+  }
+  assert.strictEqual(notificationStore.length, 0, 'Active lead duplicate attempt must dispatch 0 repeated duplicate notifications');
+  assert.strictEqual(activityStore.filter((a) => a.type === 'DUPLICATE_MATCH_DETECTED').length, 0, 'Active lead attempt must create 0 Duplicate Data records');
+  assert.strictEqual(lisaLead.status, 'ACTIVE', 'Active lead status unchanged');
+  assert.strictEqual(lisaLead.assignedTo.toString(), salesAgentA1._id.toString(), 'Active lead ownership unchanged');
+  pass("Scenario 19 (New Active Policy): Active lead duplicate blocks cleanly with ACTIVE_LEAD_EXISTS, 0 duplicate records, 0 repeated notifications");
+
+  // Confirm an eligible inactive duplicate (inactiveScopeA1) -> assigned Sales Agent, Manager, Admin receive exactly 1 notification batch
+  notificationStore.length = 0;
+  const confirmedInactiveDup = await enquiryService.confirmAddToDuplicateData({
+    name: 'Rajesh Confirmed Duplicate',
+    mobile: '9800011101',
+    projectName: 'Emerald Heights Phase II',
+    source: 'Website Form'
+  }, adminActor);
+  assert.strictEqual(confirmedInactiveDup.isDuplicate, true);
+  if (confirmedInactiveDup.isDuplicate) {
+    assert.strictEqual(confirmedInactiveDup.responseCode, 'DUPLICATE_ADDED', 'Confirmed inactive submission added once');
   }
 
-  const lisaNotifs = notificationStore.filter((n) => n.recipient.toString() === salesAgentA1._id.toString());
-  assert.strictEqual(lisaNotifs.length, 1, 'Assigned Sales Agent (Lisa) must receive exactly 1 persistent notification');
-  assert.strictEqual(lisaNotifs[0].type, 'DUPLICATE_ENQUIRY', 'Notification type is DUPLICATE_ENQUIRY');
-  assert.strictEqual(lisaNotifs[0].title, 'Duplicate Enquiry Detected');
-  assert.strictEqual(lisaNotifs[0].message, 'A new enquiry matching your existing lead has been submitted.');
-  assert.strictEqual(lisaNotifs[0].relatedCustomerName, lisaLead.name);
-  assert.strictEqual(lisaNotifs[0].metadata.prospectName, 'Lisa Mitchell Prospective Duplicate');
-  assert.strictEqual(lisaNotifs[0].metadata.existingLeadName, lisaLead.name);
-  assert.strictEqual(lisaNotifs[0].metadata.assignedAgentName, salesAgentA1.name);
-  assert.strictEqual(lisaNotifs[0].metadata.submittedBy, adminUser.name);
-  assert.strictEqual(lisaNotifs[0].metadata.submissionSource, 'Website Form');
-  pass("Scenario 19 (Sec 10.1): Admin submits duplicate matching active lead -> Assigned Sales Agent receives notification with complete metadata");
+  const salesA1ConfirmedNotifs = notificationStore.filter((n) => n.recipient.toString() === salesAgentA1._id.toString());
+  assert.strictEqual(salesA1ConfirmedNotifs.length, 1, 'Assigned Sales Agent receives exactly 1 notification upon confirmed inactive duplicate');
+  assert.strictEqual(salesA1ConfirmedNotifs[0].type, 'DUPLICATE_ENQUIRY');
+  assert.strictEqual(salesA1ConfirmedNotifs[0].title, 'Duplicate Enquiry Detected');
+  assert.strictEqual(salesA1ConfirmedNotifs[0].message, 'A new enquiry matching your existing lead has been submitted.');
+  assert.strictEqual(salesA1ConfirmedNotifs[0].relatedCustomerName, inactiveScopeA1.name);
+  assert.strictEqual(salesA1ConfirmedNotifs[0].metadata.prospectName, 'Rajesh Confirmed Duplicate');
+  assert.strictEqual(salesA1ConfirmedNotifs[0].metadata.existingLeadName, inactiveScopeA1.name);
+  assert.strictEqual(salesA1ConfirmedNotifs[0].metadata.assignedAgentName, salesAgentA1.name);
+  assert.strictEqual(salesA1ConfirmedNotifs[0].metadata.submittedBy, adminUser.name);
+  assert.strictEqual(salesA1ConfirmedNotifs[0].metadata.submissionSource, 'Website Form');
 
-  // 2. Scenario 20 (Scenario 2 of Section 10): Lisa's Manager receives team-scoped notification
+  // 2. Scenario 20: Manager receives team-scoped notification
   const mgrANotifs = notificationStore.filter((n) => n.recipient.toString() === managerTeamA._id.toString());
-  assert.strictEqual(mgrANotifs.length, 1, "Lisa's Manager (Team A) must receive team-scoped notification");
+  assert.strictEqual(mgrANotifs.length, 1, "Manager (Team A) receives team-scoped notification");
   assert.strictEqual(mgrANotifs[0].type, 'DUPLICATE_ENQUIRY');
   assert.strictEqual(mgrANotifs[0].title, 'Duplicate Enquiry Detected');
-  assert.strictEqual(mgrANotifs[0].metadata.existingLeadName, lisaLead.name);
+  assert.strictEqual(mgrANotifs[0].metadata.existingLeadName, inactiveScopeA1.name);
   assert.strictEqual(mgrANotifs[0].metadata.assignedAgentName, salesAgentA1.name);
-  pass("Scenario 20 (Sec 10.2): Lead's Manager receives team-scoped duplicate notification");
+  pass("Scenario 20: Lead's Manager receives team-scoped notification on confirmed inactive duplicate");
 
-  // 3. Scenario 21 (Scenario 3 of Section 10): Admin receives company-wide notification
+  // 3. Scenario 21: Admin receives company-wide notification
   const adminNotifs = notificationStore.filter((n) => n.recipient.toString() === adminUser._id.toString());
-  assert.strictEqual(adminNotifs.length, 1, 'Admin must receive company-wide notification');
+  assert.strictEqual(adminNotifs.length, 1, 'Admin receives company-wide notification');
   assert.strictEqual(adminNotifs[0].type, 'DUPLICATE_ENQUIRY');
   assert.strictEqual(adminNotifs[0].title, 'Duplicate Enquiry Detected');
-  assert.strictEqual(adminNotifs[0].metadata.existingLeadName, lisaLead.name);
-  pass("Scenario 21 (Sec 10.3): Admin receives company-wide duplicate notification");
+  assert.strictEqual(adminNotifs[0].metadata.existingLeadName, inactiveScopeA1.name);
+  pass("Scenario 21: Admin receives company-wide notification on confirmed inactive duplicate");
 
-  // 4. Scenario 22 (Scenario 4 of Section 10): Another Sales Agent receives 0 notifications for Lisa's lead
+  // 4. Scenario 22: Unrelated Sales Agents receive 0 notifications
   const salesA2Notifs = notificationStore.filter((n) => n.recipient.toString() === salesAgentA2._id.toString());
   const salesB1Notifs = notificationStore.filter((n) => n.recipient.toString() === salesAgentB1._id.toString());
-  assert.strictEqual(salesA2Notifs.length, 0, 'Sales Agent A2 must receive 0 notifications for Lisa’s lead');
-  assert.strictEqual(salesB1Notifs.length, 0, 'Sales Agent B1 must receive 0 notifications for Lisa’s lead');
-  pass("Scenario 22 (Sec 10.4): Unrelated Sales Agents receive 0 notifications for another agent's duplicate lead");
+  assert.strictEqual(salesA2Notifs.length, 0, 'Sales Agent A2 receives 0 notifications');
+  assert.strictEqual(salesB1Notifs.length, 0, 'Sales Agent B1 receives 0 notifications');
+  pass("Scenario 22: Unrelated Sales Agents receive 0 notifications for another agent's duplicate lead");
 
-  // 5. Scenario 23 (Scenario 5 of Section 10): Email-only match creates notification with Match Type = 'Email Match'
+  // 5. Scenario 23: Active email-only match blocks immediately with Email Match type & 0 notifications; confirm on inactive emits Match Type = 'Email Match'
   const emailOnlyLead = {
     _id: new Types.ObjectId('650000000000000000000202'),
     name: 'Email Only Match Lead',
@@ -1096,23 +1391,49 @@ async function runTests() {
     assignedTo: salesAgentA1._id,
     createdAt: new Date('2026-10-11')
   };
-  enquiryStore.push(emailOnlyLead);
+  const emailOnlyClosedLead = {
+    _id: new Types.ObjectId('650000000000000000000212'),
+    name: 'Email Only Closed Lead',
+    mobile: '9810007766',
+    normalizedMobile: normalizeMobile('9810007766'),
+    email: 'email.closed.only@example.com',
+    normalizedEmail: normalizeEmail('email.closed.only@example.com'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Junk' },
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-10-11')
+  };
+  enquiryStore.push(emailOnlyLead, emailOnlyClosedLead);
 
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
-    name: 'Email Only Duplicate Prospect',
-    mobile: '9899991111', // different mobile
-    email: 'email.only@example.com', // matching email
+  const activeEmailDupRes = await enquiryService.createEnquiry({
+    name: 'Email Only Active Dup Prospect',
+    mobile: '9899991111',
+    email: 'email.only@example.com',
+    source: 'Landing Page'
+  }, adminActor);
+  assert.strictEqual(activeEmailDupRes.isDuplicate, true);
+  if (activeEmailDupRes.isDuplicate) {
+    assert.strictEqual(activeEmailDupRes.responseCode, 'ACTIVE_LEAD_EXISTS');
+    assert.strictEqual(activeEmailDupRes.leadSummary?.matchType, 'EMAIL');
+  }
+  assert.strictEqual(notificationStore.length, 0, 'Active email match creates 0 notifications');
+
+  await enquiryService.confirmAddToDuplicateData({
+    name: 'Email Only Inactive Dup Prospect',
+    mobile: '9899991122',
+    email: 'email.closed.only@example.com',
     source: 'Landing Page'
   }, adminActor);
 
   const emailMatchNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentA1._id.toString());
-  assert.ok(emailMatchNotif, 'Sales Agent A1 must receive notification for email-only duplicate');
+  assert.ok(emailMatchNotif, 'Sales Agent A1 must receive notification for confirmed inactive email-only duplicate');
   assert.strictEqual(emailMatchNotif.metadata.matchType, 'Email Match', "Match type must be 'Email Match'");
   assert.strictEqual(emailMatchNotif.metadata.matchReason, 'EMAIL');
-  pass("Scenario 23 (Sec 10.5): Email-only match creates notification with Match Type = 'Email Match'");
+  pass("Scenario 23: Active email match blocks with 0 notifications; confirmed inactive email match sets 'Email Match'");
 
-  // 6. Scenario 24 (Scenario 6 of Section 10): Mobile-only match creates notification with Match Type = 'Mobile Match'
+  // 6. Scenario 24: Active mobile-only match blocks with 0 notifs; confirmed inactive mobile-only emits 'Mobile Match'
   const mobileOnlyLead = {
     _id: new Types.ObjectId('650000000000000000000203'),
     name: 'Mobile Only Match Lead',
@@ -1125,36 +1446,78 @@ async function runTests() {
     assignedTo: salesAgentA1._id,
     createdAt: new Date('2026-10-12')
   };
-  enquiryStore.push(mobileOnlyLead);
+  const mobileOnlyClosedLead = {
+    _id: new Types.ObjectId('650000000000000000000213'),
+    name: 'Mobile Only Closed Lead',
+    mobile: '9822200099',
+    normalizedMobile: normalizeMobile('9822200099'),
+    email: 'mobile.closed.unique@example.com',
+    normalizedEmail: normalizeEmail('mobile.closed.unique@example.com'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Deal Lost' },
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-10-12')
+  };
+  enquiryStore.push(mobileOnlyLead, mobileOnlyClosedLead);
 
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
-    name: 'Mobile Only Duplicate Prospect',
-    mobile: '9822200011', // matching mobile
-    email: 'different.person@example.com', // different email
+  const activeMobileDupRes = await enquiryService.createEnquiry({
+    name: 'Mobile Only Active Dup Prospect',
+    mobile: '9822200011',
+    email: 'different.person@example.com',
+    source: 'Walk-in'
+  }, adminActor);
+  assert.strictEqual(activeMobileDupRes.isDuplicate, true);
+  if (activeMobileDupRes.isDuplicate) {
+    assert.strictEqual(activeMobileDupRes.responseCode, 'ACTIVE_LEAD_EXISTS');
+    assert.strictEqual(activeMobileDupRes.leadSummary?.matchType, 'MOBILE');
+  }
+  assert.strictEqual(notificationStore.length, 0);
+
+  await enquiryService.confirmAddToDuplicateData({
+    name: 'Mobile Only Inactive Dup Prospect',
+    mobile: '9822200099',
+    email: 'different.closed@example.com',
     source: 'Walk-in'
   }, adminActor);
 
   const mobileMatchNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentA1._id.toString());
-  assert.ok(mobileMatchNotif, 'Sales Agent A1 must receive notification for mobile-only duplicate');
+  assert.ok(mobileMatchNotif, 'Sales Agent A1 receives notification for confirmed inactive mobile-only duplicate');
   assert.strictEqual(mobileMatchNotif.metadata.matchType, 'Mobile Match', "Match type must be 'Mobile Match'");
   assert.strictEqual(mobileMatchNotif.metadata.matchReason, 'MOBILE');
-  pass("Scenario 24 (Sec 10.6): Mobile-only match creates notification with Match Type = 'Mobile Match'");
+  pass("Scenario 24: Active mobile match blocks with 0 notifications; confirmed inactive mobile match sets 'Mobile Match'");
 
-  // 7. Scenario 25 (Scenario 7 of Section 10): Mobile & Email match creates notification with Match Type = 'Mobile & Email Match'
+  // 7. Scenario 25: Mobile & Email match sets BOTH matchType
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
-    name: 'Both Match Duplicate Prospect',
-    mobile: '9822200011', // matching mobile
-    email: 'mobile.unique@example.com', // matching email
+  const bothActiveRes = await enquiryService.createEnquiry({
+    name: 'Both Match Active Prospect',
+    mobile: '9822200011',
+    email: 'mobile.unique@example.com',
     source: 'Referral'
   }, adminActor);
+  assert.strictEqual(bothActiveRes.isDuplicate, true);
+  if (bothActiveRes.isDuplicate) {
+    assert.strictEqual(bothActiveRes.leadSummary?.matchType, 'BOTH');
+  }
+  assert.strictEqual(notificationStore.length, 0);
+
+  await enquiryService.sendDuplicateEnquiryNotifications(
+    [mobileOnlyClosedLead as any],
+    {
+      name: 'Both Match Duplicate Prospect',
+      mobile: '9822200099',
+      email: 'mobile.closed.unique@example.com',
+      source: 'Referral'
+    },
+    adminActor
+  );
 
   const bothMatchNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentA1._id.toString());
-  assert.ok(bothMatchNotif, 'Sales Agent A1 must receive notification for mobile & email duplicate');
+  assert.ok(bothMatchNotif, 'Sales Agent A1 receives notification for mobile & email duplicate');
   assert.strictEqual(bothMatchNotif.metadata.matchType, 'Mobile & Email Match', "Match type must be 'Mobile & Email Match'");
   assert.strictEqual(bothMatchNotif.metadata.matchReason, 'BOTH');
-  pass("Scenario 25 (Sec 10.7): Mobile & Email match creates notification with Match Type = 'Mobile & Email Match'");
+  pass("Scenario 25: Mobile & Email match classifies BOTH correctly");
 
   // 8. Scenario 26 (Scenario 8 of Section 10): Duplicate detected during bulk upload creates 0 notifications
   notificationStore.length = 0; // reset
@@ -1179,28 +1542,37 @@ async function runTests() {
   assert.strictEqual(notificationStore.length, 0, 'Source containing bulk must create strictly 0 notifications');
   pass("Scenario 26 (Sec 10.8): Duplicate detected during bulk upload creates 0 notifications");
 
-  // 9. Scenario 27 (Scenario 9 of Section 10): Notification link opens existing lead's workflow / completed deal
+  // 9. Scenario 27: Summary destination & Deal Done duplicate notification link
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
+  const linkCheckRes = await enquiryService.createEnquiry({
     name: 'Link Test Dup',
     mobile: '9870001122', // matches active lisaLead
     source: 'Website'
   }, adminActor);
+  assert.strictEqual(linkCheckRes.isDuplicate, true);
+  if (linkCheckRes.isDuplicate) {
+    assert.strictEqual(
+      linkCheckRes.leadSummary?.authorizedDestination,
+      `/admin/leads/${lisaLead._id.toString()}/workflow`,
+      'Active lead summary authorized destination must point to workflow'
+    );
+  }
 
-  const activeLinkNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentA1._id.toString());
-  assert.strictEqual(activeLinkNotif.link, `/sales/leads/${lisaLead._id.toString()}/workflow`, 'Active lead link must point to workflow');
-
-  // Also test Deal Done completed lead duplicate link
+  // Test Deal Done completed lead duplicate notification link directly
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
-    name: 'Deal Done Link Dup',
-    mobile: '9876543210', // matches dealDoneEnquiry
-    source: 'Website'
-  }, adminActor);
+  await enquiryService.sendDuplicateEnquiryNotifications(
+    [dealDoneEnquiry as any],
+    {
+      name: 'Deal Done Link Dup',
+      mobile: '9876543210', // matches dealDoneEnquiry
+      source: 'Website'
+    },
+    adminActor
+  );
 
   const dealDoneLinkNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentA1._id.toString());
   assert.strictEqual(dealDoneLinkNotif.link, `/sales/completed-deals/${dealDoneEnquiry._id.toString()}`, 'Deal Done lead link must point to /sales/completed-deals/:id');
-  pass("Scenario 27 (Sec 10.9): Notification link opens existing lead workflow or completed deal");
+  pass("Scenario 27 (Sec 10.9): Authorized active destination & completed deal notification link preserved");
 
   // 10. Scenario 28 (Scenario 10 of Section 10): Mark as Read decrements unread count
   const unreadBefore = await notificationService.getUnreadCount(salesA1Actor);
@@ -1228,27 +1600,31 @@ async function runTests() {
   assert.ok(!unreadOnlyResult.notifications.some((n) => n.id === notifToMark._id.toString()), 'Excluded from unreadOnly query');
   pass("Scenario 29 (Sec 10.11): Database query preserves notification records and respect read/unread filters");
 
-  // 12. Scenario 30 (Scenario 12 of Section 10): Closed lead duplicate generates notification without reopening lead
-  const initialClosedStatus = rejectedEnquiry.status;
-  const initialClosedActive = rejectedEnquiry.isActive;
+  // 12. Scenario 30: Closed lead confirmed duplicate generates notification without reopening lead
+  const initialClosedStatus = inactiveScopeB1.status;
+  const initialClosedActive = inactiveScopeB1.isActive;
   assert.strictEqual(initialClosedStatus, 'CLOSED', 'Lead is closed');
   assert.strictEqual(initialClosedActive, false, 'Lead isActive is false');
 
   notificationStore.length = 0; // reset
-  await enquiryService.createEnquiry({
+  const closedDupConfirm = await enquiryService.confirmAddToDuplicateData({
     name: 'Closed Lead Dup Prospect',
-    mobile: '9811122233', // matches rejectedEnquiry (assigned to salesAgentB1)
+    mobile: '9800011103', // matches inactiveScopeB1 (assigned to salesAgentB1, no active conflict)
     source: 'Website Form'
   }, adminActor);
+  assert.strictEqual(closedDupConfirm.isDuplicate, true);
+  if (closedDupConfirm.isDuplicate) {
+    assert.strictEqual(closedDupConfirm.responseCode, 'DUPLICATE_ADDED');
+  }
 
   const closedDupNotif = notificationStore.find((n) => n.recipient.toString() === salesAgentB1._id.toString());
   assert.ok(closedDupNotif, 'Assigned agent of closed lead must receive notification');
   assert.strictEqual(closedDupNotif.type, 'DUPLICATE_ENQUIRY');
 
   // Re-verify existing closed lead has NOT been altered or reopened
-  assert.strictEqual(rejectedEnquiry.status, 'CLOSED', 'Closed lead status must remain CLOSED');
-  assert.strictEqual(rejectedEnquiry.isActive, false, 'Closed lead isActive must remain false');
-  pass("Scenario 30 (Sec 10.12): Closed lead duplicate generates notification without reopening lead or modifying status");
+  assert.strictEqual(inactiveScopeB1.status, 'CLOSED', 'Closed lead status must remain CLOSED');
+  assert.strictEqual(inactiveScopeB1.isActive, false, 'Closed lead isActive must remain false');
+  pass("Scenario 30: Confirmed closed lead duplicate generates notification without reopening lead or modifying status");
 
   // 13. Scenario 31 (Scenario 13 of Section 10): Existing Stage Advanced and Lead Reassigned notifications continue working without regression
   notificationStore.length = 0; // reset
@@ -1282,9 +1658,628 @@ async function runTests() {
   assert.strictEqual(leadAssignedNotifs.length, 1, 'Lead Assigned notification operates seamlessly');
   pass("Scenario 31 (Sec 10.13): Existing Stage Advanced and Lead Assigned notifications operate without regression");
 
+  // ===================================================================
+  // SECTION 6: REOPEN DUPLICATE AS NEW LEAD WORKFLOW TESTS
+  // ===================================================================
+  activityStore.length = 0;
+
+  const closedReopenTarget = {
+    _id: new Types.ObjectId('650000000000000000000301'),
+    name: 'Arjun Mehta Closed',
+    mobile: '9833344455',
+    normalizedMobile: normalizeMobile('9833344455'),
+    email: 'arjun.closed@example.com',
+    normalizedEmail: normalizeEmail('arjun.closed@example.com'),
+    projectName: 'Skyline Phase 1',
+    requirement: '2BHK',
+    budgetMin: 5000000,
+    budgetMax: 7000000,
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Budget mismatch', remarks: 'Old budget mismatch' },
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-08-01')
+  };
+  enquiryStore.push(closedReopenTarget);
+
+  const reopenableDupActivity = {
+    _id: new Types.ObjectId('650000000000000000000401'),
+    type: 'DUPLICATE_MATCH_DETECTED',
+    enquiryId: closedReopenTarget._id,
+    performedBy: salesAgentA1._id,
+    performedByName: salesAgentA1.name,
+    note: 'Duplicate enquiry detected via MOBILE match',
+    metadata: {
+      matchReason: 'MOBILE',
+      matchedEnquiryId: closedReopenTarget._id.toString(),
+      attemptedName: 'Arjun Mehta Latest',
+      attemptedMobile: '9833344455',
+      attemptedEmail: 'arjun.latest@example.com',
+      attemptedProjectName: 'Skyline Phase 2',
+      attemptedSource: 'Website Enquiry',
+      isBulkUpload: false,
+    },
+    createdAt: new Date('2026-10-15')
+  };
+  activityStore.push(reopenableDupActivity);
+
+  const activeConflictTarget = {
+    _id: new Types.ObjectId('650000000000000000000302'),
+    name: 'Priya Active',
+    mobile: '9833344466',
+    normalizedMobile: normalizeMobile('9833344466'),
+    email: 'priya.active@example.com',
+    normalizedEmail: normalizeEmail('priya.active@example.com'),
+    status: 'ACTIVE',
+    isActive: true,
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-10-10')
+  };
+  enquiryStore.push(activeConflictTarget);
+
+  const activeDupActivity = {
+    _id: new Types.ObjectId('650000000000000000000402'),
+    type: 'DUPLICATE_MATCH_DETECTED',
+    enquiryId: activeConflictTarget._id,
+    performedBy: salesAgentA1._id,
+    performedByName: salesAgentA1.name,
+    note: 'Duplicate enquiry detected via MOBILE match',
+    metadata: {
+      matchReason: 'MOBILE',
+      matchedEnquiryId: activeConflictTarget._id.toString(),
+      attemptedName: 'Priya Active Attempt',
+      attemptedMobile: '9833344466',
+      isBulkUpload: false,
+    },
+    createdAt: new Date('2026-10-16')
+  };
+  activityStore.push(activeDupActivity);
+
+  // Scenario 32: Invalid duplicateId returns 400 / nonexistent returns 404
+  const badIdRes = await enquiryService.reopenDuplicateAsNewLead({ duplicateId: 'invalid-id' }, adminActor);
+  assert.strictEqual(badIdRes.success, false);
+  assert.strictEqual(badIdRes.statusCode, 400, 'Invalid duplicateId returns 400');
+
+  const missingIdRes = await enquiryService.reopenDuplicateAsNewLead(
+    { duplicateId: new Types.ObjectId().toString() },
+    adminActor
+  );
+  assert.strictEqual(missingIdRes.success, false);
+  assert.strictEqual(missingIdRes.statusCode, 404, 'Nonexistent duplicateId returns 404');
+  pass('Scenario 32: Reopen validates duplicateId (400) and missing records (404)');
+
+  // Scenario 33: Cross-team & cross-agent authorization blocked (403)
+  const crossTeamRes = await enquiryService.reopenDuplicateAsNewLead(
+    { duplicateId: reopenableDupActivity._id.toString() },
+    managerBActor
+  );
+  assert.strictEqual(crossTeamRes.success, false);
+  assert.strictEqual(crossTeamRes.statusCode, 403, 'Team B Manager cannot reopen Team A duplicate');
+
+  const crossAgentRes = await enquiryService.reopenDuplicateAsNewLead(
+    { duplicateId: reopenableDupActivity._id.toString() },
+    salesA2Actor
+  );
+  assert.strictEqual(crossAgentRes.success, false);
+  assert.strictEqual(crossAgentRes.statusCode, 403, 'Other Sales Agent cannot reopen peer duplicate');
+  pass('Scenario 33: Cross-team Manager and other Sales Agent are blocked with HTTP 403');
+
+  // Scenario 34: Active lead mobile/email conflict blocked with 409 without modifying active lead
+  const activeConflictRes = await enquiryService.reopenDuplicateAsNewLead(
+    { duplicateId: activeDupActivity._id.toString() },
+    salesA1Actor
+  );
+  assert.strictEqual(activeConflictRes.success, false);
+  assert.strictEqual(activeConflictRes.statusCode, 409, 'Active lead collision returns HTTP 409 Conflict');
+  assert.strictEqual(activeConflictTarget.status, 'ACTIVE', 'Existing active lead remains intact');
+  assert.strictEqual(activeConflictTarget.assignedTo.toString(), salesAgentA1._id.toString(), 'Ownership unchanged');
+  pass('Scenario 34: Existing active mobile/email conflict returns 409 without altering existing lead');
+
+  // Scenario 35: Authorized reopen succeeds, preserves original lead, uses latest info, updates counters & prevents concurrent/repeated reopen
+  notificationStore.length = 0;
+  const countBeforeReopen = await enquiryService.getDuplicateCount(salesA1Actor);
+
+  const [reopen1, reopen2] = await Promise.all([
+    enquiryService.reopenDuplicateAsNewLead(
+      { duplicateId: reopenableDupActivity._id.toString() },
+      salesA1Actor
+    ),
+    enquiryService.reopenDuplicateAsNewLead(
+      { duplicateId: reopenableDupActivity._id.toString() },
+      salesA1Actor
+    ),
+  ]);
+
+  const successes = [reopen1, reopen2].filter((r) => r.success);
+  const conflicts = [reopen1, reopen2].filter((r) => !r.success && r.statusCode === 409);
+  assert.strictEqual(successes.length, 1, 'Exactly one concurrent reopen succeeds');
+  assert.strictEqual(conflicts.length, 1, 'Concurrent duplicate reopen is rejected with 409');
+
+  const okReopen = successes[0] as any;
+  assert.strictEqual(okReopen.data.status, 'ACTIVE', 'New lead is ACTIVE');
+  assert.strictEqual(okReopen.data.enquiry.name, 'Arjun Mehta Latest', 'Uses latest attempted duplicate name');
+  assert.strictEqual(okReopen.data.enquiry.projectName, 'Skyline Phase 2', 'Uses latest attempted project');
+  assert.strictEqual(okReopen.data.enquiry.previousEnquiryId.toString(), closedReopenTarget._id.toString(), 'Links previousEnquiryId');
+  assert.strictEqual(okReopen.data.enquiry.reopenedFromDuplicateId.toString(), reopenableDupActivity._id.toString(), 'Maintains reference to duplicate record');
+  assert.strictEqual(closedReopenTarget.status, 'CLOSED', 'Original lead remains CLOSED and preserved');
+  assert.strictEqual(closedReopenTarget.isActive, false, 'Original lead remains inactive');
+
+  const countAfterReopen = await enquiryService.getDuplicateCount(salesA1Actor);
+  assert.strictEqual(countAfterReopen, countBeforeReopen - 1, 'Pending duplicate count decrements after reopen');
+
+  const pendingListAfter = await enquiryService.getDuplicateRecords({ category: 'PENDING' }, salesA1Actor);
+  assert.ok(
+    !pendingListAfter.duplicateRecords.some((r) => r.id === reopenableDupActivity._id.toString()),
+    'Reopened duplicate record is excluded from actionable Pending Duplicates listing'
+  );
+  const reopenedListAfter = await enquiryService.getDuplicateRecords({ category: 'REOPENED' }, salesA1Actor);
+  const reopenedItem = reopenedListAfter.duplicateRecords.find((r) => r.id === reopenableDupActivity._id.toString());
+  assert.ok(reopenedItem, 'Original duplicate audit record is preserved under Reopened History');
+  assert.strictEqual(reopenedItem?.reviewStatus, 'REOPENED', 'Duplicate item marked as REOPENED');
+  assert.strictEqual(reopenedItem?.reopenedEnquiryId, okReopen.data.id, 'Duplicate item links to reopened enquiry id');
+  assert.ok(notificationStore.length > 0, 'Re-enquiry notifications dispatched');
+  pass('Scenario 35: Authorized reopen creates linked lead, prevents repeated/concurrent reopen, preserves history, and updates duplicate state & count');
+
+  // ===================================================================
+  // SECTION 7: CENTRALIZED DUPLICATE HARDENING (SCENARIOS 36-42)
+  // ===================================================================
+  activityStore.length = 0;
+
+  // Scenario 36: Same name with different mobile + empty email never false-matches
+  const sameNameUnique1 = (await enquiryService.createEnquiry({
+    name: 'Identical Customer Name',
+    mobile: '9855500011',
+    email: '',
+    source: 'Direct'
+  }, salesA1Actor)) as any;
+  assert.strictEqual(sameNameUnique1.isDuplicate, false, 'First lead with empty email created normally');
+
+  const sameNameUnique2 = (await enquiryService.createEnquiry({
+    name: 'Identical Customer Name',
+    mobile: '9855500022',
+    email: '   ',
+    source: 'Direct'
+  }, salesA1Actor)) as any;
+  assert.strictEqual(sameNameUnique2.isDuplicate, false, 'Same name with different mobile & empty email must create normal lead');
+  pass('Scenario 36: Same customer name with different mobile and empty emails create normal leads without false matches');
+
+  // Scenario 37: Active lead priority over historical closed lead on same mobile
+  const mixedClosed = {
+    _id: new Types.ObjectId('650000000000000000000501'),
+    name: 'Mixed History Closed',
+    mobile: '9866600011',
+    normalizedMobile: normalizeMobile('9866600011'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Old Closed' },
+    assignedTo: salesAgentB1._id,
+    createdAt: new Date('2026-01-01')
+  };
+  const mixedActive = {
+    _id: new Types.ObjectId('650000000000000000000502'),
+    name: 'Mixed History Active',
+    mobile: '9866600011',
+    normalizedMobile: normalizeMobile('9866600011'),
+    status: 'ACTIVE',
+    isActive: true,
+    currentStage: 'NEGOTIATION',
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-09-01')
+  };
+  enquiryStore.push(mixedClosed, mixedActive);
+
+  const priorityAttempt = await enquiryService.createEnquiry({
+    name: 'Mixed History Reattempt',
+    mobile: '+91 98666 00011'
+  }, adminActor);
+  assert.strictEqual(priorityAttempt.isDuplicate, true);
+  if (priorityAttempt.isDuplicate) {
+    assert.strictEqual(priorityAttempt.responseCode, 'ACTIVE_LEAD_EXISTS', 'Active lead takes strict priority over closed historical lead');
+    assert.strictEqual(priorityAttempt.hasActiveLead, true);
+    assert.strictEqual(priorityAttempt.requiresConfirmation, false);
+  }
+  pass('Scenario 37: Active lead takes strict priority over historical inactive record');
+
+  // Scenario 38: Cross-team privacy enforcement on backend (restricted summary only)
+  const crossTeamCheck = await enquiryService.checkDuplicateBeforeSave({
+    mobile: '9866600011',
+  }, salesB1Actor);
+  assert.strictEqual(crossTeamCheck.isDuplicate, true);
+  if (crossTeamCheck.isDuplicate) {
+    assert.strictEqual(crossTeamCheck.leadSummary?.isRestrictedCrossTeam, true, 'Cross-team flag set on backend');
+    assert.strictEqual(crossTeamCheck.leadSummary?.canViewExistingLead, false, 'Unauthorized viewer cannot view existing lead');
+    assert.strictEqual(crossTeamCheck.leadSummary?.authorizedDestination, undefined, 'No unauthorized route leaked');
+    assert.strictEqual(crossTeamCheck.leadSummary?.maskedMobile, '98XXXX0011', 'Mobile is masked');
+    assert.strictEqual(crossTeamCheck.leadSummary?.assignedAgentName, 'Rahul Agent A1', 'Assigned agent name preserved');
+    assert.strictEqual(crossTeamCheck.leadSummary?.reportingManager, undefined, 'Hierarchy/manager omitted for cross-team');
+  }
+  pass('Scenario 38: Cross-team privacy strictly enforced on backend response');
+
+  // Scenario 39: Cross-field match (mobile matches Lead A, email matches Lead B) -> IDENTITY_CONFLICT
+  const crossA = {
+    _id: new Types.ObjectId('650000000000000000000511'),
+    name: 'Cross Lead A',
+    mobile: '9866600033',
+    normalizedMobile: normalizeMobile('9866600033'),
+    status: 'ACTIVE',
+    isActive: true,
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-09-01')
+  };
+  const crossB = {
+    _id: new Types.ObjectId('650000000000000000000512'),
+    name: 'Cross Lead B',
+    mobile: '9866600044',
+    normalizedMobile: normalizeMobile('9866600044'),
+    email: 'cross.b@example.com',
+    normalizedEmail: normalizeEmail('cross.b@example.com'),
+    status: 'CLOSED',
+    isActive: false,
+    assignedTo: salesAgentB1._id,
+    createdAt: new Date('2026-08-01')
+  };
+  enquiryStore.push(crossA, crossB);
+
+  const crossFieldRes = await enquiryService.createEnquiry({
+    name: 'Conflicted Contact',
+    mobile: '9866600033',
+    email: 'cross.b@example.com'
+  }, adminActor);
+  assert.strictEqual(crossFieldRes.isDuplicate, true);
+  if (crossFieldRes.isDuplicate) {
+    assert.strictEqual(crossFieldRes.responseCode, 'IDENTITY_CONFLICT');
+    assert.strictEqual(crossFieldRes.duplicateType, 'CROSS_FIELD_MATCH');
+    assert.strictEqual(crossFieldRes.matchedEnquiries.length, 2, 'Returns both distinct records safely without auto-merging');
+  }
+  pass('Scenario 39: Cross-field mobile/email collision returns controlled IDENTITY_CONFLICT without merging');
+
+  // Scenario 40: Ten repeated attempts & concurrent requests (and across employees) create ONLY ONE pending duplicate
+  const repeatClosed = {
+    _id: new Types.ObjectId('650000000000000000000520'),
+    name: 'Repeated Closed Customer',
+    mobile: '9866600077',
+    normalizedMobile: normalizeMobile('9866600077'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Not interested' },
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-07-01')
+  };
+  enquiryStore.push(repeatClosed);
+  activityStore.length = 0;
+  notificationStore.length = 0;
+
+  // Cancel (calling createEnquiry without confirmAddToDuplicateData) persists 0 duplicate records
+  const unconfirmedInactive = await enquiryService.createEnquiry({
+    name: 'Repeated Attempt',
+    mobile: '9866600077'
+  }, salesA1Actor);
+  assert.strictEqual(unconfirmedInactive.isDuplicate, true);
+  if (unconfirmedInactive.isDuplicate) {
+    assert.strictEqual(unconfirmedInactive.responseCode, 'INACTIVE_LEAD_FOUND');
+    assert.strictEqual(unconfirmedInactive.requiresConfirmation, true);
+  }
+  assert.strictEqual(activityStore.filter((a) => a.type === 'DUPLICATE_MATCH_DETECTED').length, 0, 'Cancel/unconfirmed does NOT persist duplicate record');
+
+  // 10 concurrent confirmation calls across multiple employees create ONLY ONE pending duplicate
+  const concurrentAttempts = Array.from({ length: 10 }, (_, idx) =>
+    enquiryService.confirmAddToDuplicateData(
+      {
+        name: `Concurrent Attempt #${idx + 1}`,
+        mobile: '9866600077',
+        source: 'Direct'
+      },
+      idx % 2 === 0 ? salesA1Actor : adminActor
+    )
+  );
+  const concurrentOutcomes = await Promise.all(concurrentAttempts);
+  const addedCount = concurrentOutcomes.filter((r: any) => r.responseCode === 'DUPLICATE_ADDED').length;
+  const alreadyPendingCount = concurrentOutcomes.filter((r: any) => r.responseCode === 'PENDING_DUPLICATE_EXISTS').length;
+
+  assert.strictEqual(addedCount, 1, 'Exactly 1 concurrent attempt creates the pending duplicate');
+  assert.strictEqual(alreadyPendingCount, 9, 'Remaining 9 attempts are intercepted with PENDING_DUPLICATE_EXISTS');
+  assert.strictEqual(
+    activityStore.filter((a) => a.type === 'DUPLICATE_MATCH_DETECTED').length,
+    1,
+    'Only 1 DUPLICATE_MATCH_DETECTED record stored across all 10 concurrent attempts'
+  );
+  const repeatListing = await enquiryService.getDuplicateRecords({ category: 'PENDING' }, adminActor);
+  const repeatCount = await enquiryService.getDuplicateCount(adminActor);
+  assert.strictEqual(repeatListing.totalCount, 1, 'Listing shows exactly 1 grouped actionable pending item');
+  assert.strictEqual(repeatCount, 1, 'Sidebar counter matches default listing count (1:1 parity)');
+  pass('Scenario 40: Unconfirmed cancel persists 0 records; 10 repeated/concurrent/multi-employee attempts create 1 pending duplicate');
+
+  // Scenario 41: DNC protection — retains restrictions & cannot be reopened while DNC active
+  const dncClosedLead = {
+    _id: new Types.ObjectId('650000000000000000000530'),
+    name: 'DNC Customer',
+    mobile: '9866600088',
+    normalizedMobile: normalizeMobile('9866600088'),
+    status: 'CLOSED',
+    isActive: false,
+    isDoNotContact: true,
+    assignedTo: salesAgentA1._id,
+    createdAt: new Date('2026-06-01')
+  };
+  enquiryStore.push(dncClosedLead);
+  dncStore.push({
+    normalizedMobile: normalizeMobile('9866600088'),
+    isDoNotContact: true,
+  });
+
+  const dncDupCheck = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600088' }, adminActor);
+  assert.strictEqual(dncDupCheck.isDuplicate, true);
+  if (dncDupCheck.isDuplicate) {
+    assert.strictEqual(dncDupCheck.responseCode, 'DNC_RESTRICTED', 'DNC lead flagged with DNC_RESTRICTED');
+    assert.strictEqual(dncDupCheck.isDncRestricted, true);
+  }
+  const dncConfirm = (await enquiryService.confirmAddToDuplicateData({
+    name: 'DNC Customer Review',
+    mobile: '9866600088'
+  }, adminActor)) as any;
+  assert.strictEqual(dncConfirm.responseCode, 'DUPLICATE_ADDED');
+  assert.strictEqual(dncConfirm.isDncRestricted, true);
+
+  // DNC item belongs in DNC category (excluded from Pending Duplicates) & reopen is blocked (403 DNC_RESTRICTED)
+  const pendingExcludingDnc = await enquiryService.getDuplicateCount(adminActor);
+  assert.strictEqual(pendingExcludingDnc, 1, 'DNC review entry does not inflate actionable Pending Duplicates count');
+  const dncList = await enquiryService.getDuplicateRecords({ category: 'DNC' }, adminActor);
+  assert.strictEqual(dncList.totalCount, 1, 'DNC Restricted category shows the DNC entry');
+
+  const reopenDncRes = await enquiryService.reopenDuplicateAsNewLead({
+    duplicateId: dncList.duplicateRecords[0].id
+  }, adminActor);
+  assert.strictEqual(reopenDncRes.success, false, 'DNC duplicate cannot be reopened while DNC restriction holds');
+  assert.strictEqual(reopenDncRes.statusCode, 403);
+  assert.strictEqual(reopenDncRes.responseCode, 'DNC_RESTRICTED');
+  pass('Scenario 41: DNC restrictions enforced on duplicate queueing, category separation, and reopen blocking');
+
+  // Scenario 42: Duplicate SweetAlert & Direct API Permission Enforcement across Roles and Ownership
+  const teamLeaderA = {
+    _id: new Types.ObjectId('650000000000000000000008'),
+    name: 'Kiran TL Team A',
+    email: 'tl.a@neuways.com',
+    role: 'TEAM_LEADER',
+    managerId: managerTeamA._id,
+    isActive: true,
+    isTeamActive: true,
+  };
+  const teamLeaderB = {
+    _id: new Types.ObjectId('650000000000000000000009'),
+    name: 'Ritu TL Team B',
+    email: 'tl.b@neuways.com',
+    role: 'TEAM_LEADER',
+    managerId: managerTeamB._id,
+    isActive: true,
+    isTeamActive: true,
+  };
+  const salesUnderTLA = {
+    _id: new Types.ObjectId('650000000000000000000010'),
+    name: 'Vikas Agent TL-A',
+    email: 'vikas.tla@neuways.com',
+    role: 'SALES',
+    managerId: teamLeaderA._id,
+    isActive: true,
+    isTeamActive: true,
+  };
+  userStore.push(teamLeaderA, teamLeaderB, salesUnderTLA);
+
+  const tlAActor: AuthUser = { id: teamLeaderA._id.toString(), email: teamLeaderA.email, role: 'TEAM_LEADER', name: teamLeaderA.name };
+  const tlBActor: AuthUser = { id: teamLeaderB._id.toString(), email: teamLeaderB.email, role: 'TEAM_LEADER', name: teamLeaderB.name };
+  const salesUnderTLAActor: AuthUser = { id: salesUnderTLA._id.toString(), email: salesUnderTLA.email, role: 'SALES', name: salesUnderTLA.name };
+
+  activityStore.length = 0;
+
+  // Lead owned by salesUnderTLA (under TL A -> Manager A)
+  const ownedClosedLead = {
+    _id: new Types.ObjectId('650000000000000000000540'),
+    name: 'Perm Guard Customer',
+    mobile: '9866600099',
+    normalizedMobile: normalizeMobile('9866600099'),
+    email: 'perm.guard@example.com',
+    normalizedEmail: normalizeEmail('perm.guard@example.com'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Not interested' },
+    assignedTo: salesUnderTLA._id,
+    createdAt: new Date('2026-07-01'),
+  };
+  const unassignedClosedLead = {
+    _id: new Types.ObjectId('650000000000000000000541'),
+    name: 'Unassigned Closed Customer',
+    mobile: '9866600098',
+    normalizedMobile: normalizeMobile('9866600098'),
+    status: 'CLOSED',
+    isActive: false,
+    rejection: { reason: 'Junk' },
+    assignedTo: null,
+    createdAt: new Date('2026-07-02'),
+  };
+  const activePermLead = {
+    _id: new Types.ObjectId('650000000000000000000542'),
+    name: 'Active Perm Lead',
+    mobile: '9866600097',
+    normalizedMobile: normalizeMobile('9866600097'),
+    status: 'ACTIVE',
+    isActive: true,
+    currentStage: 'MEETING_PLAN',
+    assignedTo: salesUnderTLA._id,
+    createdAt: new Date('2026-09-01'),
+  };
+  enquiryStore.push(ownedClosedLead, unassignedClosedLead, activePermLead);
+
+  // Even if same-team peer Sales Agent A2 submits and confirms the duplicate, A2 MUST NOT gain access
+  const confirmByPeer = (await enquiryService.confirmAddToDuplicateData({
+    name: 'Perm Guard Attempt By A2',
+    mobile: '9866600099',
+    source: 'Direct',
+  }, salesA2Actor)) as any;
+  assert.strictEqual(confirmByPeer.responseCode, 'DUPLICATE_ADDED');
+  const peerCreatedDupId = confirmByPeer.duplicateId as string;
+  assert.ok(peerCreatedDupId, 'Pending duplicate ID created');
+
+  // Unassigned duplicate confirmed by A2 must also NOT grant A2 ownership access
+  const confirmUnassignedByA2 = (await enquiryService.confirmAddToDuplicateData({
+    name: 'Unassigned Attempt By A2',
+    mobile: '9866600098',
+    source: 'Direct',
+  }, salesA2Actor)) as any;
+  assert.strictEqual(confirmUnassignedByA2.responseCode, 'DUPLICATE_ADDED');
+
+  // 1. Same Sales Agent (owner: salesUnderTLA) -> Enabled
+  const checkOwnSales = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, salesUnderTLAActor);
+  assert.strictEqual(checkOwnSales.isDuplicate, true);
+  if (checkOwnSales.isDuplicate) {
+    assert.strictEqual(checkOwnSales.responseCode, 'PENDING_DUPLICATE_EXISTS');
+    assert.strictEqual(checkOwnSales.pendingDuplicate?.canViewDuplicateRecord, true, 'Owner Sales Agent gets canViewDuplicateRecord: true');
+    assert.strictEqual(checkOwnSales.pendingDuplicate?.authorizedDestination, '/duplicate-data');
+  }
+  const ownList = await enquiryService.getDuplicateRecords({ category: 'PENDING' }, salesUnderTLAActor);
+  assert.ok(ownList.duplicateRecords.some((r) => r.id === peerCreatedDupId), 'Owner Sales Agent sees own duplicate record');
+  const ownDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, salesUnderTLAActor);
+  assert.strictEqual(ownDirect.success, true, 'Owner Sales Agent allowed direct duplicate access');
+
+  // 2. Same-team different Sales Agent (salesA2Actor) -> Disabled (even though A2 submitted the duplicate!)
+  const checkSameTeamPeer = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, salesA2Actor);
+  assert.strictEqual(checkSameTeamPeer.isDuplicate, true);
+  if (checkSameTeamPeer.isDuplicate) {
+    assert.strictEqual(checkSameTeamPeer.responseCode, 'PENDING_DUPLICATE_EXISTS');
+    assert.strictEqual(checkSameTeamPeer.pendingDuplicate?.canViewDuplicateRecord, false, 'Same-team different Sales Agent gets canViewDuplicateRecord: false');
+    assert.strictEqual(checkSameTeamPeer.pendingDuplicate?.authorizedDestination, undefined, 'No destination leaked to same-team peer');
+    assert.strictEqual(checkSameTeamPeer.pendingDuplicate?.duplicateId, '', 'No duplicateId leaked to unauthorized peer');
+  }
+  const peerList = await enquiryService.getDuplicateRecords({ category: 'PENDING' }, salesA2Actor);
+  assert.ok(!peerList.duplicateRecords.some((r) => r.id === peerCreatedDupId), 'Peer Sales Agent does NOT see other agent duplicate even if submitted by peer');
+  const peerDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, salesA2Actor);
+  assert.strictEqual(peerDirect.success, false);
+  assert.strictEqual(peerDirect.statusCode, 403, 'Peer Sales Agent denied direct duplicate access (403)');
+  const peerReopen = await enquiryService.reopenDuplicateAsNewLead({ duplicateId: peerCreatedDupId }, salesA2Actor);
+  assert.strictEqual(peerReopen.success, false);
+  assert.strictEqual(peerReopen.statusCode, 403, 'Peer Sales Agent denied reopen (403)');
+
+  // 3. Different Sales Agent (Team B: salesB1Actor) -> Disabled
+  const checkDiffTeamSales = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, salesB1Actor);
+  assert.strictEqual(checkDiffTeamSales.isDuplicate, true);
+  if (checkDiffTeamSales.isDuplicate) {
+    assert.strictEqual(checkDiffTeamSales.pendingDuplicate?.canViewDuplicateRecord, false, 'Different-team Sales Agent gets canViewDuplicateRecord: false');
+    assert.strictEqual(checkDiffTeamSales.pendingDuplicate?.authorizedDestination, undefined);
+  }
+  const diffSalesDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, salesB1Actor);
+  assert.strictEqual(diffSalesDirect.statusCode, 403, 'Different-team Sales Agent denied direct access (403)');
+
+  // 4. Authorized TL (tlAActor) and Manager (managerAActor) -> Enabled
+  const checkAuthTL = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, tlAActor);
+  assert.strictEqual(checkAuthTL.isDuplicate, true);
+  if (checkAuthTL.isDuplicate) {
+    assert.strictEqual(checkAuthTL.pendingDuplicate?.canViewDuplicateRecord, true, 'Reporting TL gets canViewDuplicateRecord: true');
+    assert.strictEqual(checkAuthTL.pendingDuplicate?.authorizedDestination, '/duplicate-data');
+  }
+  const authTLDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, tlAActor);
+  assert.strictEqual(authTLDirect.success, true, 'Reporting TL allowed direct access');
+
+  const checkAuthMgr = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, managerAActor);
+  assert.strictEqual(checkAuthMgr.isDuplicate, true);
+  if (checkAuthMgr.isDuplicate) {
+    assert.strictEqual(checkAuthMgr.pendingDuplicate?.canViewDuplicateRecord, true, 'Reporting Manager gets canViewDuplicateRecord: true');
+  }
+  const authMgrDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, managerAActor);
+  assert.strictEqual(authMgrDirect.success, true, 'Reporting Manager allowed direct access');
+
+  // 5. Unrelated TL (tlBActor) and Manager (managerBActor) -> Disabled
+  const checkUnrelatedTL = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, tlBActor);
+  assert.strictEqual(checkUnrelatedTL.isDuplicate, true);
+  if (checkUnrelatedTL.isDuplicate) {
+    assert.strictEqual(checkUnrelatedTL.pendingDuplicate?.canViewDuplicateRecord, false, 'Unrelated TL gets canViewDuplicateRecord: false');
+    assert.strictEqual(checkUnrelatedTL.pendingDuplicate?.authorizedDestination, undefined);
+  }
+  const unrelatedTLDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, tlBActor);
+  assert.strictEqual(unrelatedTLDirect.statusCode, 403, 'Unrelated TL denied direct access (403)');
+
+  const checkUnrelatedMgr = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, managerBActor);
+  assert.strictEqual(checkUnrelatedMgr.isDuplicate, true);
+  if (checkUnrelatedMgr.isDuplicate) {
+    assert.strictEqual(checkUnrelatedMgr.pendingDuplicate?.canViewDuplicateRecord, false, 'Unrelated Manager gets canViewDuplicateRecord: false');
+    assert.strictEqual(checkUnrelatedMgr.pendingDuplicate?.authorizedDestination, undefined);
+  }
+  const unrelatedMgrDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, managerBActor);
+  assert.strictEqual(unrelatedMgrDirect.statusCode, 403, 'Unrelated Manager denied direct access (403)');
+
+  // 6. Admin -> Enabled
+  const checkAdminDup = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, adminActor);
+  assert.strictEqual(checkAdminDup.isDuplicate, true);
+  if (checkAdminDup.isDuplicate) {
+    assert.strictEqual(checkAdminDup.pendingDuplicate?.canViewDuplicateRecord, true, 'Admin gets canViewDuplicateRecord: true');
+    assert.strictEqual(checkAdminDup.pendingDuplicate?.authorizedDestination, '/duplicate-data');
+  }
+  const adminDirect = await enquiryService.getDuplicateRecordById(peerCreatedDupId, adminActor);
+  assert.strictEqual(adminDirect.success, true, 'Admin allowed direct access');
+
+  // 7. Missing permission / missing ownership / unauthenticated actor defaults to false
+  const checkNoActor = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600099' }, undefined);
+  assert.strictEqual(checkNoActor.isDuplicate, true);
+  if (checkNoActor.isDuplicate) {
+    assert.strictEqual(checkNoActor.pendingDuplicate?.canViewDuplicateRecord, false, 'Missing actor defaults canViewDuplicateRecord to false');
+    assert.strictEqual(checkNoActor.pendingDuplicate?.authorizedDestination, undefined);
+  }
+  const checkUnassignedOwner = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600098' }, salesA2Actor);
+  assert.strictEqual(checkUnassignedOwner.isDuplicate, true);
+  if (checkUnassignedOwner.isDuplicate) {
+    assert.strictEqual(checkUnassignedOwner.pendingDuplicate?.canViewDuplicateRecord, false, 'Unassigned lead duplicate submitted by A2 still defaults canViewDuplicateRecord to false');
+  }
+
+  // 8. Verify canViewExistingLead permissions separately on ACTIVE_LEAD_EXISTS
+  const activeOwnSales = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600097' }, salesUnderTLAActor);
+  assert.strictEqual(activeOwnSales.isDuplicate, true);
+  if (activeOwnSales.isDuplicate) {
+    assert.strictEqual(activeOwnSales.leadSummary?.canViewExistingLead, true, 'Owner Sales Agent gets canViewExistingLead: true');
+  }
+  const activePeerSales = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600097' }, salesA2Actor);
+  assert.strictEqual(activePeerSales.isDuplicate, true);
+  if (activePeerSales.isDuplicate) {
+    assert.strictEqual(activePeerSales.leadSummary?.canViewExistingLead, false, 'Same-team peer gets canViewExistingLead: false');
+    assert.strictEqual(activePeerSales.leadSummary?.authorizedDestination, undefined);
+  }
+  const activeTL = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600097' }, tlAActor);
+  assert.strictEqual(activeTL.isDuplicate, true);
+  if (activeTL.isDuplicate) {
+    assert.strictEqual(activeTL.leadSummary?.canViewExistingLead, true, 'Reporting TL gets canViewExistingLead: true');
+  }
+  const activeUnrelatedMgr = await enquiryService.checkDuplicateBeforeSave({ mobile: '9866600097' }, managerBActor);
+  assert.strictEqual(activeUnrelatedMgr.isDuplicate, true);
+  if (activeUnrelatedMgr.isDuplicate) {
+    assert.strictEqual(activeUnrelatedMgr.leadSummary?.canViewExistingLead, false, 'Unrelated Manager gets canViewExistingLead: false');
+  }
+  pass('Scenario 42: Duplicate SweetAlert permissions & direct API access enforced strictly by ownership across Sales, TL, Manager, and Admin');
+
   console.log('\n====================================================');
   console.log(`All ${passedTests}/${totalTests} Neuways CRM Duplicate & Re-Enquiry Tests Passed!`);
   console.log('====================================================\n');
+  } finally {
+    (mongoose.connection as any).readyState = originalReadyState;
+    (DoNotContact as any).findOne = originalDncMethods.findOne;
+    (DoNotContact as any).find = originalDncMethods.find;
+    (DoNotContact as any).updateOne = originalDncMethods.updateOne;
+    (User as any).find = originalUserMethods.find;
+    (User as any).findById = originalUserMethods.findById;
+    (User as any).findOne = originalUserMethods.findOne;
+    (origEnquiry as any).find = originalEnquiryMethods.find;
+    (origEnquiry as any).findOne = originalEnquiryMethods.findOne;
+    (origEnquiry as any).findById = originalEnquiryMethods.findById;
+    (origEnquiry as any).prototype.save = originalEnquiryMethods.prototypeSave;
+    (origEnquiry as any).prototype.populate = originalEnquiryMethods.prototypePopulate;
+    (Enquiry as any) = origEnquiry;
+    (origActivity as any).find = originalActivityMethods.find;
+    (origActivity as any).findById = originalActivityMethods.findById;
+    (origActivity as any).countDocuments = originalActivityMethods.countDocuments;
+    (origActivity as any).prototype.save = originalActivityMethods.prototypeSave;
+    (EnquiryActivity as any) = origActivity;
+    Notification.find = originalNotificationMethods.find;
+    Notification.findById = originalNotificationMethods.findById;
+    Notification.countDocuments = originalNotificationMethods.countDocuments;
+    Notification.updateMany = originalNotificationMethods.updateMany;
+    notificationService.createNotification = originalNotificationMethods.createNotification;
+    (FollowUpTask as any) = origTask;
+  }
 }
 
 runTests().catch((err) => {

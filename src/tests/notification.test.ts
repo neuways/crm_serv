@@ -30,6 +30,7 @@ import { PropertyMapping } from '../models/property-mapping.model.js';
 import { notificationService } from '../services/notification.service.js';
 import { enquiryService, formatCurrencyINR, formatBudgetRange } from '../services/enquiry.service.js';
 import { AuthUser } from '../types/auth.types.js';
+import type { CreateEnquiryResult, SuccessEnquiryResult } from '../types/enquiry.types.js';
 
 let passedTests = 0;
 let totalTests = 0;
@@ -38,6 +39,14 @@ function pass(label: string) {
   passedTests++;
   totalTests++;
   console.log(`[PASS] ${label}`);
+}
+
+function assertCreatedEnquiry(
+  res: CreateEnquiryResult,
+  message: string
+): asserts res is SuccessEnquiryResult {
+  assert.strictEqual(res.success, true, message);
+  assert.strictEqual(res.isDuplicate, false, message);
 }
 
 async function runAllTests() {
@@ -448,7 +457,7 @@ async function runAllTests() {
     },
     adminActor
   );
-  assert.strictEqual(createLeadRes.success, true, 'Round Robin lead created');
+  assertCreatedEnquiry(createLeadRes, 'Round Robin lead created');
 
   const sunilLead = createLeadRes.enquiry;
   assert(sunilLead.assignedTo, 'Round Robin assigned lead to a sales agent');
@@ -1304,13 +1313,14 @@ async function runAllTests() {
     },
     salesAgent1
   );
-  assert.strictEqual(agentManualLeadRes.success, true, 'Sales Agent manual lead creation succeeded');
+  assertCreatedEnquiry(agentManualLeadRes, 'Sales Agent manual lead creation succeeded');
+  const createdManualEnquiry = agentManualLeadRes.enquiry;
   assert.strictEqual(countNotifsFor(adminId), countAdmin1Before32 + 1, 'Active Admin 1 received lead creation notification');
   assert.strictEqual(countNotifsFor(admin2Id), countAdmin2Before32 + 1, 'Active Admin 2 received lead creation notification');
 
   const admin1CreatedNotif = notificationStore.find(
     (n) => n.recipient.toString() === adminId.toString() &&
-           n.relatedEnquiryId?.toString() === agentManualLeadRes.enquiry?._id.toString() &&
+           n.relatedEnquiryId?.toString() === createdManualEnquiry._id.toString() &&
            n.title === 'New Lead Created'
   );
   assert.ok(admin1CreatedNotif, 'Admin notification exists with title "New Lead Created"');
@@ -1320,12 +1330,12 @@ async function runAllTests() {
   assert.ok(admin1CreatedNotif.message.includes('Aditya Roy'), 'Message includes customer name');
   assert.ok(admin1CreatedNotif.message.includes('Prestige Lakeside Habitat'), 'Message includes project name');
   assert.ok(admin1CreatedNotif.message.includes(salesAgent1.name), 'Message includes Sales Agent name');
-  assert.strictEqual(admin1CreatedNotif.metadata.leadId, agentManualLeadRes.enquiry?._id.toString());
+  assert.strictEqual(admin1CreatedNotif.metadata.leadId, createdManualEnquiry._id.toString());
   assert.strictEqual(admin1CreatedNotif.metadata.customerName, 'Aditya Roy');
   assert.strictEqual(admin1CreatedNotif.metadata.projectName, 'Prestige Lakeside Habitat');
   assert.strictEqual(admin1CreatedNotif.metadata.salesAgentName, salesAgent1.name);
   assert.ok(admin1CreatedNotif.metadata.creationDate, 'Metadata has creationDate');
-  assert.strictEqual(admin1CreatedNotif.link, `/admin/leads/${agentManualLeadRes.enquiry?._id}/workflow`);
+  assert.strictEqual(admin1CreatedNotif.link, `/admin/leads/${createdManualEnquiry._id}/workflow`);
   pass('Scenario 32: Sales Agent manual lead creation notifies all active Admins with required details');
 
   // -------------------------------------------------------------
@@ -1367,7 +1377,7 @@ async function runAllTests() {
   assert.strictEqual(countNotifsFor(salesAgent1Id), countSales1Before32 + 1, 'Sales Agent received their lead assignment notification');
   const agent1LeadNotif = notificationStore.find(
     (n) => n.recipient.toString() === salesAgent1Id.toString() &&
-           n.relatedEnquiryId?.toString() === agentManualLeadRes.enquiry?._id.toString()
+           n.relatedEnquiryId?.toString() === createdManualEnquiry._id.toString()
   );
   assert.ok(agent1LeadNotif, 'Sales Agent notification exists');
   assert.strictEqual(agent1LeadNotif.title, 'New Lead Assigned: Aditya Roy');
@@ -1387,8 +1397,8 @@ async function runAllTests() {
     type: 'NEW_LEAD_ASSIGNED',
     title: 'New Lead Created',
     message: `Sales Agent ${salesAgent1.name} created a new lead "Aditya Roy".`,
-    relatedEnquiryId: agentManualLeadRes.enquiry?._id,
-    idempotencyKey: `lead_created_admin_${agentManualLeadRes.enquiry?._id}_${adminId.toString()}`
+    relatedEnquiryId: createdManualEnquiry._id,
+    idempotencyKey: `lead_created_admin_${createdManualEnquiry._id}_${adminId.toString()}`
   });
   assert.ok(duplicateNotifResult);
   assert.strictEqual(countNotifsFor(adminId), countAdmin1Before35, 'No duplicate notification created when re-dispatched with same key');
@@ -1411,7 +1421,7 @@ async function runAllTests() {
     },
     salesAgent1
   );
-  assert.strictEqual(resilientLeadRes.success, true, 'Lead creation succeeded despite notification failure');
+  assertCreatedEnquiry(resilientLeadRes, 'Lead creation succeeded despite notification failure');
   assert.ok(resilientLeadRes.enquiry, 'Enquiry record saved successfully');
   assert.strictEqual(resilientLeadRes.enquiry.name, 'Resilient Lead');
 

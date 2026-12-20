@@ -8,6 +8,7 @@ export type ActivityType =
   | 'ASSIGNMENT_CHANGED'
   | 'STATUS_CHANGED'
   | 'DUPLICATE_MATCH_DETECTED'
+  | 'DUPLICATE_REOPENED'
   | 'WORKFLOW_STAGE_CHANGED'
   | 'MEETING_PLANNED'
   | 'MEETING_COMPLETED'
@@ -132,6 +133,7 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
           'ASSIGNMENT_CHANGED',
           'STATUS_CHANGED',
           'DUPLICATE_MATCH_DETECTED',
+          'DUPLICATE_REOPENED',
           'WORKFLOW_STAGE_CHANGED',
           'MEETING_PLANNED',
           'MEETING_COMPLETED',

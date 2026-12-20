@@ -1,8 +1,21 @@
 import { Router } from "express";
 import { enquiryController } from "../controllers/enquiry.controller.js";
 import { requireAuth, requireRole } from "../middlewares/auth.middleware.js";
+import { createRateLimiter } from "../middlewares/rate-limit.middleware.js";
 
 const enquiryRouter = Router();
+
+const duplicateCheckRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 60,
+  keyPrefix: "dup-check",
+});
+
+const duplicateConfirmRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  maxRequests: 30,
+  keyPrefix: "dup-confirm",
+});
 
 // GET /api/v1/enquiries - Protected: Retrieve paginated enquiries (scoped by role)
 enquiryRouter.get(
@@ -81,6 +94,40 @@ enquiryRouter.get(
   requireAuth,
   requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
   enquiryController.getDuplicatesCount,
+);
+
+// GET /api/v1/enquiries/duplicates/:id - Protected: Direct duplicate record lookup with strict ownership authorization
+enquiryRouter.get(
+  "/duplicates/:id",
+  requireAuth,
+  requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
+  enquiryController.getDuplicateById,
+);
+
+// POST /api/v1/enquiries/duplicates/check - Protected: Read-only blur/debounced duplicate pre-check (rate-limited)
+enquiryRouter.post(
+  "/duplicates/check",
+  requireAuth,
+  requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
+  duplicateCheckRateLimiter,
+  enquiryController.checkDuplicates,
+);
+
+// POST /api/v1/enquiries/duplicates/confirm - Protected: Confirm adding eligible inactive/DNC duplicate to review queue
+enquiryRouter.post(
+  "/duplicates/confirm",
+  requireAuth,
+  requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
+  duplicateConfirmRateLimiter,
+  enquiryController.confirmAddDuplicate,
+);
+
+// POST /api/v1/enquiries/duplicates/reopen - Protected: Reopen duplicate enquiry as a new linked lead
+enquiryRouter.post(
+  "/duplicates/reopen",
+  requireAuth,
+  requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
+  enquiryController.reopenDuplicate,
 );
 
 // GET /api/v1/enquiries/managers - Protected: Retrieve active manager accounts for meeting/site visit plans
@@ -335,7 +382,7 @@ enquiryRouter.patch(
 enquiryRouter.patch(
   "/:id/do-not-contact/revoke",
   requireAuth,
-  requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
+  requireRole("ADMIN", "MANAGER"),
   enquiryController.revokeDoNotContact,
 );
 

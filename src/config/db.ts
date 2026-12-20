@@ -268,7 +268,7 @@ export const connectDB = async (maxRetries = 3): Promise<void> => {
       attempt++;
       try {
         await mongoose.connect(env.MONGODB_URI, {
-          autoIndex: true,
+          autoIndex: env.NODE_ENV !== "production",
           serverSelectionTimeoutMS: 15000, // 15-second timeout allows replica sets to elect primary
           connectTimeoutMS: 15000,
           socketTimeoutMS: 45000,

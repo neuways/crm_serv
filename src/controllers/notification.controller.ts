@@ -1,7 +1,10 @@
 import { Request, Response } from 'express';
+import { Types } from 'mongoose';
 import { z } from 'zod';
 import { isDatabaseError } from '../config/db.js';
-import { NOTIFICATION_TYPES } from '../models/notification.model.js';
+import { extractRefererOrigin } from '../middlewares/auth.middleware.js';
+import { DeviceToken } from '../models/device-token.model.js';
+import { NOTIFICATION_TYPES, Notification } from '../models/notification.model.js';
 import { fcmDispatchService } from '../services/fcm-dispatch.service.js';
 import { notificationService } from '../services/notification.service.js';
 import { notificationJobService } from '../services/notification-job.service.js';
@@ -258,7 +261,11 @@ export class NotificationController {
         });
       }
 
-      const requestOrigin = parsed.data.origin || req.get('origin') || null;
+      const requestOrigin =
+        parsed.data.origin ||
+        req.get('origin') ||
+        extractRefererOrigin(req.get('referer')) ||
+        null;
       const result = await fcmDispatchService.registerDeviceToken(actor.id, {
         ...parsed.data,
         origin: requestOrigin,
@@ -513,7 +520,11 @@ export class NotificationController {
       const stage: 'DEVICE_RECEIVED' | 'DISPLAY_REQUESTED' =
         rawStage === 'DISPLAY_REQUESTED' ? 'DISPLAY_REQUESTED' : 'DEVICE_RECEIVED';
 
-      const result = await notificationService.acknowledgeDelivery(req.params.id, actor, stage);
+      const result = await notificationService.acknowledgeDelivery(req.params.id, actor, stage, {
+        deviceId: typeof req.body?.deviceId === 'string' ? req.body.deviceId : null,
+        platform: typeof req.body?.platform === 'string' ? req.body.platform : null,
+        origin: req.get('origin') || extractRefererOrigin(req.get('referer')) || null
+      });
       if (!result.success) {
         return res.status(result.statusCode || 500).json({
           success: false,
@@ -568,13 +579,39 @@ export class NotificationController {
         });
       }
 
+      let matchedDevice: (typeof activeDevices)[number] | undefined;
       if (requestedDeviceId) {
-        const ownsDevice = activeDevices.some((d) => d.deviceId === requestedDeviceId || d.id === requestedDeviceId);
-        if (!ownsDevice) {
-          return res.status(403).json({
+        matchedDevice = activeDevices.find(
+          (d) => d.deviceId === requestedDeviceId || d.id === requestedDeviceId
+        );
+        if (!matchedDevice) {
+          const existingForeignOrInactive = await DeviceToken.findOne({
+            $or: [
+              { deviceId: requestedDeviceId },
+              ...(Types.ObjectId.isValid(requestedDeviceId)
+                ? [{ _id: new Types.ObjectId(requestedDeviceId) }]
+                : [])
+            ]
+          })
+            .select('userId isActive')
+            .lean();
+
+          if (
+            existingForeignOrInactive &&
+            existingForeignOrInactive.userId?.toString() !== actor.id
+          ) {
+            return res.status(403).json({
+              success: false,
+              error: 'Forbidden',
+              message: 'Access denied: You can only send a test push to your own active registered device.'
+            });
+          }
+
+          return res.status(400).json({
             success: false,
-            error: 'Forbidden',
-            message: 'Access denied: You can only send a test push to your own active registered device.'
+            error: 'BadRequest',
+            message:
+              'This device is not actively registered for push notifications yet. Tap Retry Registration first.'
           });
         }
       }
@@ -594,7 +631,8 @@ export class NotificationController {
         metadata: {
           isTestPush: true,
           requestedBy: actor.id,
-          targetDeviceId: requestedDeviceId || undefined,
+          targetDeviceId: matchedDevice?.deviceId || undefined,
+          targetDeviceRecordId: matchedDevice?.id || undefined,
           triggeredAt: new Date().toISOString()
         }
       });
@@ -610,19 +648,36 @@ export class NotificationController {
       const deliveryStatus = await fcmDispatchService.dispatchNotificationById(
         notif._id.toString()
       );
+      const updatedNotif = await Notification.findById(notif._id)
+        .select('deliveryStage deviceResults lastDeliveryError')
+        .lean()
+        .catch(() => null);
+      const safeDeviceResults = Array.isArray((updatedNotif as any)?.deviceResults)
+        ? ((updatedNotif as any).deviceResults as Array<Record<string, unknown>>).map((r) => ({
+            platform: r.platform ?? null,
+            tokenSuffix: r.tokenSuffix ?? null,
+            accepted: Boolean(r.accepted),
+            errorCode: r.errorCode ?? null
+          }))
+        : [];
 
       return res.status(200).json({
         success: deliveryStatus === 'SENT' || deliveryStatus === 'PARTIAL',
         message:
           deliveryStatus === 'SENT'
-            ? 'Test push notification dispatched to your registered device(s).'
+            ? matchedDevice
+              ? 'Test push accepted by FCM for this device.'
+              : 'Test push notification dispatched to your registered device(s).'
             : deliveryStatus === 'PARTIAL'
               ? 'Test push partially delivered to some active devices.'
-              : `Test notification logged (${deliveryStatus}). Check device token or browser permission.`,
+              : `Test notification logged (${deliveryStatus}). Check device registration or browser permission.`,
         data: {
           notificationId: notif._id.toString(),
           deliveryStatus,
-          activeDevicesCount: activeCount
+          deliveryStage: (updatedNotif as any)?.deliveryStage || (deliveryStatus === 'SENT' ? 'FCM_ACCEPTED' : deliveryStatus),
+          activeDevicesCount: matchedDevice ? 1 : activeCount,
+          targetedCurrentDevice: Boolean(matchedDevice),
+          deviceResults: safeDeviceResults
         }
       });
     } catch (err: unknown) {

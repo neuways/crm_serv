@@ -542,8 +542,8 @@ async function runManagerDashboardTests() {
       managerVikram
     );
 
-    assert(newLeadRes.success === true, 'Manager creates new lead successfully');
-    if (newLeadRes.success) {
+    assert(newLeadRes.success === true && !newLeadRes.isDuplicate, 'Manager creates new lead successfully');
+    if (newLeadRes.success && !newLeadRes.isDuplicate) {
       const assignedId = (newLeadRes.enquiry.assignedTo as any)?._id?.toString() || newLeadRes.enquiry.assignedTo?.toString();
       const isVikramTeamAgent = assignedId === managerVikramId.toString() || assignedId === agentRahulId.toString() || assignedId === agentRohitId.toString();
       assert(isVikramTeamAgent, `Manager lead assigned to Manager or team agent (got ${assignedId})`);
