@@ -1,0 +1,26 @@
+
+============================================================
+Phase 8 Verification: Schema, Scheduler, Events, Origin & Copy
+============================================================
+
+[PASS] 1. Real Mongoose Notification (PERSONAL_REMINDER + deliveryStage) & DeviceToken schema validations pass
+[FCM_DISPATCH][ELIGIBILITY] notificationId=6b27ae0a4d3c49da9d9cfdb3 type=TEST_NOTIFICATION nodeEnv=production allowLocalhostPush=true allowProdFromDev=false deviceId=mohit-...-win platform=web browser=unknown origin=https://neuwayscrm.vercel.app tokenEnv=production tokenSuffix=123456 eligible=true exclusionReason=NONE
+[FCM_DISPATCH][RESULT] notificationId=6b27ae0a4d3c49da9d9cfdb3 nodeEnv=production deviceId=mohit-...-win platform=web browser=unknown origin=https://neuwayscrm.vercel.app tokenEnv=production tokenSuffix=123456 fcmStatus=FCM_ACCEPTED firebaseErrorCode=none messageId=fcm-ok-0
+[FCM_DISPATCH][ACK] notificationId=6b27ae0a4d3c49da9d9cfdb3 stage=DISPLAY_REQUESTED deviceId=unknown platform=unknown origin=unknown
+[PASS] 2. sendTestPush single dispatch, own-device check, and /ack delivery telemetry verified
+[FCM_DISPATCH][ELIGIBILITY] notificationId=6b27ae0a4d3c49da9d9cfdb7 type=NEW_LEAD_ASSIGNED nodeEnv=production allowLocalhostPush=true allowProdFromDev=false deviceId=mohit-...-win platform=web browser=unknown origin=https://neuwayscrm.vercel.app tokenEnv=production tokenSuffix=123456 eligible=true exclusionReason=NONE
+[FCM_DISPATCH][ELIGIBILITY] notificationId=6b27ae0a4d3c49da9d9cfdb7 type=NEW_LEAD_ASSIGNED nodeEnv=production allowLocalhostPush=true allowProdFromDev=false deviceId=mohit-...5173 platform=web browser=unknown origin=http://localhost:5173 tokenEnv=development tokenSuffix=999999 eligible=true exclusionReason=NONE
+[FCM_DISPATCH][ELIGIBILITY] notificationId=6b27ae0a4d3c49da9d9cfdb7 type=NEW_LEAD_ASSIGNED nodeEnv=production allowLocalhostPush=true allowProdFromDev=false deviceId=mohit-...roid platform=android browser=unknown origin=null tokenEnv=unknown tokenSuffix=888888 eligible=true exclusionReason=NONE_LEGACY_UNKNOWN_ORIGIN
+[FCM_DISPATCH][RESULT] notificationId=6b27ae0a4d3c49da9d9cfdb7 nodeEnv=production deviceId=mohit-...-win platform=web browser=unknown origin=https://neuwayscrm.vercel.app tokenEnv=production tokenSuffix=123456 fcmStatus=FCM_ACCEPTED firebaseErrorCode=none messageId=fcm-ok-0
+[FCM_DISPATCH][RESULT] notificationId=6b27ae0a4d3c49da9d9cfdb7 nodeEnv=production deviceId=mohit-...5173 platform=web browser=unknown origin=http://localhost:5173 tokenEnv=development tokenSuffix=999999 fcmStatus=FCM_ACCEPTED firebaseErrorCode=none messageId=fcm-ok-1
+[FCM_DISPATCH][RESULT] notificationId=6b27ae0a4d3c49da9d9cfdb7 nodeEnv=production deviceId=mohit-...roid platform=android browser=unknown origin=null tokenEnv=unknown tokenSuffix=888888 fcmStatus=FCM_ACCEPTED firebaseErrorCode=none messageId=fcm-ok-2
+[FAIL] Phase 8 Recovery Test Suite error: AssertionError [ERR_ASSERTION]: Production skips http://localhost:5173 registrations cleanly
+    at runPhase8Tests (D:\DigiVation Company\Neuways\server\dist\tests\notification-phase8-recovery.test.js:441:31)
+    at process.processTicksAndRejections (node:internal/process/task_queues:103:5) {
+  generatedMessage: false,
+  code: 'ERR_ASSERTION',
+  actual: false,
+  expected: true,
+  operator: '==',
+  diff: 'simple'
+}
