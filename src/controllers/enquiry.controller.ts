@@ -11,6 +11,10 @@ import {
   normalizeFutureActivityKey,
 } from "../utils/followUpSchedule.js";
 import { normalizeEmail } from "../utils/normalization.js";
+import {
+  LeadExportHttpError,
+  leadExportService,
+} from "../services/lead-export.service.js";
 
 /**
  * Zod schema for enquiry assignment payload validation.
@@ -3751,6 +3755,60 @@ export class EnquiryController {
         error: "Internal Server Error",
         message:
           "An unexpected error occurred while submitting daily work report.",
+      });
+    }
+  };
+
+  /**
+   * GET /api/v1/enquiries/export/all
+   * Exports all authorized CRM leads across every status as a styled Excel (.xlsx) workbook.
+   * Strictly ignores frontend UI filter/pagination/scope parameters and enforces server-side role scope.
+   */
+  exportAllLeads = async (req: Request, res: Response): Promise<Response | void> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      if (req.user.role !== "ADMIN") {
+        return res.status(403).json({
+          success: false,
+          error: "Forbidden",
+          message: "Only Administrators are authorized to export leads.",
+        });
+      }
+
+      const { buffer, filename, exportedCount } =
+        await leadExportService.exportAllLeads(req.user);
+
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("X-Export-Count", String(exportedCount));
+      res.setHeader("X-Export-Filename", filename);
+      return res.status(200).send(buffer);
+    } catch (err: unknown) {
+      if (err instanceof LeadExportHttpError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          error: err.code || "Export Error",
+          message: err.message,
+        });
+      }
+      console.error(
+        "[EnquiryController] exportAllLeads error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message: "Failed to generate Excel export. Please retry.",
       });
     }
   };

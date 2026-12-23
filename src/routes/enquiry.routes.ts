@@ -25,6 +25,15 @@ enquiryRouter.get(
   enquiryController.list,
 );
 
+// GET /api/v1/enquiries/export/all - Protected: ADMIN only - Export all authorized leads across all statuses as Excel (.xlsx)
+// Registered strictly BEFORE any dynamic /:id routes
+enquiryRouter.get(
+  "/export/all",
+  requireAuth,
+  requireRole("ADMIN"),
+  enquiryController.exportAllLeads,
+);
+
 // GET /api/v1/enquiries/follow-ups/schedule - Protected: Retrieve simplified Pending / Today / Future follow-up buckets
 enquiryRouter.get(
   "/follow-ups/schedule",

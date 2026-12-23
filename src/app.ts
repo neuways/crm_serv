@@ -49,6 +49,7 @@ export const createApp = (): Application => {
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+      exposedHeaders: ['Content-Disposition', 'X-Export-Count', 'X-Export-Filename'],
     }),
   );
 
