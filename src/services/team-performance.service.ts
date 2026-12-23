@@ -245,6 +245,10 @@ export interface DrilldownLeadRowDto {
   lastUpdatedByName: string | null;
   nextFollowUpDate: string | null;
   nextFollowUpTime: string | null;
+  dealCompletionAt?: string | null;
+  dealCompletionDate?: string | null;
+  dealCompletionTime?: string | null;
+  dealSubmittedAt?: string | null;
   latestRemark: string | null;
   canViewWorkflow: boolean;
   isAccessRestricted: boolean;
@@ -2396,6 +2400,22 @@ export class TeamPerformanceService {
         lastUpdatedByName: latestAct?.performedByName || null,
         nextFollowUpDate: lead.nextFollowUpDate ? new Date(lead.nextFollowUpDate).toISOString() : null,
         nextFollowUpTime: lead.nextFollowUpTime || null,
+        dealCompletionAt:
+          hasCurrentAccess && lead.dealDone?.isConfirmed && lead.dealDone?.confirmedAt
+            ? new Date(lead.dealDone.confirmedAt).toISOString()
+            : null,
+        dealCompletionDate:
+          hasCurrentAccess && lead.dealDone?.isConfirmed
+            ? lead.dealDone?.dealCompletionDate || null
+            : null,
+        dealCompletionTime:
+          hasCurrentAccess && lead.dealDone?.isConfirmed
+            ? lead.dealDone?.dealCompletionTime || null
+            : null,
+        dealSubmittedAt:
+          hasCurrentAccess && lead.dealDone?.isConfirmed && lead.dealDone?.submittedAt
+            ? new Date(lead.dealDone.submittedAt).toISOString()
+            : null,
         latestRemark: hasCurrentAccess ? lead.remark || lead.description || null : null,
         canViewWorkflow: hasCurrentAccess,
         isAccessRestricted: !hasCurrentAccess,

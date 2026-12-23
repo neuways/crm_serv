@@ -10,6 +10,10 @@ import {
   normalizeDashboardDatePeriod,
   normalizeFutureActivityKey,
 } from "../utils/followUpSchedule.js";
+import {
+  validateFutureDateTime,
+  validateOutcomeSchedulePolicy,
+} from "../utils/followUpValidation.js";
 import { normalizeEmail } from "../utils/normalization.js";
 import {
   LeadExportHttpError,
@@ -134,41 +138,54 @@ export const createFollowUpSchema = z
         },
       )
       .optional(),
-    nextFollowUpDate: z.string().trim().optional(),
-    nextFollowUpTime: z.string().trim().optional(),
+    nextFollowUpDate: z.string().trim().optional().nullable(),
+    nextFollowUpTime: z.string().trim().optional().nullable(),
+    dealCompletionDate: z.string().trim().optional().nullable(),
+    dealCompletionTime: z.string().trim().optional().nullable(),
     taskId: z.string().trim().optional(),
     markCompleted: z.boolean().optional(),
     leadStatus: z.enum(["ACTIVE", "CLOSED"]).optional(),
     closingReason: z.string().trim().optional(),
   })
-  .refine(
-    (data) => {
-      if (data.outcome === "CALL_BACK_REQUESTED") {
-        return (
-          Boolean(data.nextFollowUpDate && data.nextFollowUpDate.trim()) &&
-          Boolean(data.nextFollowUpTime && data.nextFollowUpTime.trim())
-        );
+  .superRefine((data, ctx) => {
+    const requestedStatus = data.status || "COMPLETED";
+    const shouldCompleteActive =
+      typeof data.markCompleted === "boolean"
+        ? data.markCompleted
+        : requestedStatus === "COMPLETED";
+
+    const hasNextFields =
+      (data.nextFollowUpDate !== undefined && data.nextFollowUpDate !== null) ||
+      (data.nextFollowUpTime !== undefined && data.nextFollowUpTime !== null);
+
+    // For completed/outcome-logged follow-ups (or whenever an explicit outcome is logged with next-schedule expectation),
+    // enforce the centralized outcome-wise date/time policy.
+    if (shouldCompleteActive || data.outcome === "CALL_BACK_REQUESTED" || hasNextFields) {
+      const outcomeToValidate = data.outcome || "CONNECTED";
+      const validation = validateOutcomeSchedulePolicy({
+        outcome: outcomeToValidate,
+        nextFollowUpDate: data.nextFollowUpDate,
+        nextFollowUpTime: data.nextFollowUpTime,
+        dealCompletionDate: data.dealCompletionDate,
+        dealCompletionTime: data.dealCompletionTime,
+      });
+      if (!validation.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: validation.message,
+          path: [validation.field],
+        });
       }
-      return true;
-    },
-    {
-      message:
-        "Next follow-up date and time are required when outcome is CALL_BACK_REQUESTED",
-      path: ["nextFollowUpDate"],
-    },
-  )
-  .refine(
-    (data) => {
-      if (data.leadStatus === "CLOSED") {
-        return Boolean(data.closingReason && data.closingReason.trim());
-      }
-      return true;
-    },
-    {
-      message: "Closing reason is required when setting lead status to CLOSED",
-      path: ["closingReason"],
-    },
-  );
+    }
+
+    if (data.leadStatus === "CLOSED" && !(data.closingReason && data.closingReason.trim())) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: "Closing reason is required when setting lead status to CLOSED",
+        path: ["closingReason"],
+      });
+    }
+  });
 
 /**
  * Zod schema for incoming HTTP request payload validation.
@@ -212,21 +229,25 @@ export const updateTaskStatusSchema = z
       path: ["cancellationReason"],
     },
   )
-  .refine(
-    (data) => {
-      if (data.status === "RESCHEDULED") {
-        const date = data.rescheduledDate || data.followUpDate;
-        const time = data.rescheduledTime || data.followUpTime;
-        return Boolean(date && date.trim()) && Boolean(time && time.trim());
+  .superRefine((data, ctx) => {
+    if (data.status === "RESCHEDULED") {
+      const date = data.rescheduledDate || data.followUpDate;
+      const time = data.rescheduledTime || data.followUpTime;
+      const check = validateFutureDateTime({
+        rawDate: date,
+        rawTime: time,
+        dateField: "nextFollowUpDate",
+        timeField: "nextFollowUpTime",
+      });
+      if (!check.ok) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: check.message,
+          path: [check.field === "nextFollowUpTime" ? "rescheduledTime" : "rescheduledDate"],
+        });
       }
-      return true;
-    },
-    {
-      message:
-        "A valid rescheduled date and time are required when rescheduling a task",
-      path: ["rescheduledDate"],
-    },
-  );
+    }
+  });
 
 export const checkDuplicateSchema = z
   .object({
@@ -1115,9 +1136,16 @@ export class EnquiryController {
         });
       }
 
+      const sanitizedFollowUpInput = {
+        ...parseResult.data,
+        nextFollowUpDate: parseResult.data.nextFollowUpDate ?? undefined,
+        nextFollowUpTime: parseResult.data.nextFollowUpTime ?? undefined,
+        dealCompletionDate: parseResult.data.dealCompletionDate ?? undefined,
+        dealCompletionTime: parseResult.data.dealCompletionTime ?? undefined,
+      };
       const result = await this.service.createFollowUp(
         enquiryId,
-        parseResult.data,
+        sanitizedFollowUpInput,
         req.user,
       );
       if (!result.success && result.statusCode === 409) {

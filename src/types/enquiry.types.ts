@@ -625,6 +625,8 @@ export interface CreateFollowUpInput {
   outcome?: FollowUpOutcome;
   nextFollowUpDate?: string;
   nextFollowUpTime?: string;
+  dealCompletionDate?: string;
+  dealCompletionTime?: string;
   taskId?: string;
   markCompleted?: boolean;
   leadStatus?: "ACTIVE" | "CLOSED";
@@ -851,6 +853,8 @@ export interface WorkflowStepInput {
   price?: number;
   size?: string;
   isConfirmed?: boolean;
+  dealCompletionDate?: string;
+  dealCompletionTime?: string;
   // Common
   action?: "SAVE" | "CANCEL" | "RESCHEDULE";
   isCancelled?: boolean;
@@ -983,6 +987,8 @@ export interface DealDoneQuickInput {
   size?: string;
   remarks?: string;
   isConfirmed?: boolean;
+  dealCompletionDate?: string;
+  dealCompletionTime?: string;
 }
 
 export interface QuickMeetingScheduleInput {
@@ -1010,6 +1016,8 @@ export interface QuickActivityInput {
   callDurationSeconds?: number;
   nextFollowUpDate?: string;
   nextFollowUpTime?: string;
+  dealCompletionDate?: string;
+  dealCompletionTime?: string;
   advanceStage?: boolean;
   taskId?: string;
   interactionId?: string;

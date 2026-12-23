@@ -63,6 +63,14 @@ import {
 } from "./hierarchy-auth.service.js";
 import { computeLeadQualification } from "../utils/qualification-scoring.js";
 import {
+  AUTO_CURRENT_TIMESTAMP_OUTCOMES,
+  CLOSURE_CURRENT_TIMESTAMP_OUTCOMES,
+  validateDealCompletionDateTime,
+  validateFutureDateTime,
+  validateOutcomeSchedulePolicy,
+} from "../utils/followUpValidation.js";
+import { formatIstDateTime } from "../utils/istDate.js";
+import {
   classifyFollowUpBucket,
   computeAdminCorrectedJourneyState,
   computeHydratedLegacyMilestones,
@@ -586,6 +594,137 @@ export type CanonicalWorkflowStage =
   | "MEETING_PLAN"
   | "SITE_VISIT_PLAN"
   | "DEAL_DONE";
+
+export type JourneyStageFilterKey =
+  | "FOLLOW_UP"
+  | "CONNECTED"
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "NEGOTIATION"
+  | "DEAL_DONE";
+
+const JOURNEY_STAGE_FILTER_RANK: Record<JourneyStageFilterKey, number> = {
+  FOLLOW_UP: 0,
+  CONNECTED: 1,
+  DETAILS_SHARED: 2,
+  MEETING_SCHEDULED: 3,
+  MEETING_DONE: 4,
+  SITE_VISIT_PLANNED: 5,
+  SITE_VISIT_COMPLETED: 6,
+  NEGOTIATION: 7,
+  DEAL_DONE: 8,
+};
+
+function normalizeJourneyStageFilterToken(raw?: unknown): JourneyStageFilterKey | null {
+  if (typeof raw !== "string") return null;
+  const upper = raw.trim().toUpperCase().replace(/\s+/g, " ");
+  if (!upper || upper === "ALL") return null;
+  if (upper === "FOLLOW_UP" || upper === "01. FOLLOW-UP" || upper === "FOLLOW-UP") return "FOLLOW_UP";
+  if (upper === "CONNECTED" || upper === "CONNECTED & DISCUSSED") return "CONNECTED";
+  if (upper === "DETAILS_SHARED" || upper === "DETAILS SHARED" || upper === "DETAIL SHARED") return "DETAILS_SHARED";
+  if (
+    upper === "MEETING_SCHEDULED" ||
+    upper === "MEETING_PLAN" ||
+    upper === "02. MEETING PLAN" ||
+    upper === "MEETING PLANNED" ||
+    upper === "MEETING AGREED"
+  ) return "MEETING_SCHEDULED";
+  if (upper === "MEETING_DONE" || upper === "MEETING DONE" || upper === "MEETING COMPLETED") return "MEETING_DONE";
+  if (
+    upper === "SITE_VISIT_PLANNED" ||
+    upper === "SITE_VISIT_PLAN" ||
+    upper === "03. SITE VISIT PLAN" ||
+    upper === "SITE VISIT PLANNED"
+  ) return "SITE_VISIT_PLANNED";
+  if (
+    upper === "SITE_VISIT_COMPLETED" ||
+    upper === "SITE_VISIT_DONE" ||
+    upper === "SITE VISIT DONE" ||
+    upper === "SITE VISIT COMPLETED"
+  ) return "SITE_VISIT_COMPLETED";
+  if (upper === "NEGOTIATION") return "NEGOTIATION";
+  if (upper === "DEAL_DONE" || upper === "04. DEAL DONE" || upper === "DEAL DONE") return "DEAL_DONE";
+  return null;
+}
+
+/**
+ * Pure read-only resolver returning the authoritative customer journey stage of an enquiry document.
+ * Temporary call outcomes (NO_ANSWER, SWITCHED_OFF, CALL_BACK_REQUESTED, OTHER) never overwrite advanced stages.
+ */
+export function resolveAuthoritativeJourneyStageForDoc(doc: any): JourneyStageFilterKey {
+  if (!doc) return "FOLLOW_UP";
+  let best: JourneyStageFilterKey = "FOLLOW_UP";
+  const promote = (candidate: JourneyStageFilterKey | null) => {
+    if (candidate && JOURNEY_STAGE_FILTER_RANK[candidate] > JOURNEY_STAGE_FILTER_RANK[best]) {
+      best = candidate;
+    }
+  };
+  const stageKey = normalizeJourneyStageFilterToken(doc.currentStage);
+  if (
+    doc.dealDone?.isConfirmed === true ||
+    stageKey === "DEAL_DONE" ||
+    (typeof doc.journeyProgress === "number" && doc.journeyProgress >= 100) ||
+    normalizeJourneyStageFilterToken(doc.lastFollowUpOutcome) === "DEAL_DONE"
+  ) {
+    return "DEAL_DONE";
+  }
+  promote(stageKey);
+  if (Array.isArray(doc.journeyMilestones)) {
+    for (const m of doc.journeyMilestones) {
+      promote(normalizeJourneyStageFilterToken(m?.key));
+      promote(normalizeJourneyStageFilterToken(m?.label));
+    }
+  }
+  const neg = doc.negotiation;
+  if (
+    neg &&
+    (Boolean(neg.updatedAt) ||
+      neg.quotedPrice !== undefined ||
+      neg.customerOfferedPrice !== undefined ||
+      neg.finalNegotiatedAmount !== undefined ||
+      Boolean(typeof neg.paymentTerms === "string" && neg.paymentTerms.trim()) ||
+      Boolean(typeof neg.remarks === "string" && neg.remarks.trim()))
+  ) {
+    promote("NEGOTIATION");
+  }
+  const sv = doc.siteVisitPlan;
+  if (sv && !sv.isCancelled) {
+    if (sv.isCompleted || String(sv.status || "").toUpperCase() === "COMPLETED") {
+      promote("SITE_VISIT_COMPLETED");
+    } else if (
+      Boolean(typeof sv.siteVisitDate === "string" && sv.siteVisitDate.trim()) ||
+      String(sv.status || "").toUpperCase() === "SCHEDULED"
+    ) {
+      promote("SITE_VISIT_PLANNED");
+    }
+  }
+  const mp = doc.meetingPlan;
+  if (mp && !mp.isCancelled) {
+    if (mp.isCompleted || String(mp.status || "").toUpperCase() === "COMPLETED") {
+      promote("MEETING_DONE");
+    } else if (
+      Boolean(typeof mp.meetingDate === "string" && mp.meetingDate.trim()) ||
+      String(mp.status || "").toUpperCase() === "SCHEDULED"
+    ) {
+      promote("MEETING_SCHEDULED");
+    }
+  }
+  promote(normalizeJourneyStageFilterToken(doc.journeyProgressStage));
+  if (typeof doc.journeyProgress === "number") {
+    if (doc.journeyProgress >= 80) promote("NEGOTIATION");
+    else if (doc.journeyProgress >= 60) promote("SITE_VISIT_COMPLETED");
+    else if (doc.journeyProgress >= 50) promote("SITE_VISIT_PLANNED");
+    else if (doc.journeyProgress >= 40) promote("MEETING_DONE");
+    else if (doc.journeyProgress >= 30) promote("MEETING_SCHEDULED");
+    else if (doc.journeyProgress >= 20) promote("DETAILS_SHARED");
+    else if (doc.journeyProgress >= 10) promote("CONNECTED");
+  }
+  promote(normalizeJourneyStageFilterToken(doc.lastFollowUpOutcome));
+  return best;
+}
 
 const WORKFLOW_STAGE_FILTER_ALIASES: Record<CanonicalWorkflowStage, string[]> =
   {
@@ -7863,6 +8002,21 @@ export class EnquiryService {
     const requestedStage = resolveWorkflowStageFilter(
       query.currentStage ?? query.stage,
     );
+    const requestedRawStageUpper = String(query.currentStage ?? query.stage ?? "")
+      .trim()
+      .toUpperCase();
+    const requestedJourneyStage =
+      !isNewLeadsOnly &&
+      requestedRawStageUpper &&
+      requestedRawStageUpper !== "ALL" &&
+      !(
+        requestedRawStageUpper === "MEETING_PLAN" ||
+        requestedRawStageUpper === "02. MEETING PLAN" ||
+        requestedRawStageUpper === "SITE_VISIT_PLAN" ||
+        requestedRawStageUpper === "03. SITE VISIT PLAN"
+      )
+        ? normalizeJourneyStageFilterToken(requestedRawStageUpper)
+        : null;
     const crmDateTz = getBusinessTimezone();
     let rangeStart = parseCrmDateBoundary(query.startDate, false, crmDateTz);
     let rangeEnd = parseCrmDateBoundary(query.endDate, true, crmDateTz);
@@ -8022,7 +8176,42 @@ export class EnquiryService {
           : { $ne: "DEAL_DONE" };
       }
 
-      if (requestedStage) {
+      if (requestedJourneyStage && requestedJourneyStage !== "DEAL_DONE") {
+        // Pure read-only authoritative journey-stage matching (keeps DB records & counts untouched)
+        const stageCandidateFilter: Record<string, any> = {
+          ...filter,
+          ...(andConditions.length > 0 ? { $and: [...andConditions] } : {}),
+        };
+        let stageCandidateQuery: any = Enquiry.find(stageCandidateFilter);
+        if (typeof stageCandidateQuery?.select === "function") {
+          stageCandidateQuery = stageCandidateQuery.select(
+            "_id currentStage lastFollowUpOutcome journeyProgress journeyProgressStage journeyMilestones meetingPlan siteVisitPlan negotiation dealDone",
+          );
+        }
+        if (typeof stageCandidateQuery?.lean === "function") {
+          stageCandidateQuery = stageCandidateQuery.lean();
+        }
+        const stageCandidates = (await stageCandidateQuery) || [];
+        const matchedIds = stageCandidates
+          .filter((doc: any) => resolveAuthoritativeJourneyStageForDoc(doc) === requestedJourneyStage)
+          .map((doc: any) => doc._id)
+          .filter(Boolean);
+        if (matchedIds.length === 0) {
+          return {
+            success: true,
+            enquiries: [],
+            pagination: {
+              total: 0,
+              page: validatedPage,
+              limit: validatedLimit,
+              totalPages: 1,
+              hasMore: false,
+            },
+            ...(shouldIncludeProjects ? { availableProjects: [] } : {}),
+          };
+        }
+        andConditions.push({ _id: { $in: matchedIds } });
+      } else if (requestedStage) {
         if (hasRealDb) {
           andConditions.push({ currentStage: { $in: requestedStage.aliases } });
         } else {
@@ -8831,12 +9020,12 @@ export class EnquiryService {
     const trimmedNextDate =
       typeof nextDateStr === "string" ? nextDateStr.trim() : "";
     const trimmedNextTime =
-      (typeof nextTimeStr === "string" && nextTimeStr.trim()) || "10:00 AM";
+      typeof nextTimeStr === "string" ? nextTimeStr.trim() : "";
     const parsedNextDate = trimmedNextDate
       ? new Date(trimmedNextDate)
       : undefined;
     const hasValidNextDate = Boolean(
-      parsedNextDate && !isNaN(parsedNextDate.getTime()),
+      parsedNextDate && !isNaN(parsedNextDate.getTime()) && trimmedNextTime,
     );
 
     const activeTasks = enquiry._id
@@ -9142,36 +9331,83 @@ export class EnquiryService {
     }
 
     const outcome = input.outcome || "CONNECTED";
-    if (outcome === "CALL_BACK_REQUESTED") {
-      if (!input.nextFollowUpDate || !input.nextFollowUpDate.trim()) {
-        return {
-          success: false,
-          statusCode: 400,
-          message:
-            "Next follow-up date is required when outcome is CALL_BACK_REQUESTED",
-        };
-      }
-      if (!input.nextFollowUpTime || !input.nextFollowUpTime.trim()) {
-        return {
-          success: false,
-          statusCode: 400,
-          message:
-            "Next follow-up time is required when outcome is CALL_BACK_REQUESTED",
-        };
-      }
-    }
-
-    // Create/complete FollowUpTask cleanly without leaving duplicate pending records
-    const reqFollowUpDate = new Date(input.followUpDate);
-    const reqFollowUpTime = input.followUpTime.trim();
-    const hasExplicitNextSchedule = Boolean(
-      input.nextFollowUpDate && input.nextFollowUpDate.trim(),
-    );
+    const serverNow = new Date();
+    const isAutoCurrentOutcome = AUTO_CURRENT_TIMESTAMP_OUTCOMES.has(outcome);
+    const isClosureCurrentOutcome = CLOSURE_CURRENT_TIMESTAMP_OUTCOMES.has(outcome);
+    const isDealDoneOutcome = outcome === "DEAL_DONE";
     const effectiveRequestedStatus: TaskStatus = input.status || "COMPLETED";
     const shouldCompleteActive =
       typeof input.markCompleted === "boolean"
         ? input.markCompleted
         : effectiveRequestedStatus === "COMPLETED";
+
+    const hasNextFieldsInCreate =
+      (input.nextFollowUpDate !== undefined && input.nextFollowUpDate !== null) ||
+      (input.nextFollowUpTime !== undefined && input.nextFollowUpTime !== null);
+
+    let validatedScheduleMode: "MANUAL_FUTURE" | "AUTO_CURRENT" | "CLOSURE_CURRENT" | "DEAL_DONE" | null = null;
+    let validatedNextDateKey: string | undefined;
+    let validatedNextTime: string | undefined;
+    let validatedDealCompletionUtc: Date | undefined;
+    let validatedDealCompletionDateKey: string | undefined;
+    let validatedDealCompletionTime: string | undefined;
+
+    if (shouldCompleteActive || isAutoCurrentOutcome || isClosureCurrentOutcome || isDealDoneOutcome || outcome === "CALL_BACK_REQUESTED" || hasNextFieldsInCreate) {
+      const scheduleValidation = validateOutcomeSchedulePolicy({
+        outcome,
+        nextFollowUpDate: input.nextFollowUpDate,
+        nextFollowUpTime: input.nextFollowUpTime,
+        dealCompletionDate: input.dealCompletionDate,
+        dealCompletionTime: input.dealCompletionTime,
+        now: serverNow,
+      });
+      if (!scheduleValidation.ok) {
+        return {
+          success: false,
+          statusCode: scheduleValidation.statusCode,
+          message: scheduleValidation.message,
+        };
+      }
+      validatedScheduleMode = scheduleValidation.mode;
+      validatedNextDateKey = scheduleValidation.nextFollowUpDateKey;
+      validatedNextTime = scheduleValidation.nextFollowUpTime;
+      validatedDealCompletionUtc = scheduleValidation.dealCompletionUtc;
+      validatedDealCompletionDateKey = scheduleValidation.dealCompletionDateKey;
+      validatedDealCompletionTime = scheduleValidation.dealCompletionTime;
+    } else if (["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(effectiveRequestedStatus)) {
+      const pendingScheduleCheck = validateFutureDateTime({
+        rawDate: input.followUpDate,
+        rawTime: input.followUpTime,
+        dateField: "nextFollowUpDate",
+        timeField: "nextFollowUpTime",
+        now: serverNow,
+      });
+      if (!pendingScheduleCheck.ok) {
+        return {
+          success: false,
+          statusCode: pendingScheduleCheck.statusCode,
+          message: pendingScheduleCheck.message,
+        };
+      }
+    }
+
+    const effectiveNextDateStr =
+      validatedScheduleMode === "MANUAL_FUTURE" ? validatedNextDateKey : undefined;
+    const effectiveNextTimeStr =
+      validatedScheduleMode === "MANUAL_FUTURE" ? validatedNextTime : undefined;
+
+    // Create/complete FollowUpTask cleanly without leaving duplicate pending records
+    const reqFollowUpDate =
+      isAutoCurrentOutcome || isClosureCurrentOutcome
+        ? serverNow
+        : new Date(input.followUpDate);
+    const zonedServerNow = getZonedDateTimeParts(serverNow, getBusinessTimezone());
+    const serverTime24 = `${String(zonedServerNow.hour).padStart(2, "0")}:${String(zonedServerNow.minute).padStart(2, "0")}`;
+    const reqFollowUpTime =
+      isAutoCurrentOutcome || isClosureCurrentOutcome
+        ? serverTime24
+        : input.followUpTime.trim();
+    const hasExplicitNextSchedule = Boolean(effectiveNextDateStr && effectiveNextTimeStr);
 
     if (shouldCompleteActive) {
       const stageLockCheck = validateForwardJourneySequenceTransition(
@@ -9193,6 +9429,9 @@ export class EnquiryService {
     if (
       !shouldCompleteActive &&
       !hasExplicitNextSchedule &&
+      !isAutoCurrentOutcome &&
+      !isClosureCurrentOutcome &&
+      !isDealDoneOutcome &&
       ["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(
         effectiveRequestedStatus,
       )
@@ -9220,6 +9459,9 @@ export class EnquiryService {
         })
         .catch(() => {});
       await this.syncEnquiryNextFollowUp(enquiry);
+    } else if (isAutoCurrentOutcome) {
+      // NO_ANSWER / SWITCHED_OFF: record exact current timestamp as activity only; never create an overdue retry task or reminder.
+      await this.syncEnquiryNextFollowUp(enquiry);
     } else {
       const syncResult = await this.applyFollowUpCompletionAndNextSchedule({
         enquiry,
@@ -9229,19 +9471,41 @@ export class EnquiryService {
         notes: trimmedNotes,
         followUpDate: reqFollowUpDate,
         followUpTime: reqFollowUpTime,
-        nextDateStr: input.nextFollowUpDate,
-        nextTimeStr: input.nextFollowUpTime,
+        nextDateStr: effectiveNextDateStr,
+        nextTimeStr: effectiveNextTimeStr,
         taskId: input.taskId,
         markCompleted: shouldCompleteActive,
         requestedStatus: effectiveRequestedStatus,
-        nextTaskNotes: `Scheduled callback from ${input.followUpDate}: ${trimmedNotes}`,
+        nextTaskNotes: `Scheduled callback from ${effectiveNextDateStr || input.followUpDate}: ${trimmedNotes}`,
       });
       followUp = syncResult.completedOrTargetTask;
       futureScheduledTask = syncResult.futureScheduledTask;
     }
 
+    if (isDealDoneOutcome && validatedDealCompletionUtc) {
+      enquiry.dealDone = {
+        ...(enquiry.dealDone || {}),
+        project: enquiry.dealDone?.project || enquiry.projectName || undefined,
+        remarks: enquiry.dealDone?.remarks || trimmedNotes,
+        isConfirmed: true,
+        confirmedAt: validatedDealCompletionUtc,
+        dealCompletionDate: validatedDealCompletionDateKey,
+        dealCompletionTime: validatedDealCompletionTime,
+        submittedAt: serverNow,
+      };
+      enquiry.currentStage = "DEAL_DONE";
+      await this.cancelRemainingActiveTasks(
+        enquiry._id,
+        actor.id,
+        "Lead marked as Deal Done",
+      );
+      enquiry.nextFollowUpDate = undefined;
+      enquiry.nextFollowUpTime = undefined;
+      enquiry.nextFollowUpAt = undefined;
+    }
+
     // Persist latest granular follow-up outcome on the Enquiry document (Stage stays unchanged)
-    const interactionSavedAt = new Date();
+    const interactionSavedAt = serverNow;
     enquiry.lastFollowUpOutcome = outcome;
     enquiry.lastFollowUpAt = interactionSavedAt;
     await this.applyForwardOnlyJourneyProgress(
@@ -9255,8 +9519,8 @@ export class EnquiryService {
 
     // Create EnquiryActivity record for audit trail
     const outcomeLabel =
-      outcome === "CALL_BACK_REQUESTED"
-        ? `Call Back Requested (Next: ${input.nextFollowUpDate} ${input.nextFollowUpTime})`
+      outcome === "CALL_BACK_REQUESTED" && effectiveNextDateStr && effectiveNextTimeStr
+        ? `Call Back Requested (Next: ${effectiveNextDateStr} ${effectiveNextTimeStr})`
         : this.getOutcomeDisplayLabel(outcome);
 
     const activity = new EnquiryActivity({
@@ -9267,38 +9531,40 @@ export class EnquiryService {
       managerId: actorHierarchy.managerId,
       outcome,
       purpose: input.purpose,
-      nextFollowUpDate: input.nextFollowUpDate
-        ? new Date(input.nextFollowUpDate)
+      nextFollowUpDate: effectiveNextDateStr
+        ? new Date(effectiveNextDateStr)
         : undefined,
-      nextFollowUpTime: input.nextFollowUpTime
-        ? input.nextFollowUpTime.trim()
-        : undefined,
-      type: "REMARK_ADDED",
+      nextFollowUpTime: effectiveNextTimeStr || undefined,
+      type: isDealDoneOutcome ? "DEAL_COMPLETED" : "REMARK_ADDED",
       note: `[Follow-up: ${input.purpose} | Outcome: ${outcomeLabel}] ${trimmedNotes}`,
       metadata: {
         followUpId: followUp?._id?.toString(),
         futureTaskId: futureScheduledTask?._id?.toString(),
         purpose: input.purpose,
-        followUpDate: input.followUpDate,
-        followUpTime: input.followUpTime,
+        followUpDate: isAutoCurrentOutcome || isClosureCurrentOutcome ? zonedServerNow.dateKey : input.followUpDate,
+        followUpTime: isAutoCurrentOutcome || isClosureCurrentOutcome ? serverTime24 : input.followUpTime,
         outcome,
         actorRole: actorHierarchy.actorRole,
         managerId: actorHierarchy.managerId?.toString() || null,
-        nextFollowUpDate: input.nextFollowUpDate,
-        nextFollowUpTime: input.nextFollowUpTime,
+        nextFollowUpDate: effectiveNextDateStr,
+        nextFollowUpTime: effectiveNextTimeStr,
+        recordedAt: serverNow.toISOString(),
+        recordedAtIst: formatIstDateTime(serverNow),
+        ...(isDealDoneOutcome && validatedDealCompletionUtc
+          ? {
+              dealCompletionDate: validatedDealCompletionDateKey,
+              dealCompletionTime: validatedDealCompletionTime,
+              dealCompletionAt: validatedDealCompletionUtc.toISOString(),
+              submittedAt: serverNow.toISOString(),
+            }
+          : {}),
       },
     });
 
     await activity.save();
 
-    const nextDate =
-      typeof input.nextFollowUpDate === "string"
-        ? input.nextFollowUpDate.trim()
-        : "";
-    const nextTime =
-      typeof input.nextFollowUpTime === "string"
-        ? input.nextFollowUpTime.trim()
-        : "";
+    const nextDate = effectiveNextDateStr || "";
+    const nextTime = effectiveNextTimeStr || "";
 
     // Dispatch a single centralized follow-up notification path (avoid duplicate alerts when next date/time is scheduled)
     if (nextDate && nextTime) {
@@ -9568,25 +9834,21 @@ export class EnquiryService {
         };
       }
 
-      if (
-        !input.followUpDate ||
-        isNaN(new Date(input.followUpDate).getTime())
-      ) {
+      const rescheduleCheck = validateFutureDateTime({
+        rawDate: input.rescheduledDate || input.followUpDate,
+        rawTime: input.rescheduledTime || input.followUpTime,
+        dateField: "nextFollowUpDate",
+        timeField: "nextFollowUpTime",
+      });
+      if (!rescheduleCheck.ok) {
         return {
           success: false,
-          statusCode: 400,
-          message:
-            "A valid new follow-up date is required when rescheduling a task",
+          statusCode: rescheduleCheck.statusCode,
+          message: rescheduleCheck.message,
         };
       }
-      if (!input.followUpTime || !input.followUpTime.trim()) {
-        return {
-          success: false,
-          statusCode: 400,
-          message:
-            "A valid new follow-up time is required when rescheduling a task",
-        };
-      }
+      input.followUpDate = rescheduleCheck.dateKey;
+      input.followUpTime = rescheduleCheck.time24;
     }
 
     if (input.notes) {
@@ -15986,24 +16248,35 @@ export class EnquiryService {
         };
       }
 
-      if (outcome === "CALL_BACK_REQUESTED") {
-        if (!input.nextFollowUpDate || !input.nextFollowUpDate.trim()) {
-          return {
-            success: false,
-            statusCode: 400,
-            message:
-              "Next follow-up date is required when outcome is Call Back Requested",
-          };
-        }
-        if (!input.nextFollowUpTime || !input.nextFollowUpTime.trim()) {
-          return {
-            success: false,
-            statusCode: 400,
-            message:
-              "Next follow-up time is required when outcome is Call Back Requested",
-          };
-        }
+      const stepServerNow = new Date();
+      const stepScheduleCheck = validateOutcomeSchedulePolicy({
+        outcome,
+        nextFollowUpDate: input.nextFollowUpDate,
+        nextFollowUpTime: input.nextFollowUpTime,
+        dealCompletionDate: input.dealCompletionDate,
+        dealCompletionTime: input.dealCompletionTime,
+        now: stepServerNow,
+      });
+      if (!stepScheduleCheck.ok) {
+        return {
+          success: false,
+          statusCode: stepScheduleCheck.statusCode,
+          message: stepScheduleCheck.message,
+        };
       }
+      const isStepAutoCurrent =
+        stepScheduleCheck.mode === "AUTO_CURRENT" ||
+        stepScheduleCheck.mode === "CLOSURE_CURRENT";
+      const stepEffectiveNextDate =
+        stepScheduleCheck.mode === "MANUAL_FUTURE"
+          ? stepScheduleCheck.nextFollowUpDateKey
+          : undefined;
+      const stepEffectiveNextTime =
+        stepScheduleCheck.mode === "MANUAL_FUTURE"
+          ? stepScheduleCheck.nextFollowUpTime
+          : undefined;
+      input.nextFollowUpDate = stepEffectiveNextDate;
+      input.nextFollowUpTime = stepEffectiveNextTime;
 
       // Update enquiry requirement details if provided
       if (input.enquiryUpdate) {
@@ -16098,44 +16371,86 @@ export class EnquiryService {
       }
 
       // Complete/update FollowUpTask cleanly without creating duplicates or altering stage
-      const stepFollowUpDate = input.followUpDate
-        ? new Date(input.followUpDate)
-        : new Date();
-      const stepFollowUpTime = input.followUpTime
-        ? input.followUpTime.trim()
-        : "10:00";
+      const stepZonedNow = getZonedDateTimeParts(stepServerNow, getBusinessTimezone());
+      const stepServerTime24 = `${String(stepZonedNow.hour).padStart(2, "0")}:${String(stepZonedNow.minute).padStart(2, "0")}`;
+      const stepFollowUpDate = isStepAutoCurrent
+        ? stepServerNow
+        : input.followUpDate
+          ? new Date(input.followUpDate)
+          : stepServerNow;
+      const stepFollowUpTime = isStepAutoCurrent
+        ? stepServerTime24
+        : input.followUpTime
+          ? input.followUpTime.trim()
+          : stepServerTime24;
       const shouldCompleteFollowUp =
         typeof input.markCompleted === "boolean"
           ? input.markCompleted
           : !(outcome === "NO_ANSWER" || outcome === "SWITCHED_OFF");
 
-      const syncStepRes = await this.applyFollowUpCompletionAndNextSchedule({
-        enquiry,
-        actor,
-        purpose,
-        outcome,
-        notes,
-        followUpDate: stepFollowUpDate,
-        followUpTime: stepFollowUpTime,
-        nextDateStr: input.nextFollowUpDate,
-        nextTimeStr: input.nextFollowUpTime,
-        taskId: input.taskId,
-        markCompleted: shouldCompleteFollowUp,
-        nextTaskNotes: `Scheduled callback: ${notes}`,
-      });
-      createdFollowUp = syncStepRes.completedOrTargetTask;
+      if (stepScheduleCheck.mode === "AUTO_CURRENT") {
+        await this.syncEnquiryNextFollowUp(enquiry);
+      } else {
+        const syncStepRes = await this.applyFollowUpCompletionAndNextSchedule({
+          enquiry,
+          actor,
+          purpose,
+          outcome,
+          notes,
+          followUpDate: stepFollowUpDate,
+          followUpTime: stepFollowUpTime,
+          nextDateStr: stepEffectiveNextDate,
+          nextTimeStr: stepEffectiveNextTime,
+          taskId: input.taskId,
+          markCompleted: shouldCompleteFollowUp,
+          nextTaskNotes: `Scheduled callback: ${notes}`,
+        });
+        createdFollowUp = syncStepRes.completedOrTargetTask;
+      }
+
+      if (stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc) {
+        enquiry.dealDone = {
+          ...(enquiry.dealDone || {}),
+          project: enquiry.dealDone?.project || enquiry.projectName || undefined,
+          remarks: enquiry.dealDone?.remarks || notes,
+          isConfirmed: true,
+          confirmedAt: stepScheduleCheck.dealCompletionUtc,
+          dealCompletionDate: stepScheduleCheck.dealCompletionDateKey,
+          dealCompletionTime: stepScheduleCheck.dealCompletionTime,
+          submittedAt: stepServerNow,
+        };
+        enquiry.currentStage = "DEAL_DONE";
+        await this.cancelRemainingActiveTasks(
+          enquiry._id,
+          actor.id,
+          "Lead marked as Deal Done",
+        );
+        enquiry.nextFollowUpDate = undefined;
+        enquiry.nextFollowUpTime = undefined;
+        enquiry.nextFollowUpAt = undefined;
+      }
 
       // Persist latest granular follow-up outcome on the Enquiry document for Admin/Manager/Sales visibility
       enquiry.lastFollowUpOutcome = outcome;
-      enquiry.lastFollowUpAt = new Date();
+      enquiry.lastFollowUpAt = stepServerNow;
 
-      activityType = "REMARK_ADDED";
+      activityType = stepScheduleCheck.mode === "DEAL_DONE" ? "DEAL_COMPLETED" : "REMARK_ADDED";
       activityNote = `[Follow-up: ${purpose} | ${outcome}] ${notes}`;
       activityMeta = {
         step: "FOLLOW_UP",
         purpose,
         outcome,
         followUpId: createdFollowUp?._id?.toString(),
+        recordedAt: stepServerNow.toISOString(),
+        recordedAtIst: formatIstDateTime(stepServerNow),
+        ...(stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc
+          ? {
+              dealCompletionDate: stepScheduleCheck.dealCompletionDateKey,
+              dealCompletionTime: stepScheduleCheck.dealCompletionTime,
+              dealCompletionAt: stepScheduleCheck.dealCompletionUtc.toISOString(),
+              submittedAt: stepServerNow.toISOString(),
+            }
+          : {}),
       };
 
       if (
@@ -16367,6 +16682,23 @@ export class EnquiryService {
           };
         }
 
+        const isCompleted = Boolean(input.isCompleted);
+        if (!isCompleted) {
+          const meetingFutureCheck = validateFutureDateTime({
+            rawDate: date,
+            rawTime: time,
+            dateField: "meetingDate",
+            timeField: "meetingTime",
+          });
+          if (!meetingFutureCheck.ok) {
+            return {
+              success: false,
+              statusCode: meetingFutureCheck.statusCode,
+              message: meetingFutureCheck.message,
+            };
+          }
+        }
+
         let managerObjId: Types.ObjectId | null = null;
         let managerNameStr = "";
         if (
@@ -16393,7 +16725,6 @@ export class EnquiryService {
           }
         }
 
-        const isCompleted = Boolean(input.isCompleted);
         const incomingMeetingResult =
           typeof input.meetingResult === "string"
             ? input.meetingResult.trim()
@@ -16804,6 +17135,23 @@ export class EnquiryService {
           };
         }
 
+        const isCompleted = Boolean(input.isCompleted);
+        if (!isCompleted) {
+          const siteVisitFutureCheck = validateFutureDateTime({
+            rawDate: date,
+            rawTime: time,
+            dateField: "siteVisitDate",
+            timeField: "siteVisitTime",
+          });
+          if (!siteVisitFutureCheck.ok) {
+            return {
+              success: false,
+              statusCode: siteVisitFutureCheck.statusCode,
+              message: siteVisitFutureCheck.message,
+            };
+          }
+        }
+
         let managerObjId: Types.ObjectId | null = null;
         let managerNameStr = "";
         if (
@@ -16830,7 +17178,6 @@ export class EnquiryService {
           }
         }
 
-        const isCompleted = Boolean(input.isCompleted);
         const incomingVisitOutcome =
           typeof input.visitOutcome === "string"
             ? input.visitOutcome.trim()
@@ -17075,6 +17422,20 @@ export class EnquiryService {
         };
       }
 
+      const dealServerNow = new Date();
+      const dealCompletionCheck = validateDealCompletionDateTime({
+        rawDate: input.dealCompletionDate,
+        rawTime: input.dealCompletionTime,
+        now: dealServerNow,
+      });
+      if (!dealCompletionCheck.ok) {
+        return {
+          success: false,
+          statusCode: dealCompletionCheck.statusCode,
+          message: dealCompletionCheck.message,
+        };
+      }
+
       enquiry.dealDone = {
         project,
         propertyType,
@@ -17082,19 +17443,36 @@ export class EnquiryService {
         size,
         remarks: remarks || undefined,
         isConfirmed: true,
-        confirmedAt: new Date(),
+        confirmedAt: dealCompletionCheck.utcDate,
+        dealCompletionDate: dealCompletionCheck.dateKey,
+        dealCompletionTime: dealCompletionCheck.time24,
+        submittedAt: dealServerNow,
       };
 
       enquiry.currentStage = "DEAL_DONE";
+      await this.cancelRemainingActiveTasks(
+        enquiry._id,
+        actor.id,
+        "Lead marked as Deal Done",
+      );
+      enquiry.nextFollowUpDate = undefined;
+      enquiry.nextFollowUpTime = undefined;
+      enquiry.nextFollowUpAt = undefined;
 
       activityType = "DEAL_COMPLETED";
-      activityNote = `[Deal Done] Finalized for ${project} (${propertyType}, ${size}) at $${price.toLocaleString()}. ${remarks}`;
+      activityNote = `[Deal Done] Finalized for ${project} (${propertyType}, ${size}) at ₹${price.toLocaleString()}. ${remarks}`;
       activityMeta = {
         step: "DEAL_DONE",
         project,
         propertyType,
         price,
         size,
+        dealCompletionDate: dealCompletionCheck.dateKey,
+        dealCompletionTime: dealCompletionCheck.time24,
+        dealCompletionAt: dealCompletionCheck.utcDate.toISOString(),
+        submittedAt: dealServerNow.toISOString(),
+        recordedAt: dealServerNow.toISOString(),
+        recordedAtIst: formatIstDateTime(dealServerNow),
       };
     } else {
       return {
@@ -24597,35 +24975,62 @@ export class EnquiryService {
         }
       }
 
-      const nextDate =
+      const serverNow = new Date();
+      const rawNextDateCandidate =
         (hasMeetingScheduleInput
-          ? input.meetingDetails!.meetingDate.trim()
-          : "") ||
+          ? input.meetingDetails!.meetingDate
+          : undefined) ??
         (hasSiteVisitScheduleInput
-          ? input.siteVisitDetails!.visitDate.trim()
-          : "") ||
-        (!isTerminalOutcome && input.nextFollowUpDate
-          ? input.nextFollowUpDate.trim()
-          : "");
-      const nextTime =
+          ? input.siteVisitDetails!.visitDate
+          : undefined) ??
+        input.nextFollowUpDate;
+      const rawNextTimeCandidate =
         (hasMeetingScheduleInput
-          ? input.meetingDetails!.meetingTime.trim()
-          : "") ||
+          ? input.meetingDetails!.meetingTime
+          : undefined) ??
         (hasSiteVisitScheduleInput
-          ? input.siteVisitDetails!.visitTime.trim()
-          : "") ||
-        (!isTerminalOutcome && input.nextFollowUpTime
-          ? input.nextFollowUpTime.trim()
-          : "");
+          ? input.siteVisitDetails!.visitTime
+          : undefined) ??
+        input.nextFollowUpTime;
 
-      if (outcome === "CALL_BACK_REQUESTED" && (!nextDate || !nextTime)) {
+      const scheduleValidation = validateOutcomeSchedulePolicy({
+        outcome,
+        nextFollowUpDate: rawNextDateCandidate,
+        nextFollowUpTime: rawNextTimeCandidate,
+        dealCompletionDate:
+          input.dealDoneDetails?.dealCompletionDate ?? input.dealCompletionDate,
+        dealCompletionTime:
+          input.dealDoneDetails?.dealCompletionTime ?? input.dealCompletionTime,
+        dateFieldOverride: hasMeetingScheduleInput
+          ? "meetingDate"
+          : hasSiteVisitScheduleInput
+            ? "siteVisitDate"
+            : "nextFollowUpDate",
+        timeFieldOverride: hasMeetingScheduleInput
+          ? "meetingTime"
+          : hasSiteVisitScheduleInput
+            ? "siteVisitTime"
+            : "nextFollowUpTime",
+        now: serverNow,
+      });
+      if (!scheduleValidation.ok) {
         return {
           success: false,
-          statusCode: 400,
-          message:
-            "Next follow-up date and time are required when outcome is Call Back Requested",
+          statusCode: scheduleValidation.statusCode,
+          message: scheduleValidation.message,
         };
       }
+
+      const isAutoCurrentOutcome =
+        scheduleValidation.mode === "AUTO_CURRENT";
+      const nextDate =
+        scheduleValidation.mode === "MANUAL_FUTURE"
+          ? scheduleValidation.nextFollowUpDateKey || ""
+          : "";
+      const nextTime =
+        scheduleValidation.mode === "MANUAL_FUTURE"
+          ? scheduleValidation.nextFollowUpTime || ""
+          : "";
 
       const validateNonNegPrice = (
         val: unknown,
@@ -24732,7 +25137,7 @@ export class EnquiryService {
           ? Math.round(input.callDurationSeconds)
           : undefined;
 
-      const now = new Date();
+      const now = serverNow;
       const zonedNow = getZonedDateTimeParts(now, getBusinessTimezone());
       const timeStr = `${String(zonedNow.hour).padStart(2, "0")}:${String(zonedNow.minute).padStart(2, "0")}`;
       const shouldMarkCompleted =
@@ -24743,8 +25148,16 @@ export class EnquiryService {
       const hasDedicatedMilestoneSchedule =
         hasMeetingScheduleInput || hasSiteVisitScheduleInput;
 
-      let { completedOrTargetTask: completedTask, futureScheduledTask } =
-        await this.applyFollowUpCompletionAndNextSchedule({
+      let completedTask: any = null;
+      let futureScheduledTask: any = null;
+      if (isAutoCurrentOutcome) {
+        // NO_ANSWER / SWITCHED_OFF: record exact server current timestamp (IST) as activity timestamp only.
+        // Do NOT create a retry task, overdue reminder, or alter existing schedule/status.
+        if (typeof this.syncEnquiryNextFollowUp === "function") {
+          await this.syncEnquiryNextFollowUp(enquiry);
+        }
+      } else {
+        const syncRes = await this.applyFollowUpCompletionAndNextSchedule({
           enquiry,
           actor,
           purpose,
@@ -24763,6 +25176,9 @@ export class EnquiryService {
           createCompletedRecordIfNoActive: !hasDedicatedMilestoneSchedule,
           nextTaskNotes: `Scheduled callback: ${effectiveNote}`,
         });
+        completedTask = syncRes.completedOrTargetTask;
+        futureScheduledTask = syncRes.futureScheduledTask;
+      }
 
       const completedInteractionTask =
         completedTask && completedTask.status === "COMPLETED"
@@ -25009,7 +25425,10 @@ export class EnquiryService {
             size: dd?.size?.trim() || undefined,
             remarks: dd?.remarks?.trim() || effectiveNote,
             isConfirmed: true,
-            confirmedAt: now,
+            confirmedAt: scheduleValidation.dealCompletionUtc || now,
+            dealCompletionDate: scheduleValidation.dealCompletionDateKey,
+            dealCompletionTime: scheduleValidation.dealCompletionTime,
+            submittedAt: now,
           };
           enquiry.currentStage = "DEAL_DONE";
         }
@@ -25070,6 +25489,16 @@ export class EnquiryService {
           interactionCompleted: shouldMarkCompleted,
           nextFollowUpDate: nextDate || undefined,
           nextFollowUpTime: nextTime || undefined,
+          recordedAt: now.toISOString(),
+          recordedAtIst: formatIstDateTime(now),
+          ...(outcome === "DEAL_DONE" && scheduleValidation.dealCompletionUtc
+            ? {
+                dealCompletionDate: scheduleValidation.dealCompletionDateKey,
+                dealCompletionTime: scheduleValidation.dealCompletionTime,
+                dealCompletionAt: scheduleValidation.dealCompletionUtc.toISOString(),
+                submittedAt: now.toISOString(),
+              }
+            : {}),
           negotiation:
             outcome === "NEGOTIATION" ? enquiry.negotiation : undefined,
           closureType: closureSpec?.closureType,

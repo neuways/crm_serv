@@ -106,6 +106,9 @@ export interface IDealDone {
   remarks?: string;
   isConfirmed: boolean;
   confirmedAt?: Date;
+  dealCompletionDate?: string;
+  dealCompletionTime?: string;
+  submittedAt?: Date;
 }
 
 export type JourneyMilestoneKey =
@@ -686,6 +689,9 @@ const enquirySchema = new Schema<IEnquiry>(
       remarks: { type: String, trim: true },
       isConfirmed: { type: Boolean, default: false },
       confirmedAt: { type: Date },
+      dealCompletionDate: { type: String, trim: true },
+      dealCompletionTime: { type: String, trim: true },
+      submittedAt: { type: Date },
     },
     negotiation: {
       quotedPrice: { type: Number, min: 0 },
