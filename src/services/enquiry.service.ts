@@ -1,4 +1,266 @@
 import mongoose, { Types } from "mongoose";
+
+const AUTOMATION_PROVIDER_SOURCE_REGEX = /^(serpapi|outscraper|apify)$/i;
+
+export const AUTOMATION_ORIGIN_OR_CLAUSES: Array<Record<string, any>> = [
+  { leadOrigin: "AUTOMATION" },
+  { "automationMetadata.provider": { $type: "string", $ne: "" } },
+  { "automationMetadata.prospectId": { $type: "string", $ne: "" } },
+  { "automationMetadata.automationProspectId": { $type: "string", $ne: "" } },
+  { source: AUTOMATION_PROVIDER_SOURCE_REGEX },
+  { unassignedReason: /^lead automation/i },
+];
+
+export function isAutomationEnquiryDoc(doc: any): boolean {
+  if (!doc || typeof doc !== "object") return false;
+  if (doc.leadOrigin === "AUTOMATION") return true;
+  if (doc.leadOrigin === "MANUAL") {
+    // Explicit MANUAL overrides only if no structured automation linkage exists
+    const hasMeta =
+      Boolean(doc.automationMetadata?.provider) ||
+      Boolean(doc.automationMetadata?.prospectId) ||
+      Boolean(doc.automationMetadata?.automationProspectId);
+    if (!hasMeta) return false;
+  }
+  if (
+    (typeof doc.automationMetadata?.provider === "string" &&
+      doc.automationMetadata.provider.trim()) ||
+    (typeof doc.automationMetadata?.prospectId === "string" &&
+      doc.automationMetadata.prospectId.trim()) ||
+    (typeof doc.automationMetadata?.automationProspectId === "string" &&
+      doc.automationMetadata.automationProspectId.trim())
+  ) {
+    return true;
+  }
+  if (
+    typeof doc.source === "string" &&
+    AUTOMATION_PROVIDER_SOURCE_REGEX.test(doc.source.trim())
+  ) {
+    return true;
+  }
+  if (
+    typeof doc.unassignedReason === "string" &&
+    /^lead automation/i.test(doc.unassignedReason.trim())
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function sanitizeAutomationMetadataForRole(
+  meta: any,
+  role?: string,
+): Record<string, any> | undefined {
+  if (!meta || typeof meta !== "object") return undefined;
+  const copy: Record<string, any> = { ...meta };
+  if (role !== "ADMIN") {
+    delete copy.runId;
+    delete copy.automationRunId;
+    delete copy.prospectId;
+    delete copy.automationProspectId;
+    delete copy.dataId;
+    delete copy.cid;
+    delete copy.searchKeyword;
+    delete copy.searchLocation;
+    delete copy.requestedLocation;
+  }
+  return copy;
+}
+
+async function hydrateAutomationMetadataBatch(
+  docs: any[],
+  role?: string,
+): Promise<void> {
+  if (!Array.isArray(docs) || docs.length === 0) return;
+  const autoDocs = docs.filter(isAutomationEnquiryDoc);
+  if (autoDocs.length === 0) {
+    for (const d of docs) {
+      if (!d.leadOrigin) d.leadOrigin = "MANUAL";
+    }
+    return;
+  }
+
+  // Read-only enrichment from linked lead_automation_prospects when metadata is missing fields
+  const canQueryDb =
+    mongoose.connection.readyState === 1 &&
+    Boolean((mongoose.connection as any).db) &&
+    typeof (mongoose.connection as any).db.collection === "function";
+
+  const needsLookup = autoDocs.filter((d) => {
+    const m = d.automationMetadata;
+    return (
+      !m ||
+      !m.provider ||
+      !m.searchEngine ||
+      !m.fetchedAt ||
+      !m.importedAt ||
+      !m.businessCategory ||
+      !m.businessLocality
+    );
+  });
+
+  const prospectById = new Map<string, any>();
+  const prospectByCrmId = new Map<string, any>();
+  if (canQueryDb && needsLookup.length > 0) {
+    try {
+      const prospectObjIds: Types.ObjectId[] = [];
+      const crmObjIds: Types.ObjectId[] = [];
+      for (const d of needsLookup) {
+        const pid =
+          d.automationMetadata?.prospectId ||
+          d.automationMetadata?.automationProspectId;
+        if (pid && Types.ObjectId.isValid(String(pid))) {
+          prospectObjIds.push(new Types.ObjectId(String(pid)));
+        }
+        const eid = d._id?.toString?.() || d.id;
+        if (eid && Types.ObjectId.isValid(String(eid))) {
+          crmObjIds.push(new Types.ObjectId(String(eid)));
+        }
+      }
+      const orClauses: any[] = [];
+      if (prospectObjIds.length > 0) {
+        orClauses.push({ _id: { $in: prospectObjIds } });
+      }
+      if (crmObjIds.length > 0) {
+        orClauses.push({ crmLeadId: { $in: crmObjIds } });
+      }
+      if (orClauses.length > 0) {
+        const prospects = await (mongoose.connection as any).db
+          .collection("lead_automation_prospects")
+          .find({ $or: orClauses })
+          .toArray();
+        for (const p of prospects || []) {
+          if (p._id) prospectById.set(String(p._id), p);
+          if (p.crmLeadId) prospectByCrmId.set(String(p.crmLeadId), p);
+        }
+      }
+    } catch {
+      // Non-fatal read-only enrichment failure
+    }
+  }
+
+  for (const d of docs) {
+    if (!isAutomationEnquiryDoc(d)) {
+      if (!d.leadOrigin) d.leadOrigin = "MANUAL";
+      continue;
+    }
+    d.leadOrigin = "AUTOMATION";
+    const meta = { ...(d.automationMetadata || {}) };
+    const pid = String(meta.prospectId || meta.automationProspectId || "");
+    const eid = String(d._id?.toString?.() || d.id || "");
+    const linked =
+      (pid ? prospectById.get(pid) : undefined) ||
+      (eid ? prospectByCrmId.get(eid) : undefined);
+
+    if (linked) {
+      if (!meta.provider && linked.provider) meta.provider = linked.provider;
+      if (!meta.searchEngine && linked.searchEngineLabel) {
+        meta.searchEngine = linked.searchEngineLabel;
+      }
+      if (!meta.prospectId && linked._id) meta.prospectId = String(linked._id);
+      if (!meta.automationProspectId && linked._id) {
+        meta.automationProspectId = String(linked._id);
+      }
+      if (!meta.runId && linked.runId) meta.runId = linked.runId;
+      if (!meta.automationRunId && linked.runId) {
+        meta.automationRunId = linked.runId;
+      }
+      if (!meta.businessName && linked.businessName) {
+        meta.businessName = linked.businessName;
+      }
+      if (!meta.businessCategory && linked.businessCategory) {
+        meta.businessCategory = linked.businessCategory;
+      }
+      if (!meta.businessAddress && linked.businessAddress) {
+        meta.businessAddress = linked.businessAddress;
+      }
+      if (!meta.city && linked.city) meta.city = linked.city;
+      if (!meta.state && linked.state) meta.state = linked.state;
+      if (!meta.website && linked.website) meta.website = linked.website;
+      if (!meta.googleMapsUrl && linked.googleMapsUrl) {
+        meta.googleMapsUrl = linked.googleMapsUrl;
+      }
+      if (!meta.originalSourceUrl && linked.originalSourceUrl) {
+        meta.originalSourceUrl = linked.originalSourceUrl;
+      }
+      if (!meta.placeId && linked.placeId) meta.placeId = linked.placeId;
+      if (!meta.googlePlaceId && linked.placeId) {
+        meta.googlePlaceId = linked.placeId;
+      }
+      if (!meta.externalRecordId) {
+        const ext = linked.placeId || linked.dataId || linked.cid;
+        if (ext) meta.externalRecordId = ext;
+      }
+      if (meta.rating === undefined && typeof linked.rating === "number") {
+        meta.rating = linked.rating;
+      }
+      if (
+        meta.reviewCount === undefined &&
+        typeof linked.reviewCount === "number"
+      ) {
+        meta.reviewCount = linked.reviewCount;
+      }
+      if (!meta.searchKeyword && linked.searchKeyword) {
+        meta.searchKeyword = linked.searchKeyword;
+      }
+      if (!meta.searchLocation && linked.searchLocation) {
+        meta.searchLocation = linked.searchLocation;
+      }
+      if (!meta.requestedLocation && linked.searchLocation) {
+        meta.requestedLocation = linked.searchLocation;
+      }
+      if (!meta.email && linked.email) meta.email = linked.email;
+      // Preserve actual provider fetchedAt strictly (never substitute importedAt or createdAt)
+      if (!meta.fetchedAt && linked.fetchedAt) meta.fetchedAt = linked.fetchedAt;
+      if (!meta.importedAt && linked.importedAt) {
+        meta.importedAt = linked.importedAt;
+      }
+      if (!meta.verificationStatus && linked.verificationStatus) {
+        meta.verificationStatus = linked.verificationStatus;
+      }
+      if (!meta.leadType && linked.leadType) meta.leadType = linked.leadType;
+      if (!meta.prospectType && linked.leadType) {
+        meta.prospectType = linked.leadType;
+      }
+    }
+
+    if (!meta.businessLocality) {
+      const rawLoc = String(
+        meta.requestedLocation || meta.searchLocation || "",
+      ).trim();
+      const rawCity = String(meta.city || "").trim();
+      if (rawLoc && rawLoc.includes(",")) {
+        meta.businessLocality = rawLoc.split(",")[0].trim();
+      } else if (
+        rawLoc &&
+        rawCity &&
+        rawLoc.toLowerCase() !== rawCity.toLowerCase()
+      ) {
+        meta.businessLocality = rawLoc;
+      }
+    }
+    if (!meta.automationProspectId && meta.prospectId) {
+      meta.automationProspectId = meta.prospectId;
+    }
+    if (!meta.automationRunId && meta.runId) {
+      meta.automationRunId = meta.runId;
+    }
+    if (!meta.googlePlaceId && meta.placeId) {
+      meta.googlePlaceId = meta.placeId;
+    }
+    if (!meta.requestedLocation && meta.searchLocation) {
+      meta.requestedLocation = meta.searchLocation;
+    }
+    if (!meta.prospectType && meta.leadType) {
+      meta.prospectType = meta.leadType;
+    }
+    if (!meta.businessName && d.name) {
+      meta.businessName = d.name;
+    }
+
+    d.automationMetadata = sanitizeAutomationMetadataForRole(meta, role);
+  }
+}
 import {
   Enquiry,
   IEnquiry,
@@ -37,6 +299,7 @@ import {
   extractNormalized10DigitPhone,
 } from "../models/user.model.js";
 import { PropertyMapping } from "../models/property-mapping.model.js";
+import { leadDistributionService } from "../modules/lead-automation/services/lead-distribution.service.js";
 import { normalizeMobile, normalizeEmail, isValidMobile } from "../utils/normalization.js";
 import { scanSensitiveContent } from "../utils/sensitive-content.js";
 import {
@@ -60,6 +323,8 @@ import {
   loadEmployeeDirectoryMap,
   recordAssignmentHistoryIdempotent,
   resolveAssignmentAttribution,
+  resolveSubordinateTree,
+  resolveSupervisorChainForUser,
 } from "./hierarchy-auth.service.js";
 import { computeLeadQualification } from "../utils/qualification-scoring.js";
 import {
@@ -1528,6 +1793,161 @@ export class EnquiryService {
       mongoose.connection.readyState === 1 &&
       Boolean((mongoose.connection as any).db)
     );
+  }
+
+  /**
+   * Returns role-scoped hierarchy filter options directly from the employee directory
+   * (never derived from paginated leads), including active employees with zero leads.
+   * - ADMIN: All Managers, All Team Leaders, All Sales Agents (with reporting links)
+   * - MANAGER: Fixed self root; reporting Team Leaders + direct & nested Sales Agents
+   * - TEAM_LEADER: Fixed self root; directly reporting Sales Agents only
+   */
+  async getHierarchyFilterOptions(actor: AuthUser): Promise<{
+    rootRole: "ADMIN" | "MANAGER" | "TEAM_LEADER";
+    rootId: string;
+    managers: Array<{ id: string; name: string; role: "MANAGER" }>;
+    teamLeaders: Array<{
+      id: string;
+      name: string;
+      role: "TEAM_LEADER";
+      managerId: string | null;
+    }>;
+    salesAgents: Array<{
+      id: string;
+      name: string;
+      role: "SALES";
+      managerId: string | null;
+      teamLeaderId: string | null;
+      topManagerId: string | null;
+    }>;
+  }> {
+    const byId = await loadEmployeeDirectoryMap();
+    const actorId = (actor.id || (actor as any)._id || "").toString().trim();
+    const byName = (a: { name: string }, b: { name: string }) =>
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+
+    if (actor.role === "ADMIN") {
+      const managers: Array<{ id: string; name: string; role: "MANAGER" }> = [];
+      const teamLeaders: Array<{
+        id: string;
+        name: string;
+        role: "TEAM_LEADER";
+        managerId: string | null;
+      }> = [];
+      const salesAgents: Array<{
+        id: string;
+        name: string;
+        role: "SALES";
+        managerId: string | null;
+        teamLeaderId: string | null;
+        topManagerId: string | null;
+      }> = [];
+
+      for (const u of byId.values()) {
+        if (!u.isActive) continue;
+        if (u.role === "MANAGER") {
+          managers.push({ id: u.id, name: u.name, role: "MANAGER" });
+        } else if (u.role === "TEAM_LEADER") {
+          teamLeaders.push({
+            id: u.id,
+            name: u.name,
+            role: "TEAM_LEADER",
+            managerId: u.managerId,
+          });
+        } else if (u.role === "SALES") {
+          const chain = resolveSupervisorChainForUser(u.id, byId);
+          salesAgents.push({
+            id: u.id,
+            name: u.name,
+            role: "SALES",
+            managerId: u.managerId,
+            teamLeaderId: chain.teamLeader?.id || null,
+            topManagerId: chain.manager?.id || null,
+          });
+        }
+      }
+
+      managers.sort(byName);
+      teamLeaders.sort(byName);
+      salesAgents.sort(byName);
+
+      return {
+        rootRole: "ADMIN",
+        rootId: actorId,
+        managers,
+        teamLeaders,
+        salesAgents,
+      };
+    }
+
+    if (actor.role === "MANAGER") {
+      const tree = resolveSubordinateTree(actorId, "MANAGER", byId, {
+        includeInactive: false,
+      });
+      const teamLeaders = tree.teamLeaderIds
+        .map((id) => byId.get(id))
+        .filter((u): u is NonNullable<typeof u> => Boolean(u))
+        .map((u) => ({
+          id: u.id,
+          name: u.name,
+          role: "TEAM_LEADER" as const,
+          managerId: u.managerId,
+        }))
+        .sort(byName);
+
+      const salesIdSet = new Set<string>([
+        ...tree.directSalesIds,
+        ...tree.nestedSalesIds,
+      ]);
+      const salesAgents = Array.from(salesIdSet)
+        .map((id) => byId.get(id))
+        .filter((u): u is NonNullable<typeof u> => Boolean(u))
+        .map((u) => {
+          const chain = resolveSupervisorChainForUser(u.id, byId);
+          return {
+            id: u.id,
+            name: u.name,
+            role: "SALES" as const,
+            managerId: u.managerId,
+            teamLeaderId: chain.teamLeader?.id || null,
+            topManagerId: actorId,
+          };
+        })
+        .sort(byName);
+
+      return {
+        rootRole: "MANAGER",
+        rootId: actorId,
+        managers: [],
+        teamLeaders,
+        salesAgents,
+      };
+    }
+
+    // TEAM_LEADER: fixed root, directly reporting active Sales Agents only
+    const tree = resolveSubordinateTree(actorId, "TEAM_LEADER", byId, {
+      includeInactive: false,
+    });
+    const salesAgents = tree.directSalesIds
+      .map((id) => byId.get(id))
+      .filter((u): u is NonNullable<typeof u> => Boolean(u))
+      .map((u) => ({
+        id: u.id,
+        name: u.name,
+        role: "SALES" as const,
+        managerId: u.managerId,
+        teamLeaderId: actorId,
+        topManagerId: null,
+      }))
+      .sort(byName);
+
+    return {
+      rootRole: "TEAM_LEADER",
+      rootId: actorId,
+      managers: [],
+      teamLeaders: [],
+      salesAgents,
+    };
   }
 
   /**
@@ -3410,6 +3830,195 @@ export class EnquiryService {
   }
 
   /**
+   * Trusted internal creation path for automated business lead imports (e.g. SerpApi).
+   * NOT exposed through public HTTP enquiry routes or createEnquirySchema.
+   * Guarantees:
+   * - Runs existing mobile normalization, employee collision, DNC, and duplicate checks.
+   * - Strictly routes new leads into the Unassigned Leads queue (assignedTo: null, isAssignmentLocked: false).
+   * - Disables property round-robin, general round-robin, self-assignment, initial follow-up tasks,
+   *   DuplicateRecord flooding, and unintended assignment notifications.
+   * - Does NOT populate preferredLocation, projectName, budget, requirement, or remark.
+   */
+  async createAutomationUnassignedEnquiry(input: {
+    businessName: string;
+    mobile: string;
+    source: string;
+    automationMetadata: {
+      provider: string;
+      searchEngine: string;
+      externalRecordId?: string;
+      automationProspectId?: string;
+      automationRunId?: string;
+      businessName?: string;
+      businessLocality?: string;
+      requestedLocation?: string;
+      googlePlaceId?: string;
+      importedAt?: Date;
+      prospectType?: string;
+      email?: string;
+      leadType?: string;
+      sourceSubtype?: string;
+      propertyType?: string;
+      requirementType?: string;
+      originalSourceUrl?: string;
+      sourceDomain?: string;
+      evidenceExcerpt?: string;
+      publishedDate?: string;
+      verificationStatus?: string;
+      placeId?: string;
+      dataId?: string;
+      cid?: string;
+      businessCategory?: string;
+      businessAddress?: string;
+      city?: string;
+      state?: string;
+      website?: string;
+      googleMapsUrl?: string;
+      rating?: number;
+      reviewCount?: number;
+      searchKeyword?: string;
+      searchLocation?: string;
+      originalPhone?: string;
+      fetchedAt?: Date;
+      runId?: string;
+      prospectId?: string;
+    };
+  }): Promise<CreateEnquiryResult> {
+    if (
+      !input.businessName ||
+      typeof input.businessName !== "string" ||
+      input.businessName.trim().length === 0
+    ) {
+      throw new Error("Business name is required for automation lead import");
+    }
+    if (
+      !input.mobile ||
+      typeof input.mobile !== "string" ||
+      input.mobile.trim().length === 0
+    ) {
+      throw new Error("Mobile number is required for automation lead import");
+    }
+
+    const normalizedMobile = normalizeMobile(input.mobile);
+
+    // 1. Re-check DNC strictly before creating any enquiry
+    const isDncRestricted = await this.isMobileDncRestricted(normalizedMobile);
+    if (isDncRestricted) {
+      return {
+        success: false,
+        statusCode: 409,
+        isDuplicate: true,
+        responseCode: "DNC_RESTRICTED",
+        duplicateType: "MOBILE_MATCH",
+        isDncRestricted: true,
+        message: "DO NOT CONTACT: Number is DNC-restricted and cannot be imported.",
+        matches: {},
+        matchedEnquiries: [],
+        isRedFlag: true,
+        hasActiveLead: false,
+      };
+    }
+
+    // 2. Re-check existing enquiries (ACTIVE + CLOSED) and CRM employee mobiles
+    const allDuplicateMatches = await this.findDuplicates(
+      normalizedMobile,
+      undefined,
+    );
+    const employeeMatches = allDuplicateMatches.filter((m: any) =>
+      Boolean(m._isEmployeeMatch),
+    );
+    const existingMatches = allDuplicateMatches.filter(
+      (m: any) => !m._isEmployeeMatch,
+    );
+
+    if (employeeMatches.length > 0) {
+      const emp = employeeMatches[0] as any;
+      const empId = emp._id ? emp._id.toString() : emp.id || "";
+      return {
+        success: false,
+        statusCode: 409,
+        isDuplicate: true,
+        responseCode: "IDENTITY_CONFLICT",
+        duplicateType: "MOBILE_MATCH",
+        message: `Mobile number belongs to existing CRM employee (${emp.employeeName || "Employee"}).`,
+        matches: {},
+        matchedEnquiries: [
+          {
+            id: empId,
+            name: `${emp.employeeName || "Employee"} (${emp.employeeRole || "SALES"})`,
+            status: "ACTIVE",
+            createdAt: emp.createdAt || new Date(),
+            matchReason: "MOBILE",
+          },
+        ],
+        isRedFlag: false,
+        hasActiveLead: true,
+      };
+    }
+
+    if (existingMatches.length > 0) {
+      const classified = await this.classifyDuplicateMatches({
+        existingMatches,
+        normalizedMobile,
+        normalizedEmail: undefined,
+      });
+      return classified;
+    }
+
+    // 3. Persist strictly unassigned via shared persistEnquiryFromInput pipeline
+    try {
+      return await this.persistEnquiryFromInput({
+        input: {
+          name: input.businessName.trim(),
+          mobile: input.mobile.trim(),
+          source: input.source,
+          assignedToId: null,
+        },
+        creator: undefined,
+        normalizedMobile,
+        normalizedEmail: undefined,
+        isReEnquiryLead: false,
+        linkedPreviousEnquiry: null,
+        trustedAutomationUnassigned: true,
+        automationMetadata: input.automationMetadata,
+      });
+    } catch (err: unknown) {
+      const isDuplicateKeyError =
+        (err as { code?: number })?.code === 11000 ||
+        (err as { codeName?: string })?.codeName === "DuplicateKey" ||
+        (err as Error)?.message?.includes("E11000");
+
+      if (isDuplicateKeyError) {
+        const winningMatches = (
+          await this.findDuplicates(normalizedMobile, undefined)
+        ).filter((m: any) => !m._isEmployeeMatch);
+        if (winningMatches.length > 0) {
+          const duplicateResult = await this.classifyDuplicateMatches({
+            existingMatches: winningMatches,
+            normalizedMobile,
+            normalizedEmail: undefined,
+          });
+          duplicateResult.duplicateType = "CONCURRENT_COLLISION";
+          return duplicateResult;
+        }
+        return {
+          success: false,
+          statusCode: 409,
+          isDuplicate: true,
+          responseCode: "ACTIVE_LEAD_EXISTS",
+          duplicateType: "CONCURRENT_COLLISION",
+          message: "Concurrent duplicate mobile conflict detected during automation import.",
+          matches: {},
+          matchedEnquiries: [],
+          isRedFlag: false,
+          hasActiveLead: true,
+        };
+      }
+      throw err;
+    }
+  }
+
+  /**
    * Shared persistence workflow for new enquiries and approved linked re-enquiries:
    * preserves assignment hierarchy rules, DNC inheritance, initial follow-up tasks,
    * assignment history, and notification dispatch.
@@ -3422,6 +4031,8 @@ export class EnquiryService {
     isReEnquiryLead: boolean;
     linkedPreviousEnquiry: IEnquiry | null;
     reopenedFromDuplicateId?: Types.ObjectId | null;
+    trustedAutomationUnassigned?: boolean;
+    automationMetadata?: NonNullable<IEnquiry["automationMetadata"]>;
   }): Promise<SuccessEnquiryResult> {
     const {
       input,
@@ -3431,13 +4042,21 @@ export class EnquiryService {
       isReEnquiryLead,
       linkedPreviousEnquiry,
       reopenedFromDuplicateId,
+      trustedAutomationUnassigned = false,
+      automationMetadata,
     } = params;
 
-    let assignedToId: string | null = input.assignedToId || null;
+    let assignedToId: string | null = trustedAutomationUnassigned
+      ? null
+      : input.assignedToId || null;
     let isRoundRobinAssignment = false;
 
       let propertyMapped = false;
-      if (creator?.role === "SALES") {
+      if (trustedAutomationUnassigned) {
+        // Trusted internal automation mode: strictly unassigned, no round-robin, no self-assignment
+        assignedToId = null;
+        isRoundRobinAssignment = false;
+      } else if (creator?.role === "SALES") {
         // Sales Agent-created lead: automatically assign to the creating sales agent
         assignedToId = creator.id;
       } else if (
@@ -3530,7 +4149,10 @@ export class EnquiryService {
 
       let unassignedReason: string | undefined = undefined;
       if (!assignedToId) {
-        if (!input.projectName) {
+        if (trustedAutomationUnassigned) {
+          unassignedReason =
+            "Lead automation — pending manual Admin assignment";
+        } else if (!input.projectName) {
           unassignedReason = "Property/project not selected";
         } else if (propertyMapped) {
           unassignedReason = "No eligible active Sales Agent";
@@ -3683,6 +4305,9 @@ export class EnquiryService {
               nextFollowUpAt: initialFollowUpAt,
             }
           : {}),
+        ...(trustedAutomationUnassigned && automationMetadata
+          ? { leadOrigin: "AUTOMATION" as const, automationMetadata }
+          : { leadOrigin: "MANUAL" as const }),
       });
 
       await enquiry.save();
@@ -4066,6 +4691,7 @@ export class EnquiryService {
       } else if (
         !assignedToId &&
         !isReEnquiryLead &&
+        !trustedAutomationUnassigned &&
         creator?.role !== "ADMIN"
       ) {
         // Unassigned lead notification for active Admins when created by non-Admin (e.g. portal, system, external) via centralized dispatcher
@@ -7829,85 +8455,148 @@ export class EnquiryService {
             actor,
             includeManagerSelf,
           );
-          if (query.assignedTo) {
-            const targetAssignedTo = (
-              query.assignedTo === "me" ? actor.id : query.assignedTo
-            ).trim();
-            const inTeam = teamIds.some(
-              (id) =>
-                id.toString().toLowerCase() === targetAssignedTo.toLowerCase(),
-            );
-            const isValidTarget =
-              inTeam &&
-              (!excludeAssignedToId ||
-                targetAssignedTo.toLowerCase() !==
-                  excludeAssignedToId.toLowerCase()) &&
-              Types.ObjectId.isValid(targetAssignedTo);
-            const targetObj = isValidTarget
-              ? new Types.ObjectId(targetAssignedTo)
-              : new Types.ObjectId("000000000000000000000000");
-            if (hasRealDb) {
-              andConditions.push(
-                isValidTarget
-                  ? { assignedTo: { $in: [targetObj, targetAssignedTo] } }
-                  : { assignedTo: targetObj },
-              );
-            } else {
-              filter.assignedTo = targetObj;
-            }
+          const actorIdLower = (actor.id || "").toString().trim().toLowerCase();
+          const reqManagerId =
+            typeof query.managerId === "string" && query.managerId.trim()
+              ? query.managerId.trim()
+              : null;
+          const reqTeamLeaderId =
+            typeof query.teamLeaderId === "string" && query.teamLeaderId.trim()
+              ? query.teamLeaderId.trim()
+              : null;
+
+          // Cross-team protection: never allow MANAGER/TEAM_LEADER to spoof another managerId
+          if (reqManagerId && reqManagerId.toLowerCase() !== actorIdLower) {
+            andConditions.push({ _id: { $in: [] } });
+          } else if (
+            actor.role === "TEAM_LEADER" &&
+            reqTeamLeaderId &&
+            reqTeamLeaderId.toLowerCase() !== actorIdLower
+          ) {
+            // Cross-team protection: Team Leader cannot filter another TL's team
+            andConditions.push({ _id: { $in: [] } });
           } else {
-            const normalizedExclude = excludeAssignedToId?.toLowerCase();
-            const scopedTeamIds = (
-              normalizedExclude
-                ? teamIds.filter(
-                    (id) => id.toString().toLowerCase() !== normalizedExclude,
-                  )
-                : teamIds
-            ).filter(Boolean);
-            const mgrObjId = new Types.ObjectId(actor.id);
-            const poolIds =
-              scopedTeamIds.length > 0 ? scopedTeamIds : [mgrObjId];
-            const scopedTeamQueryIds = hasRealDb
-              ? scopedTeamIds.flatMap((id) => [id, id.toString()])
-              : scopedTeamIds;
-            if (hasRealDb) {
-              if (!isAssignedOnly) {
+            let effectiveAllowedIds: Types.ObjectId[] = teamIds;
+
+            // Manager filtering by a specific reporting Team Leader (TL self + TL's reporting Sales Agents)
+            if (actor.role === "MANAGER" && reqTeamLeaderId) {
+              if (!Types.ObjectId.isValid(reqTeamLeaderId)) {
+                effectiveAllowedIds = [];
+              } else {
+                const dirMap = await loadEmployeeDirectoryMap();
+                const mgrTree = resolveSubordinateTree(
+                  actor.id,
+                  "MANAGER",
+                  dirMap,
+                  { includeInactive: false },
+                );
+                const isAuthorizedTl = mgrTree.teamLeaderIds.some(
+                  (id) => id.toLowerCase() === reqTeamLeaderId.toLowerCase(),
+                );
+                if (!isAuthorizedTl) {
+                  effectiveAllowedIds = [];
+                } else {
+                  const tlTree = resolveSubordinateTree(
+                    reqTeamLeaderId,
+                    "TEAM_LEADER",
+                    dirMap,
+                    { includeInactive: false },
+                  );
+                  const tlScopeStrIds = new Set<string>([
+                    reqTeamLeaderId,
+                    ...tlTree.directSalesIds,
+                  ]);
+                  effectiveAllowedIds = Array.from(tlScopeStrIds)
+                    .filter((id) => Types.ObjectId.isValid(id))
+                    .map((id) => new Types.ObjectId(id));
+                }
+              }
+            }
+
+            if (effectiveAllowedIds.length === 0 && reqTeamLeaderId) {
+              andConditions.push({ _id: { $in: [] } });
+            } else if (query.assignedTo) {
+              const targetAssignedTo = (
+                query.assignedTo === "me" ? actor.id : query.assignedTo
+              ).trim();
+              const inScope = effectiveAllowedIds.some(
+                (id) =>
+                  id.toString().toLowerCase() === targetAssignedTo.toLowerCase(),
+              );
+              const isValidTarget =
+                inScope &&
+                (!excludeAssignedToId ||
+                  targetAssignedTo.toLowerCase() !==
+                    excludeAssignedToId.toLowerCase()) &&
+                Types.ObjectId.isValid(targetAssignedTo);
+              const targetObj = isValidTarget
+                ? new Types.ObjectId(targetAssignedTo)
+                : new Types.ObjectId("000000000000000000000000");
+              if (hasRealDb) {
+                andConditions.push(
+                  isValidTarget
+                    ? { assignedTo: { $in: [targetObj, targetAssignedTo] } }
+                    : { assignedTo: targetObj },
+                );
+              } else {
+                filter.assignedTo = targetObj;
+              }
+            } else {
+              const normalizedExclude = excludeAssignedToId?.toLowerCase();
+              const scopedTeamIds = (
+                normalizedExclude
+                  ? effectiveAllowedIds.filter(
+                      (id) => id.toString().toLowerCase() !== normalizedExclude,
+                    )
+                  : effectiveAllowedIds
+              ).filter(Boolean);
+              const mgrObjId = new Types.ObjectId(actor.id);
+              const poolIds =
+                scopedTeamIds.length > 0 ? scopedTeamIds : [mgrObjId];
+              const scopedTeamQueryIds = hasRealDb
+                ? scopedTeamIds.flatMap((id) => [id, id.toString()])
+                : scopedTeamIds;
+              if (hasRealDb) {
+                if (!isAssignedOnly && !reqTeamLeaderId) {
+                  andConditions.push({
+                    $or: [
+                      { assignedTo: { $in: scopedTeamQueryIds } },
+                      {
+                        $and: [
+                          {
+                            $or: [
+                              { assignedTo: null },
+                              { assignedTo: { $exists: false } },
+                            ],
+                          },
+                          {
+                            $or: [
+                              { managerId: { $in: poolIds } },
+                              { createdById: { $in: poolIds } },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  });
+                } else {
+                  andConditions.push({
+                    assignedTo: { $in: scopedTeamQueryIds },
+                  });
+                }
+              } else if (isCreatedByMe && !isAssignedOnly && !reqTeamLeaderId) {
                 andConditions.push({
                   $or: [
-                    { assignedTo: { $in: scopedTeamQueryIds } },
-                    {
-                      $and: [
-                        {
-                          $or: [
-                            { assignedTo: null },
-                            { assignedTo: { $exists: false } },
-                          ],
-                        },
-                        {
-                          $or: [
-                            { managerId: { $in: poolIds } },
-                            { createdById: { $in: poolIds } },
-                          ],
-                        },
-                      ],
-                    },
+                    { assignedTo: { $in: scopedTeamIds } },
+                    { assignedTo: null },
+                    { assignedTo: { $exists: false } },
                   ],
                 });
               } else {
-                andConditions.push({ assignedTo: { $in: scopedTeamQueryIds } });
+                filter.assignedTo = isAssignedOnly
+                  ? { $in: scopedTeamIds, $ne: null }
+                  : { $in: scopedTeamIds };
               }
-            } else if (isCreatedByMe && !isAssignedOnly) {
-              andConditions.push({
-                $or: [
-                  { assignedTo: { $in: scopedTeamIds } },
-                  { assignedTo: null },
-                  { assignedTo: { $exists: false } },
-                ],
-              });
-            } else {
-              filter.assignedTo = isAssignedOnly
-                ? { $in: scopedTeamIds, $ne: null }
-                : { $in: scopedTeamIds };
             }
           }
           if (isAssignedOnly && hasRealDb) {
@@ -7941,22 +8630,69 @@ export class EnquiryService {
           filter.unassignedReason = query.unassignedReason;
         }
       } else {
-        // Optional Reporting Manager / Team Leader filter for Admin
-        if (query.managerId && Types.ObjectId.isValid(query.managerId)) {
-          const teamAgentIds = await this.resolveSupervisorTeamIds(
-            query.managerId,
-          );
-          const resolvedIds =
-            teamAgentIds.length > 0
-              ? teamAgentIds
-              : [new Types.ObjectId(query.managerId)];
-          andConditions.push({ assignedTo: { $in: resolvedIds } });
+        // Optional Reporting Manager / Team Leader / Sales Agent hierarchy filters for Admin
+        const reqAdminManagerId =
+          typeof query.managerId === "string" && query.managerId.trim()
+            ? query.managerId.trim()
+            : null;
+        const reqAdminTlId =
+          typeof query.teamLeaderId === "string" && query.teamLeaderId.trim()
+            ? query.teamLeaderId.trim()
+            : null;
+
+        let adminHierarchyAllowedIds: Set<string> | null = null;
+        let adminHierarchyInvalid = false;
+
+        if (reqAdminManagerId) {
+          if (!Types.ObjectId.isValid(reqAdminManagerId)) {
+            adminHierarchyInvalid = true;
+          } else {
+            const mgrTeamIds = await this.resolveSupervisorTeamIds(
+              reqAdminManagerId,
+            );
+            const mgrIdSet = new Set<string>(
+              mgrTeamIds.map((id) => id.toString().toLowerCase()),
+            );
+            mgrIdSet.add(reqAdminManagerId.toLowerCase());
+            adminHierarchyAllowedIds = mgrIdSet;
+          }
         }
 
-        if (query.assignedTo) {
+        if (!adminHierarchyInvalid && reqAdminTlId) {
+          if (!Types.ObjectId.isValid(reqAdminTlId)) {
+            adminHierarchyInvalid = true;
+          } else if (
+            adminHierarchyAllowedIds &&
+            !adminHierarchyAllowedIds.has(reqAdminTlId.toLowerCase())
+          ) {
+            // Selected Team Leader does NOT belong to selected Manager's hierarchy
+            adminHierarchyInvalid = true;
+          } else {
+            const dirMap = await loadEmployeeDirectoryMap();
+            const tlTree = resolveSubordinateTree(
+              reqAdminTlId,
+              "TEAM_LEADER",
+              dirMap,
+              { includeInactive: false },
+            );
+            const tlSet = new Set<string>([
+              reqAdminTlId.toLowerCase(),
+              ...tlTree.directSalesIds.map((id) => id.toLowerCase()),
+            ]);
+            adminHierarchyAllowedIds = tlSet;
+          }
+        }
+
+        if (adminHierarchyInvalid) {
+          andConditions.push({ _id: { $in: [] } });
+        } else if (query.assignedTo) {
           const targetId =
-            query.assignedTo === "me" ? actor.id : query.assignedTo;
+            query.assignedTo === "me" ? actor.id : query.assignedTo.trim();
+          const inHierarchy =
+            !adminHierarchyAllowedIds ||
+            adminHierarchyAllowedIds.has(targetId.toLowerCase());
           if (
+            inHierarchy &&
             Types.ObjectId.isValid(targetId) &&
             (!excludeAssignedToId || targetId !== excludeAssignedToId)
           ) {
@@ -7966,6 +8702,11 @@ export class EnquiryService {
               assignedTo: new Types.ObjectId("000000000000000000000000"),
             });
           }
+        } else if (adminHierarchyAllowedIds) {
+          const resolvedIds = Array.from(adminHierarchyAllowedIds)
+            .filter((id) => Types.ObjectId.isValid(id))
+            .map((id) => new Types.ObjectId(id));
+          andConditions.push({ assignedTo: { $in: resolvedIds } });
         }
 
         if (isAssignedOnly) {
@@ -8220,6 +8961,122 @@ export class EnquiryService {
       }
     }
 
+    // Capture base unassigned scope filter BEFORE origin/search/reason filters for accurate sub-tab counts
+    const unassignedScopeBaseFilter: Record<string, any> | null =
+      isUnassignedOnly
+        ? (() => {
+            const base: Record<string, any> = {
+              ...filter,
+              ...(andConditions.length > 0 ? { $and: [...andConditions] } : {}),
+            };
+            delete base.unassignedReason;
+            return base;
+          })()
+        : null;
+
+    // Reliable lead origin classification (MANUAL vs AUTOMATION)
+    const rawOrigin =
+      typeof query.leadOrigin === "string"
+        ? query.leadOrigin.trim().toUpperCase()
+        : "";
+    if (rawOrigin === "AUTOMATION") {
+      andConditions.push({ $or: AUTOMATION_ORIGIN_OR_CLAUSES });
+    } else if (rawOrigin === "MANUAL") {
+      andConditions.push({ $nor: AUTOMATION_ORIGIN_OR_CLAUSES });
+    }
+
+    // Specialized filters for Automation Leads
+    if (query.automationProvider && query.automationProvider.trim() && query.automationProvider.toUpperCase() !== "ALL") {
+      const provEsc = query.automationProvider.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const provRx = new RegExp(`^${provEsc}$`, "i");
+      andConditions.push({
+        $or: [
+          { "automationMetadata.provider": provRx },
+          { source: provRx },
+        ],
+      });
+    }
+    if (query.automationSearchEngine && query.automationSearchEngine.trim() && query.automationSearchEngine.toUpperCase() !== "ALL") {
+      const engVal = query.automationSearchEngine.trim();
+      const engRx =
+        engVal === "google_maps" || /^google\s*maps$/i.test(engVal)
+          ? /^google\s*maps$/i
+          : engVal === "google" || /^google\s*search$/i.test(engVal)
+            ? /^google\s*search$/i
+            : new RegExp(engVal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
+      andConditions.push({ "automationMetadata.searchEngine": engRx });
+    }
+    if (query.automationCategory && query.automationCategory.trim() && query.automationCategory.toUpperCase() !== "ALL") {
+      const catRx = new RegExp(
+        query.automationCategory.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i",
+      );
+      andConditions.push({ "automationMetadata.businessCategory": catRx });
+    }
+    if (query.automationLocation && query.automationLocation.trim() && query.automationLocation.toUpperCase() !== "ALL") {
+      const locRx = new RegExp(
+        query.automationLocation.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
+        "i",
+      );
+      andConditions.push({
+        $or: [
+          { "automationMetadata.city": locRx },
+          { "automationMetadata.businessLocality": locRx },
+          { "automationMetadata.businessAddress": locRx },
+          { "automationMetadata.searchLocation": locRx },
+        ],
+      });
+    }
+    if (
+      query.automationVerificationStatus &&
+      query.automationVerificationStatus.trim() &&
+      query.automationVerificationStatus.toUpperCase() !== "ALL"
+    ) {
+      const verStatus = query.automationVerificationStatus.trim().toUpperCase();
+      if (verStatus === "UNVERIFIED") {
+        andConditions.push({
+          $or: [
+            { "automationMetadata.verificationStatus": "UNVERIFIED" },
+            { "automationMetadata.verificationStatus": { $exists: false } },
+            { "automationMetadata.verificationStatus": null },
+          ],
+        });
+      } else {
+        andConditions.push({ "automationMetadata.verificationStatus": verStatus });
+      }
+    }
+    if (query.fetchedDateFrom || query.fetchedDateTo) {
+      const fStart = parseCrmDateBoundary(query.fetchedDateFrom, false, crmDateTz);
+      const fEnd = parseCrmDateBoundary(query.fetchedDateTo, true, crmDateTz);
+      if (fStart || fEnd) {
+        andConditions.push({
+          "automationMetadata.fetchedAt": {
+            ...(fStart ? { $gte: fStart } : {}),
+            ...(fEnd ? { $lte: fEnd } : {}),
+          },
+        });
+      }
+    }
+    if (query.importedDateFrom || query.importedDateTo) {
+      const iStart = parseCrmDateBoundary(query.importedDateFrom, false, crmDateTz);
+      const iEnd = parseCrmDateBoundary(query.importedDateTo, true, crmDateTz);
+      if (iStart || iEnd) {
+        const range = {
+          ...(iStart ? { $gte: iStart } : {}),
+          ...(iEnd ? { $lte: iEnd } : {}),
+        };
+        andConditions.push({
+          $or: [
+            { "automationMetadata.importedAt": range },
+            {
+              "automationMetadata.importedAt": { $exists: false },
+              createdAt: range,
+            },
+          ],
+        });
+      }
+    }
+
     // Optional text search across name, mobile, projectName, email, and project details
     if (query.search && query.search.trim()) {
       const term = query.search.trim();
@@ -8233,6 +9090,12 @@ export class EnquiryService {
         { "dealDone.project": regex },
         { "meetingPlan.projectDetails": regex },
         { "siteVisitPlan.projectName": regex },
+        { "automationMetadata.businessName": regex },
+        { "automationMetadata.businessCategory": regex },
+        { "automationMetadata.city": regex },
+        { "automationMetadata.businessAddress": regex },
+        { "automationMetadata.searchLocation": regex },
+        { "automationMetadata.originalPhone": regex },
       ];
 
       // If user typed numbers, also match normalizedMobile or stripped digits
@@ -8477,24 +9340,138 @@ export class EnquiryService {
       };
     }
 
-    const enquiriesQueryPromise = isNativeLeanListing
-      ? Enquiry.find(filter)
-          .select("-__v")
-          .sort(sortSpec)
-          .skip(skip)
-          .limit(validatedLimit)
-          .lean()
-      : Enquiry.find(filter)
-          .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
-          .populate("rejection.rejectedBy", "name email role")
-          .sort(sortSpec)
-          .skip(skip)
-          .limit(validatedLimit);
+    const hasExplicitAutoCategory = Boolean(
+      query.automationCategory &&
+        query.automationCategory.trim() &&
+        query.automationCategory.trim().toUpperCase() !== "ALL",
+    );
+    const resolvedAutoSortMode = query.sortMode
+      ? query.sortMode
+      : rawOrigin === "AUTOMATION" &&
+          isUnassignedOnly &&
+          !hasExplicitAutoCategory &&
+          (!query.sortBy || query.sortBy === "createdAt")
+        ? "MIXED"
+        : undefined;
+    const shouldUseMixedAutomationOrder =
+      Boolean(resolvedAutoSortMode) &&
+      rawOrigin === "AUTOMATION" &&
+      isUnassignedOnly &&
+      !isDropdownCompact &&
+      !hasExplicitAutoCategory &&
+      hasRealDb &&
+      (Enquiry as any).find === (mongoose.Model as any).find;
 
-    const [enquiries, total, availableProjects] = await Promise.all([
+    const enquiriesQueryPromise = shouldUseMixedAutomationOrder
+      ? (async () => {
+          const candidateDocs = await Enquiry.find(filter)
+            .select("_id automationMetadata projectName city createdAt")
+            .lean();
+          if (!Array.isArray(candidateDocs) || candidateDocs.length === 0) {
+            return [];
+          }
+          const orderedIds = leadDistributionService.orderProspectIds(
+            candidateDocs.map((d: any) => ({
+              _id: String(d._id),
+              businessCategory:
+                d.automationMetadata?.businessCategory || d.projectName,
+              normalizedCategory: d.automationMetadata?.normalizedCategory,
+              searchKeyword: d.automationMetadata?.searchKeyword,
+              businessAddress: d.automationMetadata?.businessAddress,
+              city: d.automationMetadata?.city || d.city,
+              businessLocality: d.automationMetadata?.businessLocality,
+              searchLocation:
+                d.automationMetadata?.searchLocation ||
+                d.automationMetadata?.requestedLocation,
+              normalizedLocation: d.automationMetadata?.normalizedLocation,
+              fetchedAt: d.automationMetadata?.fetchedAt || d.createdAt,
+              createdAt: d.createdAt,
+            })),
+            {
+              sortMode: resolvedAutoSortMode,
+              pageSize: validatedLimit,
+              preferredPerCategory: 2,
+              maxPerCategory: 3,
+              seed: "neuways_auto_unassigned_mix",
+            },
+          );
+          const pageIds = orderedIds.slice(skip, skip + validatedLimit);
+          if (pageIds.length === 0) return [];
+          const pageObjIds = pageIds.map((id) =>
+            Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id,
+          );
+          const pageDocs = isNativeLeanListing
+            ? await Enquiry.find({ _id: { $in: pageObjIds } })
+                .select("-__v")
+                .lean()
+            : await Enquiry.find({ _id: { $in: pageObjIds } })
+                .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
+                .populate("rejection.rejectedBy", "name email role");
+          const byId = new Map<string, any>();
+          for (const doc of pageDocs || []) {
+            const docId = (doc?._id || doc?.id)?.toString?.();
+            if (docId) byId.set(docId, doc);
+          }
+          return pageIds.map((id) => byId.get(id)).filter(Boolean);
+        })()
+      : isNativeLeanListing
+        ? Enquiry.find(filter)
+            .select("-__v")
+            .sort(sortSpec)
+            .skip(skip)
+            .limit(validatedLimit)
+            .lean()
+        : Enquiry.find(filter)
+            .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
+            .populate("rejection.rejectedBy", "name email role")
+            .sort(sortSpec)
+            .skip(skip)
+            .limit(validatedLimit);
+
+    const unassignedCountsPromise: Promise<
+      { total: number; manual: number; automation: number } | undefined
+    > =
+      isUnassignedOnly && unassignedScopeBaseFilter
+        ? (async () => {
+            try {
+              const scopeAutoFilter: Record<string, any> = {
+                ...unassignedScopeBaseFilter,
+                $and: [
+                  ...(Array.isArray(unassignedScopeBaseFilter.$and)
+                    ? unassignedScopeBaseFilter.$and
+                    : []),
+                  { $or: AUTOMATION_ORIGIN_OR_CLAUSES },
+                ],
+              };
+              const scopeManualFilter: Record<string, any> = {
+                ...unassignedScopeBaseFilter,
+                $and: [
+                  ...(Array.isArray(unassignedScopeBaseFilter.$and)
+                    ? unassignedScopeBaseFilter.$and
+                    : []),
+                  { $nor: AUTOMATION_ORIGIN_OR_CLAUSES },
+                ],
+              };
+              const [manualCount, automationCount] = await Promise.all([
+                Enquiry.countDocuments(scopeManualFilter),
+                Enquiry.countDocuments(scopeAutoFilter),
+              ]);
+              return {
+                total: manualCount + automationCount,
+                manual: manualCount,
+                automation: automationCount,
+              };
+            } catch {
+              return undefined;
+            }
+          })()
+        : Promise.resolve(undefined);
+
+    const [enquiries, total, availableProjects, unassignedCounts] = await Promise.all([
       enquiriesQueryPromise,
       Enquiry.countDocuments(filter),
       availableProjectsPromise,
+      unassignedCountsPromise,
     ]);
 
     const hierarchyUserLookup =
@@ -8787,6 +9764,8 @@ export class EnquiryService {
       return enriched;
     });
 
+    await hydrateAutomationMetadataBatch(enhancedEnquiries, actor.role);
+
     const totalPages = Math.ceil(total / validatedLimit) || 1;
     const hasMore = validatedPage * validatedLimit < total;
 
@@ -8801,6 +9780,7 @@ export class EnquiryService {
         hasMore,
       },
       ...(availableProjects ? { availableProjects } : {}),
+      ...(unassignedCounts ? { unassignedCounts } : {}),
     };
   }
 
@@ -9073,6 +10053,23 @@ export class EnquiryService {
           completedOrTargetTask.statusChangedBy = actorObjId;
           await this.saveTaskRecord(completedOrTargetTask);
           futureScheduledTask = completedOrTargetTask;
+
+          // Deduplicate any leftover active general callback tasks so exactly one active retry task remains
+          for (const extra of generalActiveTasks) {
+            const extraId = extractRefId(extra._id || extra.id);
+            const primaryId = extractRefId(
+              completedOrTargetTask._id || completedOrTargetTask.id,
+            );
+            if (extraId && primaryId && extraId !== primaryId) {
+              extra.previousStatus = extra.status;
+              extra.status = "CANCELLED";
+              extra.cancellationReason =
+                "Superseded by rescheduled follow-up activity";
+              extra.statusChangedAt = now;
+              extra.statusChangedBy = actorObjId;
+              await this.saveTaskRecord(extra);
+            }
+          }
         } else {
           futureScheduledTask = new FollowUpTask({
             enquiryId: enquiry._id,
@@ -9392,9 +10389,15 @@ export class EnquiryService {
     }
 
     const effectiveNextDateStr =
-      validatedScheduleMode === "MANUAL_FUTURE" ? validatedNextDateKey : undefined;
+      validatedScheduleMode === "MANUAL_FUTURE" ||
+      validatedScheduleMode === "AUTO_CURRENT"
+        ? validatedNextDateKey
+        : undefined;
     const effectiveNextTimeStr =
-      validatedScheduleMode === "MANUAL_FUTURE" ? validatedNextTime : undefined;
+      validatedScheduleMode === "MANUAL_FUTURE" ||
+      validatedScheduleMode === "AUTO_CURRENT"
+        ? validatedNextTime
+        : undefined;
 
     // Create/complete FollowUpTask cleanly without leaving duplicate pending records
     const reqFollowUpDate =
@@ -9459,9 +10462,6 @@ export class EnquiryService {
         })
         .catch(() => {});
       await this.syncEnquiryNextFollowUp(enquiry);
-    } else if (isAutoCurrentOutcome) {
-      // NO_ANSWER / SWITCHED_OFF: record exact current timestamp as activity only; never create an overdue retry task or reminder.
-      await this.syncEnquiryNextFollowUp(enquiry);
     } else {
       const syncResult = await this.applyFollowUpCompletionAndNextSchedule({
         enquiry,
@@ -9476,9 +10476,12 @@ export class EnquiryService {
         taskId: input.taskId,
         markCompleted: shouldCompleteActive,
         requestedStatus: effectiveRequestedStatus,
-        nextTaskNotes: `Scheduled callback from ${effectiveNextDateStr || input.followUpDate}: ${trimmedNotes}`,
+        createCompletedRecordIfNoActive: !isAutoCurrentOutcome,
+        nextTaskNotes: isAutoCurrentOutcome
+          ? `Auto +1h retry (${outcome}): ${trimmedNotes}`
+          : `Scheduled callback from ${effectiveNextDateStr || input.followUpDate}: ${trimmedNotes}`,
       });
-      followUp = syncResult.completedOrTargetTask;
+      followUp = syncResult.completedOrTargetTask || syncResult.futureScheduledTask;
       futureScheduledTask = syncResult.futureScheduledTask;
     }
 
@@ -15710,6 +16713,7 @@ export class EnquiryService {
 
     const enrichedEnquiry =
       await this.attachReportingHierarchyToEnquiry(enquiry);
+    await hydrateAutomationMetadataBatch([enrichedEnquiry], actor.role);
 
     return {
       success: true,
@@ -16268,11 +17272,13 @@ export class EnquiryService {
         stepScheduleCheck.mode === "AUTO_CURRENT" ||
         stepScheduleCheck.mode === "CLOSURE_CURRENT";
       const stepEffectiveNextDate =
-        stepScheduleCheck.mode === "MANUAL_FUTURE"
+        stepScheduleCheck.mode === "MANUAL_FUTURE" ||
+        stepScheduleCheck.mode === "AUTO_CURRENT"
           ? stepScheduleCheck.nextFollowUpDateKey
           : undefined;
       const stepEffectiveNextTime =
-        stepScheduleCheck.mode === "MANUAL_FUTURE"
+        stepScheduleCheck.mode === "MANUAL_FUTURE" ||
+        stepScheduleCheck.mode === "AUTO_CURRENT"
           ? stepScheduleCheck.nextFollowUpTime
           : undefined;
       input.nextFollowUpDate = stepEffectiveNextDate;
@@ -16388,25 +17394,26 @@ export class EnquiryService {
           ? input.markCompleted
           : !(outcome === "NO_ANSWER" || outcome === "SWITCHED_OFF");
 
-      if (stepScheduleCheck.mode === "AUTO_CURRENT") {
-        await this.syncEnquiryNextFollowUp(enquiry);
-      } else {
-        const syncStepRes = await this.applyFollowUpCompletionAndNextSchedule({
-          enquiry,
-          actor,
-          purpose,
-          outcome,
-          notes,
-          followUpDate: stepFollowUpDate,
-          followUpTime: stepFollowUpTime,
-          nextDateStr: stepEffectiveNextDate,
-          nextTimeStr: stepEffectiveNextTime,
-          taskId: input.taskId,
-          markCompleted: shouldCompleteFollowUp,
-          nextTaskNotes: `Scheduled callback: ${notes}`,
-        });
-        createdFollowUp = syncStepRes.completedOrTargetTask;
-      }
+      const syncStepRes = await this.applyFollowUpCompletionAndNextSchedule({
+        enquiry,
+        actor,
+        purpose,
+        outcome,
+        notes,
+        followUpDate: stepFollowUpDate,
+        followUpTime: stepFollowUpTime,
+        nextDateStr: stepEffectiveNextDate,
+        nextTimeStr: stepEffectiveNextTime,
+        taskId: input.taskId,
+        markCompleted: shouldCompleteFollowUp,
+        createCompletedRecordIfNoActive: stepScheduleCheck.mode !== "AUTO_CURRENT",
+        nextTaskNotes:
+          stepScheduleCheck.mode === "AUTO_CURRENT"
+            ? `Auto +1h retry (${outcome}): ${notes}`
+            : `Scheduled callback: ${notes}`,
+      });
+      createdFollowUp =
+        syncStepRes.futureScheduledTask || syncStepRes.completedOrTargetTask;
 
       if (stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc) {
         enquiry.dealDone = {
@@ -16441,6 +17448,8 @@ export class EnquiryService {
         purpose,
         outcome,
         followUpId: createdFollowUp?._id?.toString(),
+        nextFollowUpDate: stepEffectiveNextDate,
+        nextFollowUpTime: stepEffectiveNextTime,
         recordedAt: stepServerNow.toISOString(),
         recordedAtIst: formatIstDateTime(stepServerNow),
         ...(stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc
@@ -25024,11 +26033,13 @@ export class EnquiryService {
       const isAutoCurrentOutcome =
         scheduleValidation.mode === "AUTO_CURRENT";
       const nextDate =
-        scheduleValidation.mode === "MANUAL_FUTURE"
+        scheduleValidation.mode === "MANUAL_FUTURE" ||
+        scheduleValidation.mode === "AUTO_CURRENT"
           ? scheduleValidation.nextFollowUpDateKey || ""
           : "";
       const nextTime =
-        scheduleValidation.mode === "MANUAL_FUTURE"
+        scheduleValidation.mode === "MANUAL_FUTURE" ||
+        scheduleValidation.mode === "AUTO_CURRENT"
           ? scheduleValidation.nextFollowUpTime || ""
           : "";
 
@@ -25150,13 +26161,7 @@ export class EnquiryService {
 
       let completedTask: any = null;
       let futureScheduledTask: any = null;
-      if (isAutoCurrentOutcome) {
-        // NO_ANSWER / SWITCHED_OFF: record exact server current timestamp (IST) as activity timestamp only.
-        // Do NOT create a retry task, overdue reminder, or alter existing schedule/status.
-        if (typeof this.syncEnquiryNextFollowUp === "function") {
-          await this.syncEnquiryNextFollowUp(enquiry);
-        }
-      } else {
+      {
         const syncRes = await this.applyFollowUpCompletionAndNextSchedule({
           enquiry,
           actor,
@@ -25173,10 +26178,14 @@ export class EnquiryService {
             : nextTime || undefined,
           taskId: input.taskId,
           markCompleted: shouldMarkCompleted,
-          createCompletedRecordIfNoActive: !hasDedicatedMilestoneSchedule,
-          nextTaskNotes: `Scheduled callback: ${effectiveNote}`,
+          createCompletedRecordIfNoActive:
+            !hasDedicatedMilestoneSchedule && !isAutoCurrentOutcome,
+          nextTaskNotes: isAutoCurrentOutcome
+            ? `Auto +1h retry (${outcome}): ${effectiveNote}`
+            : `Scheduled callback: ${effectiveNote}`,
         });
-        completedTask = syncRes.completedOrTargetTask;
+        completedTask =
+          syncRes.completedOrTargetTask || syncRes.futureScheduledTask;
         futureScheduledTask = syncRes.futureScheduledTask;
       }
 

@@ -13,3 +13,6 @@ export * from './notification.model.js';
 export * from './device-token.model.js';
 export * from './notification-preference.model.js';
 export * from './daily-work-report.model.js';
+export * from '../modules/lead-automation/models/automation-config.model.js';
+export * from '../modules/lead-automation/models/automation-run.model.js';
+export * from '../modules/lead-automation/models/automation-prospect.model.js';

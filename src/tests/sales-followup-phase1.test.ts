@@ -587,8 +587,8 @@ async function runTests() {
     check(missedCallAttempt.success === true, 'Scenario 9: NO_ANSWER call attempt logs cleanly');
     const priyaTaskAfterNoAnswer = taskStore.find((t) => t._id.toString() === taskTodayId.toString());
     check(
-      priyaTaskAfterNoAnswer.status === 'PENDING',
-      'Scenario 9: NO_ANSWER call attempt does NOT auto-complete existing scheduled FollowUpTask'
+      priyaTaskAfterNoAnswer.status === 'RESCHEDULED',
+      'Scenario 9: NO_ANSWER call attempt reschedules existing FollowUpTask (+1h) instead of completing it'
     );
     const priyaLeadAfterAttempt = enquiryStore.find((e) => e._id.toString() === leadTodayId.toString());
     check(

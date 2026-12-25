@@ -1,29 +1,52 @@
 import { Router } from "express";
 import { authController } from "../controllers/auth.controller.js";
 import { requireAuth } from "../middlewares/auth.middleware.js";
+import {
+  AuthRateLimiterConfig,
+  createAuthRateLimiters,
+} from "../middlewares/rate-limit.middleware.js";
 
-const authRouter = Router();
+export const createAuthRouter = (rateLimitConfig?: AuthRateLimiterConfig): Router => {
+  const router = Router();
+  const limiters = createAuthRateLimiters(rateLimitConfig);
 
-// Authenticate employee and issue access token and persistent refresh cookie
-authRouter.post("/login", authController.login);
+  // Authenticate employee and issue access token and persistent refresh cookie
+  router.post("/login", limiters.loginLimiter, authController.login);
 
-// Verify session and restore authenticated user
-authRouter.get("/me", requireAuth, authController.getCurrentUser);
+  // Verify session and restore authenticated user (decoupled from login brute-force limits)
+  router.get(
+    "/me",
+    limiters.sessionVerifyPreLimiter,
+    requireAuth,
+    limiters.sessionVerifyUserLimiter,
+    authController.getCurrentUser,
+  );
 
-// Rotate refresh token and issue fresh short-lived access token
-authRouter.post("/refresh", authController.refresh);
+  // Rotate refresh token and issue fresh short-lived access token
+  router.post("/refresh", limiters.refreshLimiter, authController.refresh);
 
-// Terminate session and clear authentication cookies
-authRouter.post("/logout", authController.logout);
+  // Terminate session and clear authentication cookies
+  router.post("/logout", authController.logout);
 
-// Change current employee password
-authRouter.post("/change-password", requireAuth, authController.changePassword);
+  // Change current employee password
+  router.post(
+    "/change-password",
+    requireAuth,
+    limiters.authMutationUserLimiter,
+    authController.changePassword,
+  );
 
-// Defer temporary password setup for the current session
-authRouter.post(
-  "/skip-password-change",
-  requireAuth,
-  authController.skipPasswordChange,
-);
+  // Defer temporary password setup for the current session
+  router.post(
+    "/skip-password-change",
+    requireAuth,
+    limiters.authMutationUserLimiter,
+    authController.skipPasswordChange,
+  );
+
+  return router;
+};
+
+const authRouter = createAuthRouter();
 
 export { authRouter };

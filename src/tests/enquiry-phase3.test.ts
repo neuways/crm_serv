@@ -7,6 +7,7 @@ import {
   EnquiryActivity,
   AppendOnlyViolationError,
 } from "../models/enquiry-activity.model.js";
+import { DuplicateRecord } from "../models/duplicate-record.model.js";
 import { authService } from "../services/auth.service.js";
 
 interface MockEnquiryDoc {
@@ -179,6 +180,7 @@ async function runPhase3Tests() {
 
   const enquiriesMap = new Map<string, MockEnquiryDoc>();
   const savedActivities: any[] = [];
+  const savedDuplicateRecords: any[] = [];
 
   // Generate Tokens
   const adminToken = authService.generateToken({
@@ -209,6 +211,11 @@ async function runPhase3Tests() {
   const originalActivityFind = EnquiryActivity.find;
   const originalActivityCount = EnquiryActivity.countDocuments;
   const originalActivitySave = EnquiryActivity.prototype.save;
+  const originalDupIsMocked = (DuplicateRecord as any)._isMocked;
+  const originalDupFindOne = DuplicateRecord.findOne;
+  const originalDupFind = DuplicateRecord.find;
+  const originalDupCountDocuments = DuplicateRecord.countDocuments;
+  const originalDupSave = DuplicateRecord.prototype.save;
 
   // Intercept User queries
   User.findById = ((id: any) => ({
@@ -277,24 +284,152 @@ async function runPhase3Tests() {
   // Intercept EnquiryActivity.find
   EnquiryActivity.find = ((filter: any) => {
     const enquiryIdStr = filter?.enquiryId?.toString();
-    const matched = savedActivities.filter(
-      (a) => a.enquiryId && a.enquiryId.toString() === enquiryIdStr,
-    );
-    return {
-      sort: (_sortObj: any) => ({
+    const typeFilter = filter?.type;
+    const matched = savedActivities.filter((a) => {
+      if (enquiryIdStr && (!a.enquiryId || a.enquiryId.toString() !== enquiryIdStr)) {
+        return false;
+      }
+      if (typeFilter && a.type !== typeFilter) {
+        return false;
+      }
+      return true;
+    });
+    const makeSortedResult = () => {
+      const sorted = [...matched].sort(
+        (a, b) =>
+          new Date(b.createdAt).getTime() -
+          new Date(a.createdAt).getTime(),
+      );
+      return {
         skip: (skipCount: number) => ({
-          limit: (limitCount: number) => {
-            const sorted = [...matched].sort(
-              (a, b) =>
-                new Date(b.createdAt).getTime() -
-                new Date(a.createdAt).getTime(),
-            );
-            const sliced = sorted.slice(skipCount, skipCount + limitCount);
-            return Promise.resolve(sliced);
-          },
+          limit: (limitCount: number) =>
+            Promise.resolve(sorted.slice(skipCount, skipCount + limitCount)),
         }),
-      }),
+        lean: () => Promise.resolve(sorted),
+        then: (resolve: any, reject: any) => Promise.resolve(sorted).then(resolve, reject),
+      };
     };
+    return {
+      sort: (_sortObj: any) => makeSortedResult(),
+      lean: () => Promise.resolve(matched),
+      then: (resolve: any, reject: any) => Promise.resolve(matched).then(resolve, reject),
+    };
+  }) as any;
+
+  // Intercept DuplicateRecord model operations for confirmed duplicate persistence
+  const matchesDupFilter = (rec: any, filter: any): boolean => {
+    if (!filter || typeof filter !== "object") return true;
+    if (filter.status && rec.status !== filter.status) return false;
+    if (filter.isBulkUpload && typeof filter.isBulkUpload === "object" && filter.isBulkUpload.$ne !== undefined) {
+      if (Boolean(rec.isBulkUpload) === Boolean(filter.isBulkUpload.$ne)) return false;
+    }
+    if (Array.isArray(filter.$or) && filter.$or.length > 0) {
+      const matchedOr = filter.$or.some((cond: any) => {
+        if (cond.pendingLockKey && rec.pendingLockKey === cond.pendingLockKey) return true;
+        if (
+          cond.previousEnquiryId &&
+          rec.previousEnquiryId?.toString() === cond.previousEnquiryId.toString()
+        ) {
+          return true;
+        }
+        if (
+          cond.matchedNormalizedMobile &&
+          rec.matchedNormalizedMobile === cond.matchedNormalizedMobile
+        ) {
+          return true;
+        }
+        if (
+          cond["attemptedLead.normalizedMobile"] &&
+          rec.attemptedLead?.normalizedMobile === cond["attemptedLead.normalizedMobile"]
+        ) {
+          return true;
+        }
+        if (
+          cond.matchedNormalizedEmail &&
+          rec.matchedNormalizedEmail === cond.matchedNormalizedEmail
+        ) {
+          return true;
+        }
+        if (
+          cond["attemptedLead.normalizedEmail"] &&
+          rec.attemptedLead?.normalizedEmail === cond["attemptedLead.normalizedEmail"]
+        ) {
+          return true;
+        }
+        return false;
+      });
+      if (!matchedOr) return false;
+    }
+    return true;
+  };
+
+  (DuplicateRecord as any)._isMocked = true;
+  DuplicateRecord.prototype.save = async function (this: any) {
+    const idObj = this._id || new Types.ObjectId();
+    const doc: any = {
+      _id: idObj,
+      id: idObj.toString(),
+      previousEnquiryId: this.previousEnquiryId,
+      pendingLockKey: this.pendingLockKey,
+      status: this.status || "PENDING",
+      matchReason: this.matchReason,
+      matchedNormalizedMobile: this.matchedNormalizedMobile,
+      matchedNormalizedEmail: this.matchedNormalizedEmail,
+      isBulkUpload: Boolean(this.isBulkUpload),
+      isDoNotContact: Boolean(this.isDoNotContact),
+      attemptedLead: this.attemptedLead,
+      attemptedBy: this.attemptedBy || null,
+      attemptedByName: this.attemptedByName || "Submitting Employee",
+      attemptedAt: this.attemptedAt || new Date(),
+      firstDetectedAt: this.firstDetectedAt || new Date(),
+      latestAttemptAt: this.latestAttemptAt || new Date(),
+      attemptCount: this.attemptCount || 1,
+      duplicateReference: this.duplicateReference || "Direct Lead Submission",
+      sourceActivityId: this.sourceActivityId,
+    };
+    doc.save = async function () {
+      const idx = savedDuplicateRecords.findIndex(
+        (r) => r._id.toString() === doc._id.toString(),
+      );
+      if (idx >= 0) {
+        savedDuplicateRecords[idx] = doc;
+      } else {
+        savedDuplicateRecords.push(doc);
+      }
+      return doc;
+    };
+    const existingIdx = savedDuplicateRecords.findIndex(
+      (r) => r._id.toString() === idObj.toString(),
+    );
+    if (existingIdx >= 0) {
+      savedDuplicateRecords[existingIdx] = doc;
+    } else {
+      savedDuplicateRecords.push(doc);
+    }
+    return doc;
+  };
+  DuplicateRecord.findOne = ((filter: any) => {
+    const match = savedDuplicateRecords.find((r) => matchesDupFilter(r, filter)) || null;
+    const makeChain = () => ({
+      sort: () => makeChain(),
+      lean: () => Promise.resolve(match),
+      then: (resolve: any, reject: any) => Promise.resolve(match).then(resolve, reject),
+    });
+    return makeChain();
+  }) as any;
+  DuplicateRecord.find = ((filter: any) => {
+    const matched = savedDuplicateRecords.filter((r) => matchesDupFilter(r, filter));
+    const makeChain = () => ({
+      select: () => makeChain(),
+      sort: () => makeChain(),
+      lean: () => Promise.resolve(matched),
+      then: (resolve: any, reject: any) => Promise.resolve(matched).then(resolve, reject),
+    });
+    return makeChain();
+  }) as any;
+  DuplicateRecord.countDocuments = ((filter: any) => {
+    const matched = savedDuplicateRecords.filter((r) => matchesDupFilter(r, filter));
+    return Promise.resolve(matched.length);
   }) as any;
 
   // Intercept EnquiryActivity.countDocuments
@@ -987,7 +1122,7 @@ async function runPhase3Tests() {
     );
     enquiriesMap.set(closedDupLead.id, closedDupLead);
 
-    // 3A: Creating enquiry with mobile matching active enquiry -> HTTP 409, logs DUPLICATE_MATCH_DETECTED
+    // 3A: Creating enquiry with mobile matching ACTIVE non-DNC enquiry -> HTTP 409 ACTIVE_LEAD_EXISTS (0 DB writes)
     const dupRes1 = await fetch(`${baseUrl}/api/v1/enquiries`, {
       method: "POST",
       headers: {
@@ -1010,6 +1145,14 @@ async function runPhase3Tests() {
       dupBody1.duplicateType === "MOBILE_MATCH",
       "Duplicate type is MOBILE_MATCH",
     );
+    assert(
+      dupBody1.responseCode === "ACTIVE_LEAD_EXISTS",
+      "Active duplicate returns structured ACTIVE_LEAD_EXISTS responseCode",
+    );
+    assert(
+      dupBody1.hasActiveLead === true && dupBody1.requiresConfirmation === false,
+      "Active non-DNC duplicate flags hasActiveLead=true without requiring Duplicate Data confirmation",
+    );
 
     // Privacy check on response data
     assert(
@@ -1021,25 +1164,19 @@ async function runPhase3Tests() {
       "Privacy: Matched enquiry summary stripped customer email address",
     );
 
-    const dupActivity1 = savedActivities.find(
+    const activeUnconfirmedActivities = savedActivities.filter(
       (a) =>
         a.enquiryId.toString() === activeDupLead.id &&
         a.type === "DUPLICATE_MATCH_DETECTED",
     );
     assert(
-      Boolean(dupActivity1),
-      "Creates DUPLICATE_MATCH_DETECTED activity event on matched active enquiry",
-    );
-    assert(
-      dupActivity1.metadata.matchReason === "MOBILE",
-      "Activity metadata tracks matchReason: MOBILE",
-    );
-    assert(
-      dupActivity1.performedByName === "Sales Agent Alpha",
-      "Activity captures submitting employee name",
+      activeUnconfirmedActivities.length === 0 && savedDuplicateRecords.length === 0,
+      "Active lead protection prevents creating DuplicateRecord or DUPLICATE_MATCH_DETECTED activity",
     );
 
-    // 3B: Creating enquiry with email matching CLOSED enquiry -> HTTP 409, logs DUPLICATE_MATCH_DETECTED on CLOSED enquiry
+    // 3B: Creating enquiry matching CLOSED enquiry:
+    //   1) Unconfirmed returns 409 INACTIVE_LEAD_FOUND (requiresConfirmation: true, 0 DB writes)
+    //   2) Confirmed (confirmAddToDuplicateData: true) persists DuplicateRecord & DUPLICATE_MATCH_DETECTED activity
     const dupRes2 = await fetch(`${baseUrl}/api/v1/enquiries`, {
       method: "POST",
       headers: {
@@ -1056,11 +1193,52 @@ async function runPhase3Tests() {
 
     assert(
       dupRes2.status === 409,
-      "Duplicate email matching CLOSED enquiry returns HTTP 409 Conflict",
+      "Unconfirmed duplicate email matching CLOSED enquiry returns HTTP 409 Conflict",
     );
     assert(
-      dupBody2.isDuplicate === true,
-      "Detects duplicate against CLOSED enquiry",
+      dupBody2.isDuplicate === true &&
+        dupBody2.responseCode === "INACTIVE_LEAD_FOUND" &&
+        dupBody2.requiresConfirmation === true,
+      "Unconfirmed CLOSED enquiry match prompts confirmation with INACTIVE_LEAD_FOUND",
+    );
+    assert(
+      !savedActivities.some(
+        (a) =>
+          a.enquiryId.toString() === closedDupLead.id &&
+          a.type === "DUPLICATE_MATCH_DETECTED",
+      ) && savedDuplicateRecords.length === 0,
+      "Unconfirmed CLOSED enquiry match writes zero DuplicateRecord or DUPLICATE_MATCH_DETECTED events",
+    );
+
+    const dupRes2Confirmed = await fetch(`${baseUrl}/api/v1/enquiries`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${managerToken}`,
+      },
+      body: JSON.stringify({
+        name: "Duplicate Prospect 2",
+        mobile: "9333333333",
+        email: "closed.lead@example.com",
+        confirmAddToDuplicateData: true,
+      }),
+    });
+    const dupBody2Confirmed = (await dupRes2Confirmed.json()) as any;
+
+    assert(
+      dupRes2Confirmed.status === 201 &&
+        dupBody2Confirmed.success === true &&
+        dupBody2Confirmed.responseCode === "DUPLICATE_ADDED",
+      "Confirmed CLOSED duplicate submission returns HTTP 201 DUPLICATE_ADDED",
+    );
+    const savedClosedDupRec = savedDuplicateRecords.find(
+      (r) => r.previousEnquiryId?.toString() === closedDupLead.id,
+    );
+    assert(
+      Boolean(savedClosedDupRec) &&
+        savedClosedDupRec.status === "PENDING" &&
+        savedClosedDupRec.matchReason === "EMAIL",
+      "Confirmed duplicate persists DuplicateRecord with PENDING status and EMAIL matchReason",
     );
 
     const dupActivity2 = savedActivities.find(
@@ -1070,18 +1248,28 @@ async function runPhase3Tests() {
     );
     assert(
       Boolean(dupActivity2),
-      "Creates DUPLICATE_MATCH_DETECTED activity event on matched CLOSED enquiry",
+      "Creates DUPLICATE_MATCH_DETECTED activity event on confirmed matched CLOSED enquiry",
     );
     assert(
       dupActivity2.metadata.matchReason === "EMAIL",
       "Activity metadata tracks matchReason: EMAIL",
     );
     assert(
+      dupActivity2.metadata.matchedEnquiryId === closedDupLead.id &&
+        dupActivity2.metadata.duplicateRecordId === savedClosedDupRec?._id?.toString() &&
+        dupActivity2.metadata.attemptedMobile === "9333333333" &&
+        dupActivity2.metadata.attemptedEmail === "closed.lead@example.com" &&
+        dupActivity2.metadata.reviewStatus === "PENDING_REVIEW",
+      "Activity metadata preserves matchedEnquiryId, duplicateRecordId, attempted contact fields, and reviewStatus",
+    );
+    assert(
       dupActivity2.performedByName === "Manager Lead",
-      "Captures manager name on duplicate event",
+      "Captures manager name on confirmed duplicate event",
     );
 
-    // 3C: Cross-field duplicate (mobile matches Active, email matches Closed) -> logs on BOTH enquiries
+    // 3C: Cross-field duplicate (mobile matches Active, email matches Closed) -> returns 409 IDENTITY_CONFLICT with 0 DB writes
+    const countBeforeCrossField = savedActivities.length;
+    const dupCountBeforeCrossField = savedDuplicateRecords.length;
     const dupRes3 = await fetch(`${baseUrl}/api/v1/enquiries`, {
       method: "POST",
       headers: {
@@ -1101,38 +1289,26 @@ async function runPhase3Tests() {
       "Cross-field collision returns HTTP 409 Conflict",
     );
     assert(
-      dupBody3.duplicateType === "CROSS_FIELD_MATCH",
-      "Identifies CROSS_FIELD_MATCH",
+      dupBody3.duplicateType === "CROSS_FIELD_MATCH" &&
+        dupBody3.responseCode === "IDENTITY_CONFLICT" &&
+        dupBody3.requiresConfirmation === false,
+      "Identifies CROSS_FIELD_MATCH as 409 IDENTITY_CONFLICT without confirmation creation",
     );
     assert(
       dupBody3.data.matchedEnquiries.length === 2,
       "Returns both matched enquiries for manual review",
     );
-
-    // Check duplicate activity created on BOTH enquiries
-    const activeDupEvents = savedActivities.filter(
-      (a) =>
-        a.enquiryId.toString() === activeDupLead.id &&
-        a.type === "DUPLICATE_MATCH_DETECTED",
-    );
-    const closedDupEvents = savedActivities.filter(
-      (a) =>
-        a.enquiryId.toString() === closedDupLead.id &&
-        a.type === "DUPLICATE_MATCH_DETECTED",
-    );
-
     assert(
-      activeDupEvents.length >= 2,
-      "Logged second DUPLICATE_MATCH_DETECTED event on active enquiry",
-    );
-    assert(
-      closedDupEvents.length >= 2,
-      "Logged second DUPLICATE_MATCH_DETECTED event on closed enquiry",
+      savedActivities.length === countBeforeCrossField &&
+        savedDuplicateRecords.length === dupCountBeforeCrossField,
+      "Cross-field collision leaves activities and Duplicate Data unchanged",
     );
 
-    // 3D: Repeated duplicate attempt creates separate event (append-only timeline)
+    // 3D: Repeated duplicate protection:
+    //   - Repeated active duplicate returns 409 ACTIVE_LEAD_EXISTS without activity writes
+    //   - Repeated confirmed CLOSED duplicate returns 409 PENDING_DUPLICATE_EXISTS without duplicate records/activities
     const countBeforeRepeat = savedActivities.length;
-    await fetch(`${baseUrl}/api/v1/enquiries`, {
+    const repeatActiveRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1143,12 +1319,44 @@ async function runPhase3Tests() {
         mobile: "9111111111",
       }),
     });
+    const repeatActiveBody = (await repeatActiveRes.json()) as any;
     assert(
-      savedActivities.length === countBeforeRepeat + 1,
-      "Repeated duplicate attempt logs a new distinct activity",
+      repeatActiveRes.status === 409 &&
+        repeatActiveBody.responseCode === "ACTIVE_LEAD_EXISTS" &&
+        savedActivities.length === countBeforeRepeat,
+      "Repeated unconfirmed active duplicate returns 409 ACTIVE_LEAD_EXISTS with zero extra activity writes",
     );
 
-    // 3E: Consistency & Safety: Partial failure across multiple duplicate matches
+    const dupCountBeforeRepeatConfirmed = savedDuplicateRecords.length;
+    const repeatConfirmedRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${managerToken}`,
+      },
+      body: JSON.stringify({
+        name: "Duplicate Prospect 2 Retry",
+        mobile: "9333333333",
+        email: "closed.lead@example.com",
+        confirmAddToDuplicateData: true,
+      }),
+    });
+    const repeatConfirmedBody = (await repeatConfirmedRes.json()) as any;
+    assert(
+      repeatConfirmedRes.status === 409 &&
+        repeatConfirmedBody.responseCode === "PENDING_DUPLICATE_EXISTS" &&
+        repeatConfirmedBody.requiresConfirmation === false,
+      "Repeated confirmed duplicate attempt returns 409 PENDING_DUPLICATE_EXISTS",
+    );
+    assert(
+      savedDuplicateRecords.length === dupCountBeforeRepeatConfirmed &&
+        savedActivities.length === countBeforeRepeat,
+      "Repeated confirmed duplicate creates zero extra DuplicateRecord or activity rows",
+    );
+
+    // 3E: Consistency & Safety:
+    //   - Cross-field collision does not attempt partial writes across matched leads
+    //   - Audit activity write failure during confirmed duplicate stays isolated without discarding DuplicateRecord persistence
     const partialLeadA = createMockEnquiry(
       {
         name: "Partial Match Lead A",
@@ -1172,17 +1380,8 @@ async function runPhase3Tests() {
     );
     enquiriesMap.set(partialLeadB.id, partialLeadB);
 
-    // Make EnquiryActivity save fail ONLY for Lead B (partial failure)
-    EnquiryActivity.prototype.save = async function (this: any) {
-      if (this.enquiryId?.toString() === partialLeadB.id) {
-        throw new Error(
-          "Simulated database write failure on Lead B duplicate activity",
-        );
-      }
-      return currentActivitySave.call(this);
-    };
-
-    const partialDupRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
+    const actCountBeforePartial = savedActivities.length;
+    const partialCrossRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -1194,30 +1393,57 @@ async function runPhase3Tests() {
         email: "partial.b@example.com", // Matches Lead B
       }),
     });
-    const partialDupBody = (await partialDupRes.json()) as any;
+    const partialCrossBody = (await partialCrossRes.json()) as any;
 
     assert(
-      partialDupRes.status === 500,
-      "Partial audit failure across multiple matches returns HTTP 500",
-    );
-    assert(
-      partialDupBody.success === false,
-      "Does NOT report successful duplicate resolution (409) when audit event write failed",
-    );
-    assert(
-      partialDupBody.error === "Internal Server Error",
-      "Surfaces Internal Server Error",
+      partialCrossRes.status === 409 &&
+        partialCrossBody.responseCode === "IDENTITY_CONFLICT" &&
+        savedActivities.length === actCountBeforePartial,
+      "Cross-field conflict across partialLeadA & partialLeadB returns 409 IDENTITY_CONFLICT with zero writes",
     );
 
-    // Lead A did record an activity, Lead B failed
-    const leadAEvents = savedActivities.filter(
+    // Make EnquiryActivity save fail ONLY for Lead B on confirmed duplicate
+    EnquiryActivity.prototype.save = async function (this: any) {
+      if (this.enquiryId?.toString() === partialLeadB.id) {
+        throw new Error(
+          "Simulated database write failure on Lead B duplicate activity",
+        );
+      }
+      return currentActivitySave.call(this);
+    };
+
+    const partialConfirmRes = await fetch(`${baseUrl}/api/v1/enquiries`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${adminToken}`,
+      },
+      body: JSON.stringify({
+        name: "Confirmed Lead B Duplicate",
+        mobile: "9555555555",
+        email: "partial.b@example.com",
+        confirmAddToDuplicateData: true,
+      }),
+    });
+    const partialConfirmBody = (await partialConfirmRes.json()) as any;
+    const savedPartialDupRec = savedDuplicateRecords.find(
+      (r) => r.previousEnquiryId?.toString() === partialLeadB.id,
+    );
+    const leadBEvents = savedActivities.filter(
       (a) =>
-        a.enquiryId.toString() === partialLeadA.id &&
+        a.enquiryId.toString() === partialLeadB.id &&
         a.type === "DUPLICATE_MATCH_DETECTED",
     );
+
     assert(
-      leadAEvents.length >= 1,
-      "Lead A successfully received duplicate activity before Lead B failed",
+      partialConfirmRes.status === 201 &&
+        partialConfirmBody.responseCode === "DUPLICATE_ADDED" &&
+        Boolean(savedPartialDupRec),
+      "Confirmed duplicate persists DuplicateRecord cleanly even when non-fatal activity audit fails",
+    );
+    assert(
+      leadBEvents.length === 0,
+      "Failed activity save does not insert partial/corrupt DUPLICATE_MATCH_DETECTED activity",
     );
 
     EnquiryActivity.prototype.save = currentActivitySave;
@@ -1432,6 +1658,11 @@ async function runPhase3Tests() {
     EnquiryActivity.find = originalActivityFind;
     EnquiryActivity.countDocuments = originalActivityCount;
     EnquiryActivity.prototype.save = originalActivitySave;
+    (DuplicateRecord as any)._isMocked = originalDupIsMocked;
+    DuplicateRecord.findOne = originalDupFindOne;
+    DuplicateRecord.find = originalDupFind;
+    DuplicateRecord.countDocuments = originalDupCountDocuments;
+    DuplicateRecord.prototype.save = originalDupSave;
 
     if (server) {
       server.close();

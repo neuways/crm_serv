@@ -31,6 +31,31 @@ export const AUTO_CURRENT_TIMESTAMP_OUTCOMES = new Set<FollowUpOutcome>([
   "SWITCHED_OFF",
 ]);
 
+export const AUTO_RETRY_DELAY_MINUTES = 60;
+
+export function computeAutoRetrySchedule(
+  baseTime: Date = new Date(),
+  delayMinutes: number = AUTO_RETRY_DELAY_MINUTES,
+  timeZone: string = getBusinessTimezone(),
+): {
+  dateKey: string;
+  time24: string;
+  utcDate: Date;
+} {
+  const safeBase =
+    baseTime instanceof Date && !isNaN(baseTime.getTime())
+      ? baseTime
+      : new Date();
+  const utcDate = new Date(safeBase.getTime() + delayMinutes * 60_000);
+  const parts = getZonedDateTimeParts(utcDate, timeZone);
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  return {
+    dateKey: parts.dateKey,
+    time24: `${pad2(parts.hour)}:${pad2(parts.minute)}`,
+    utcDate,
+  };
+}
+
 /**
  * Terminal closure outcomes where the server automatically records the exact current timestamp (IST)
  * without creating another follow-up reminder.
@@ -414,10 +439,17 @@ export function validateOutcomeSchedulePolicy(params: {
       : new Date();
 
   if (AUTO_CURRENT_TIMESTAMP_OUTCOMES.has(params.outcome)) {
+    const autoRetry = computeAutoRetrySchedule(
+      serverNow,
+      AUTO_RETRY_DELAY_MINUTES,
+    );
     return {
       ok: true,
       mode: "AUTO_CURRENT",
       serverNow,
+      nextFollowUpDateKey: autoRetry.dateKey,
+      nextFollowUpTime: autoRetry.time24,
+      nextFollowUpUtc: autoRetry.utcDate,
     };
   }
 

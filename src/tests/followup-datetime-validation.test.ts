@@ -171,8 +171,23 @@ async function runTests() {
   }
 
   for (const autoOutcome of ["NO_ANSWER", "SWITCHED_OFF"] as FollowUpOutcome[]) {
-    const res = validateOutcomeSchedulePolicy({ outcome: autoOutcome, now });
-    check(res.ok && res.mode === "AUTO_CURRENT" && !res.nextFollowUpDateKey && !res.nextFollowUpTime, `Auto current outcome ${autoOutcome}: accepted without manual date/time and sets no next follow-up`);
+    const res = validateOutcomeSchedulePolicy({
+      outcome: autoOutcome,
+      nextFollowUpDate: yesterdayKey,
+      nextFollowUpTime: "09:00",
+      now,
+    });
+    const expectedRetryUtc = new Date(now.getTime() + 60 * 60_000);
+    const expectedRetryParts = getZonedDateTimeParts(expectedRetryUtc, "Asia/Kolkata");
+    const expectedRetryTime = `${pad2(expectedRetryParts.hour)}:${pad2(expectedRetryParts.minute)}`;
+    check(
+      res.ok &&
+        res.mode === "AUTO_CURRENT" &&
+        res.nextFollowUpDateKey === expectedRetryParts.dateKey &&
+        res.nextFollowUpTime === expectedRetryTime &&
+        Boolean(res.nextFollowUpUtc),
+      `Auto +1h outcome ${autoOutcome}: ignores manipulated past date and computes serverNow + 60m (${expectedRetryParts.dateKey} ${expectedRetryTime})`,
+    );
   }
 
   for (const closureOutcome of ["NOT_INTERESTED", "JUNK", "DEAL_LOST", "BOOKED_OUTER_SIDE"] as FollowUpOutcome[]) {
@@ -410,11 +425,9 @@ async function runTests() {
       check(nextNotifCalls.length === beforeNextNotifs + 1, "Sends next-follow-up notification once");
     }
 
-    // NO_ANSWER & SWITCHED_OFF: unlimited attempts, exact server IST timestamp, NO retry task/reminder
+    // NO_ANSWER & SWITCHED_OFF: unlimited attempts, exact server IST timestamp + auto +60m retry task & reminder
     {
       const lead = seedLead();
-      const beforeTasks = taskStore.length;
-      const beforeJobs = scheduleJobCalls.length;
       const beforeActs = activityStore.length;
 
       const r1 = await service.logQuickActivity(lead._id.toString(), { purpose: "CALL", outcome: "NO_ANSWER", notes: "Attempt 1" }, salesActor);
@@ -423,9 +436,17 @@ async function runTests() {
 
       check(r1.success && r2.success && r3.success, "NO_ANSWER and SWITCHED_OFF allow unlimited attempts with no manual date/time");
       check(lead.status === "ACTIVE", "NO_ANSWER / SWITCHED_OFF never auto-close the lead");
-      check(!lead.nextFollowUpDate && !lead.nextFollowUpTime, "NO_ANSWER / SWITCHED_OFF never persist current timestamp as nextFollowUpDate/Time");
-      check(taskStore.length === beforeTasks, "NO_ANSWER / SWITCHED_OFF create zero retry tasks");
-      check(scheduleJobCalls.length === beforeJobs, "NO_ANSWER / SWITCHED_OFF create zero immediately overdue reminder jobs");
+      check(Boolean(lead.nextFollowUpDate && lead.nextFollowUpTime && lead.nextFollowUpAt), "NO_ANSWER / SWITCHED_OFF schedule automatic +1h nextFollowUpDate/Time/At");
+      const activeAutoTasks = taskStore.filter(
+        (t) =>
+          t.enquiryId.toString() === lead._id.toString() &&
+          ["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(t.status),
+      );
+      check(activeAutoTasks.length === 1, `NO_ANSWER / SWITCHED_OFF maintain exactly 1 active retry task across consecutive attempts (found ${activeAutoTasks.length})`);
+      const expectedNextMs = (r3.activity?.createdAt ? new Date(r3.activity.createdAt).getTime() : Date.now()) + 60 * 60_000;
+      const actualNextMs = new Date(lead.nextFollowUpAt).getTime();
+      check(Math.abs(actualNextMs - expectedNextMs) <= 65_000, "NO_ANSWER / SWITCHED_OFF nextFollowUpAt is ~60 minutes after submission");
+      check(scheduleJobCalls.length >= 1, "NO_ANSWER / SWITCHED_OFF schedule FCM reminder job for +1h retry task");
       check(activityStore.length === beforeActs + 3, "Every NO_ANSWER / SWITCHED_OFF attempt records its own history entry");
       const lastAct = activityStore[activityStore.length - 1];
       check(Boolean(lastAct.metadata?.recordedAt && lastAct.metadata?.recordedAtIst), "Activity records exact server timestamp and IST display string");

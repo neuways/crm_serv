@@ -261,6 +261,7 @@ export const ALL_CLOSURE_REASONS = Array.from(
 ) as string[];
 
 export const DATA_CALLING_LEAD_SOURCE = "DATA_CALLING" as const;
+export const SERPAPI_LEAD_SOURCE = "SerpApi" as const;
 export const DEFAULT_LEAD_SOURCE = "Website Enquiry" as const;
 
 export const LEAD_SOURCE_OPTIONS = [
@@ -272,6 +273,7 @@ export const LEAD_SOURCE_OPTIONS = [
   { value: "Digital Campaign", label: "Digital Ad Campaign" },
   { value: "Social Media", label: "Social Media" },
   { value: DATA_CALLING_LEAD_SOURCE, label: "Data Calling" },
+  { value: SERPAPI_LEAD_SOURCE, label: "SerpApi" },
 ] as const;
 
 export const KNOWN_LEAD_SOURCE_VALUES = [
@@ -283,6 +285,7 @@ export const KNOWN_LEAD_SOURCE_VALUES = [
   "Digital Campaign",
   "Social Media",
   DATA_CALLING_LEAD_SOURCE,
+  SERPAPI_LEAD_SOURCE,
 ] as const;
 
 export type KnownLeadSource = (typeof KNOWN_LEAD_SOURCE_VALUES)[number];
@@ -297,6 +300,7 @@ export const LEAD_SOURCE_LABELS: Record<KnownLeadSource, string> = {
   "Digital Campaign": "Digital Ad Campaign",
   "Social Media": "Social Media",
   DATA_CALLING: "Data Calling",
+  SerpApi: "SerpApi",
 };
 
 /**
@@ -334,6 +338,49 @@ export interface IRejectionDetails {
   rejectedByName?: string;
   rejectedAt: Date;
   previousStage: WorkflowStage;
+}
+
+export type LeadOrigin = "MANUAL" | "AUTOMATION";
+
+export interface IAutomationMetadata {
+  provider: string;
+  searchEngine: "Google Maps" | "Google Search" | string;
+  externalRecordId?: string;
+  automationProspectId?: string;
+  automationRunId?: string;
+  businessName?: string;
+  businessLocality?: string;
+  requestedLocation?: string;
+  googlePlaceId?: string;
+  importedAt?: Date;
+  prospectType?: string;
+  email?: string;
+  leadType?: string;
+  sourceSubtype?: string;
+  propertyType?: string;
+  requirementType?: string;
+  originalSourceUrl?: string;
+  sourceDomain?: string;
+  evidenceExcerpt?: string;
+  publishedDate?: string;
+  verificationStatus?: string;
+  placeId?: string;
+  dataId?: string;
+  cid?: string;
+  businessCategory?: string;
+  businessAddress?: string;
+  city?: string;
+  state?: string;
+  website?: string;
+  googleMapsUrl?: string;
+  rating?: number;
+  reviewCount?: number;
+  searchKeyword?: string;
+  searchLocation?: string;
+  originalPhone?: string;
+  fetchedAt?: Date;
+  runId?: string;
+  prospectId?: string;
 }
 
 export interface IEnquiry extends Document {
@@ -390,6 +437,8 @@ export interface IEnquiry extends Document {
   nextFollowUpDate?: Date;
   nextFollowUpTime?: string;
   nextFollowUpAt?: Date;
+  leadOrigin?: LeadOrigin;
+  automationMetadata?: IAutomationMetadata;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -901,6 +950,60 @@ const enquirySchema = new Schema<IEnquiry>(
     },
     nextFollowUpAt: {
       type: Date,
+    },
+    leadOrigin: {
+      type: String,
+      enum: ["MANUAL", "AUTOMATION"],
+      required: false,
+      default: undefined,
+      index: true,
+    },
+    automationMetadata: {
+      type: new Schema<IAutomationMetadata>(
+        {
+          provider: { type: String, trim: true },
+          searchEngine: { type: String, trim: true },
+          externalRecordId: { type: String, trim: true },
+          automationProspectId: { type: String, trim: true },
+          automationRunId: { type: String, trim: true },
+          businessName: { type: String, trim: true },
+          businessLocality: { type: String, trim: true },
+          requestedLocation: { type: String, trim: true },
+          googlePlaceId: { type: String, trim: true },
+          importedAt: { type: Date },
+          prospectType: { type: String, trim: true },
+          email: { type: String, trim: true },
+          leadType: { type: String, trim: true },
+          sourceSubtype: { type: String, trim: true },
+          propertyType: { type: String, trim: true },
+          requirementType: { type: String, trim: true },
+          originalSourceUrl: { type: String, trim: true },
+          sourceDomain: { type: String, trim: true },
+          evidenceExcerpt: { type: String, trim: true },
+          publishedDate: { type: String, trim: true },
+          verificationStatus: { type: String, trim: true },
+          placeId: { type: String, trim: true },
+          dataId: { type: String, trim: true },
+          cid: { type: String, trim: true },
+          businessCategory: { type: String, trim: true },
+          businessAddress: { type: String, trim: true },
+          city: { type: String, trim: true },
+          state: { type: String, trim: true },
+          website: { type: String, trim: true },
+          googleMapsUrl: { type: String, trim: true },
+          rating: { type: Number },
+          reviewCount: { type: Number },
+          searchKeyword: { type: String, trim: true },
+          searchLocation: { type: String, trim: true },
+          originalPhone: { type: String, trim: true },
+          fetchedAt: { type: Date },
+          runId: { type: String, trim: true },
+          prospectId: { type: String, trim: true },
+        },
+        { _id: false },
+      ),
+      required: false,
+      default: undefined,
     },
   },
   {

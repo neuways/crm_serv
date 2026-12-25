@@ -140,7 +140,7 @@ const ENQUIRY_EXPORT_PROJECTION = [
   'updatedAt',
 ].join(' ');
 
-const toIdString = (raw: unknown): string => {
+export const toIdString = (raw: unknown): string => {
   if (!raw) return '';
   if (typeof raw === 'string') return raw.trim();
   if (raw instanceof Types.ObjectId) return raw.toString();
@@ -155,7 +155,7 @@ const toIdString = (raw: unknown): string => {
   return '';
 };
 
-const toValidDate = (raw: unknown): Date | null => {
+export const toValidDate = (raw: unknown): Date | null => {
   if (!raw) return null;
   const d = raw instanceof Date ? raw : new Date(raw as string | number);
   return isNaN(d.getTime()) ? null : d;
@@ -883,7 +883,20 @@ export function buildLeadExportRows(params: {
       leadName: typeof enq.name === 'string' ? enq.name.trim() : '',
       mobileNumber: exportedMobile,
       emailAddress: shouldMaskMobile ? '' : rawEmail,
-      leadSource: formatLeadSourceLabel(enq.source) || '',
+      leadSource: (() => {
+        const base = formatLeadSourceLabel(enq.source) || '';
+        const meta = (enq as any).automationMetadata;
+        const engine = typeof meta?.searchEngine === 'string' ? meta.searchEngine.trim() : '';
+        if (engine) {
+          const providerLabel =
+            base ||
+            (typeof meta?.provider === 'string' && meta.provider.toLowerCase() === 'serpapi'
+              ? 'SerpApi'
+              : meta?.provider || 'Automation');
+          return `${providerLabel} · ${engine}`;
+        }
+        return base;
+      })(),
       interestedProject:
         (typeof enq.projectName === 'string' && enq.projectName.trim()) ||
         (typeof enq.siteVisitPlan?.projectName === 'string' &&

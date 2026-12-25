@@ -214,7 +214,7 @@ function crc32(buf: Buffer): number {
   return (crc ^ 0xffffffff) >>> 0;
 }
 
-interface ZipEntry {
+export interface ZipEntry {
   name: string;
   nameBuf: Buffer;
   method: number;
@@ -226,7 +226,7 @@ interface ZipEntry {
   externalAttrs: number;
 }
 
-function readZipEntries(zipBuf: Buffer): ZipEntry[] {
+export function readZipEntries(zipBuf: Buffer): ZipEntry[] {
   // Locate End of Central Directory (signature 0x06054b50)
   let eocdOffset = -1;
   for (let i = zipBuf.length - 22; i >= Math.max(0, zipBuf.length - 65557); i -= 1) {
@@ -285,7 +285,7 @@ function readZipEntries(zipBuf: Buffer): ZipEntry[] {
   return entries;
 }
 
-function writeZipEntries(entries: ZipEntry[]): Buffer {
+export function writeZipEntries(entries: ZipEntry[]): Buffer {
   const localParts: Buffer[] = [];
   const cdParts: Buffer[] = [];
   let offset = 0;
@@ -343,7 +343,7 @@ function writeZipEntries(entries: ZipEntry[]): Buffer {
   return Buffer.concat([...localParts, cdBuf, eocd]);
 }
 
-function replaceZipEntryXml(entry: ZipEntry, xml: string): ZipEntry {
+export function replaceZipEntryXml(entry: ZipEntry, xml: string): ZipEntry {
   const raw = Buffer.from(xml, 'utf8');
   const deflated = zlib.deflateRawSync(raw);
   return {
@@ -355,7 +355,7 @@ function replaceZipEntryXml(entry: ZipEntry, xml: string): ZipEntry {
   };
 }
 
-function readZipEntryXml(entry: ZipEntry): string {
+export function readZipEntryXml(entry: ZipEntry): string {
   if (entry.method === 0) return entry.compressed.toString('utf8');
   return zlib.inflateRawSync(entry.compressed).toString('utf8');
 }
@@ -628,15 +628,15 @@ function applyStylesAndFreezeToSheetXml(
   return updated;
 }
 
-function setTextCell(ws: xlsx.WorkSheet, addr: string, value: string): void {
+export function setTextCell(ws: xlsx.WorkSheet, addr: string, value: string): void {
   ws[addr] = { t: 's', v: value, z: '@' };
 }
 
-function setNumberCell(ws: xlsx.WorkSheet, addr: string, value: number, z: string): void {
+export function setNumberCell(ws: xlsx.WorkSheet, addr: string, value: number, z: string): void {
   ws[addr] = { t: 'n', v: value, z };
 }
 
-function setDateTimeCell(
+export function setDateTimeCell(
   ws: xlsx.WorkSheet,
   addr: string,
   value: Date | null,

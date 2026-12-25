@@ -4,6 +4,8 @@ import { env } from "./config/env.js";
 import { enquiryService } from "./services/enquiry.service.js";
 import { bulkImportService } from "./services/bulk-import.service.js";
 import { notificationSchedulerService } from "./services/notification-scheduler.service.js";
+import { leadAutomationService } from "./modules/lead-automation/services/lead-automation.service.js";
+import { leadAutomationScheduler } from "./modules/lead-automation/jobs/lead-automation.scheduler.js";
 
 const startServer = async () => {
   // Fail-Fast: Require successful database connection before starting HTTP listener
@@ -49,6 +51,9 @@ const startServer = async () => {
         console.warn('[Neuways CRM] Bulk import recovery warning:', recErr);
       });
       notificationSchedulerService.start();
+      // Always check persisted MongoDB Admin automation state on boot so active
+      // automation recovers seamlessly (intentionally paused stays paused).
+      leadAutomationScheduler.start();
     }, 3_000);
     if (typeof startupJobsTimer.unref === "function") {
       startupJobsTimer.unref();
@@ -60,6 +65,7 @@ const startServer = async () => {
       `\n[Neuways CRM] Received ${signal}. Shutting down gracefully...`,
     );
     notificationSchedulerService.stop();
+    leadAutomationScheduler.stop();
     server.close(async () => {
       await disconnectDB();
       console.log("[Neuways CRM] HTTP server closed.");

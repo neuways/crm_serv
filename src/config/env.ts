@@ -35,6 +35,14 @@ const envSchema = z.object({
     .enum(["development", "test", "production"])
     .default("development"),
   CLIENT_ORIGIN: z.string().default("http://localhost:5173"),
+  TRUST_PROXY_HOPS: z
+    .string()
+    .optional()
+    .transform((val) => {
+      if (val === undefined || val.trim() === "") return undefined;
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 0 && parsed <= 5 ? parsed : undefined;
+    }),
   MONGODB_URI: z
     .string()
     .min(1, { message: "MONGODB_URI is required and cannot be empty" })
@@ -91,6 +99,69 @@ const envSchema = z.object({
       const parsed = parseInt(val, 10);
       return Number.isFinite(parsed) && parsed >= 10 && parsed <= 200 ? parsed : 50;
     }),
+  // Lead Automation — Phase 1: SerpApi Integration (feature-flagged, safe defaults)
+  SERPAPI_API_KEY: z
+    .string()
+    .trim()
+    .optional()
+    .transform((val) => (val && val.length > 0 ? val : undefined)),
+  LEAD_AUTOMATION_ENABLED: z
+    .string()
+    .default("false")
+    .transform((val) => val.trim().toLowerCase() === "true"),
+  LEAD_AUTOMATION_DRY_RUN: z
+    .string()
+    .default("true")
+    .transform((val) => val.trim().toLowerCase() !== "false"),
+  LEAD_AUTOMATION_AUTO_IMPORT: z
+    .string()
+    .default("false")
+    .transform((val) => val.trim().toLowerCase() === "true"),
+  LEAD_AUTOMATION_SCHEDULER_ENABLED: z
+    .string()
+    .default("false")
+    .transform((val) => val.trim().toLowerCase() === "true"),
+  SERPAPI_TARGET_CITY: z.string().trim().min(1).default("Delhi NCR"),
+  SERPAPI_MAX_SEARCHES_PER_RUN: z
+    .string()
+    .default("1")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 1 && parsed <= 5 ? parsed : 1;
+    }),
+  SERPAPI_DAILY_LIMIT: z
+    .string()
+    .default("6")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 0 && parsed <= 250 ? parsed : 6;
+    }),
+  SERPAPI_HOURLY_LIMIT: z
+    .string()
+    .default("50")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 0 && parsed <= 50 ? parsed : 50;
+    }),
+  SERPAPI_MONTHLY_LIMIT: z
+    .string()
+    .default("220")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 0 && parsed <= 250 ? parsed : 220;
+    }),
+  LEAD_AUTOMATION_INTERVAL_HOURS: z
+    .string()
+    .default("1")
+    .transform((val) => {
+      const parsed = parseInt(val, 10);
+      return Number.isFinite(parsed) && parsed >= 1 && parsed <= 24 ? parsed : 1;
+    }),
+  LEAD_AUTOMATION_TIMEZONE: z.string().trim().min(1).default("Asia/Kolkata"),
+  LEAD_AUTOMATION_ASSIGNMENT_MODE: z
+    .string()
+    .default("UNASSIGNED")
+    .transform(() => "UNASSIGNED" as const),
 });
 
 const parseEnv = () => {

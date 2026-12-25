@@ -4,6 +4,7 @@ import { enquiryService } from "../services/enquiry.service.js";
 import { Enquiry, IEnquiry } from "../models/enquiry.model.js";
 import { User, IUser } from "../models/user.model.js";
 import { EnquiryActivity } from "../models/enquiry-activity.model.js";
+import { FollowUpTask } from "../models/follow-up-task.model.js";
 
 interface MockEnquiryDoc {
   _id: Types.ObjectId;
@@ -612,7 +613,7 @@ async function runTransactionHelperTests() {
     }
   }
 
-  // 3B: Multiple duplicate events: all-or-nothing guarantee under transaction
+  // 3B: Cross-field duplicate protection (zero writes) & multi-write transaction abort/rollback guarantee
   {
     const origReadyState = mongoose.connection.readyState;
     const origClient = (mongoose.connection as any).client;
@@ -625,26 +626,42 @@ async function runTransactionHelperTests() {
     };
 
     let transactionAborted: boolean = false;
+    let sessionEnded: boolean = false;
+    let txAttempts = 0;
+    const stagedWrites: Array<{ kind: string; id: string }> = [];
+    let committedWrites: Array<{ kind: string; id: string }> = [];
+
     const mockSession = {
       withTransaction: async (cb: () => Promise<any>) => {
+        txAttempts++;
+        stagedWrites.length = 0;
         try {
-          return await cb();
+          const out = await cb();
+          committedWrites = [...stagedWrites];
+          return out;
         } catch (err) {
           transactionAborted = true;
+          stagedWrites.length = 0;
           throw err;
         }
       },
-      endSession: async () => {},
+      endSession: async () => {
+        sessionEnded = true;
+      },
     };
     const origStartSession = mongoose.startSession;
     mongoose.startSession = (async () => mockSession as any) as any;
 
-    const matchLeadA = createMockEnquiry({
-      name: "Dup Match A",
-      mobile: "9111111111",
-      normalizedMobile: "+919111111111",
-      status: "ACTIVE",
-    });
+    const txSaveTracker = { sessions: [] as (ClientSession | undefined)[] };
+    const matchLeadA = createMockEnquiry(
+      {
+        name: "Dup Match A",
+        mobile: "9111111111",
+        normalizedMobile: "+919111111111",
+        status: "ACTIVE",
+      },
+      txSaveTracker,
+    );
     const matchLeadB = createMockEnquiry({
       name: "Dup Match B",
       email: "dup.b@example.com",
@@ -653,23 +670,46 @@ async function runTransactionHelperTests() {
       isActive: false,
     });
 
+    let duplicateCreateCalls = 0;
     const origEnquiryFind = Enquiry.find;
+    const origEnquiryFindById = Enquiry.findById;
+    const origEnquiryCreate = Enquiry.create;
+    const origTaskFind = FollowUpTask.find;
+    const origActivitySave = EnquiryActivity.prototype.save;
+
     Enquiry.find = (() => ({
       populate: () => Promise.resolve([matchLeadA, matchLeadB]),
     })) as any;
+    Enquiry.findById = ((id: any) =>
+      Promise.resolve(
+        id?.toString() === matchLeadA.id ? matchLeadA : null,
+      )) as any;
+    Enquiry.create = (async () => {
+      duplicateCreateCalls++;
+      throw new Error("Enquiry.create must not run on duplicate collision");
+    }) as any;
+    FollowUpTask.find = (() => Promise.resolve([])) as any;
 
-    const savedInTx: string[] = [];
-    const origActivitySave = EnquiryActivity.prototype.save;
-    EnquiryActivity.prototype.save = async function (this: any) {
-      if (this.enquiryId?.toString() === matchLeadB.id) {
-        throw new Error("Storage write error on second duplicate event");
+    let secondWriteFailureTriggered = false;
+    let nonTxActivitySaves = 0;
+    EnquiryActivity.prototype.save = async function (this: any, options?: any) {
+      if (options?.session !== mockSession) {
+        nonTxActivitySaves++;
       }
-      savedInTx.push(this.enquiryId?.toString());
+      if (this.type === "LEAD_REJECTED") {
+        secondWriteFailureTriggered = true;
+        throw new Error("Storage write error on second rejection activity");
+      }
+      stagedWrites.push({
+        kind: String(this.type || "ACTIVITY"),
+        id: this.enquiryId?.toString() || "",
+      });
       return this;
     };
 
     try {
-      await enquiryService.createEnquiry(
+      // Part 1: Current duplicate contract rejects cross-field collision cleanly with 409 and zero DB writes
+      const dupRes = await enquiryService.createEnquiry(
         {
           name: "New Prospect Cross Match",
           mobile: "9111111111",
@@ -683,17 +723,56 @@ async function runTransactionHelperTests() {
         },
       );
       assert(
-        false,
-        "Should have thrown error on aborted duplicate transaction",
+        dupRes.success === false &&
+          (dupRes as any).statusCode === 409 &&
+          (dupRes as any).responseCode === "IDENTITY_CONFLICT" &&
+          (dupRes as any).duplicateType === "CROSS_FIELD_MATCH",
+        "Cross-field duplicate createEnquiry returns documented 409 IDENTITY_CONFLICT",
       );
-    } catch (err: any) {
+      assert(
+        duplicateCreateCalls === 0 && stagedWrites.length === 0 && committedWrites.length === 0,
+        "No duplicate enquiry or activity is created on duplicate collision",
+      );
+
+      // Part 2: Multi-write transaction aborts atomically when second write fails inside withOptionalTransaction
+      const rejRes = await enquiryService.rejectEnquiry(
+        matchLeadA.id,
+        { reason: "Not interested", remarks: "Simulated mid-transaction write failure" },
+        {
+          id: adminUser.id,
+          email: adminUser.email,
+          name: adminUser.name,
+          role: adminUser.role,
+        },
+      );
+      assert(
+        Boolean(secondWriteFailureTriggered),
+        "Intended database write failure inside multi-write transaction was triggered",
+      );
       assert(
         Boolean(transactionAborted),
-        "Transaction was aborted when Lead B activity failed",
+        "Transaction was aborted when second activity write failed",
       );
       assert(
-        err.message.includes("Storage write error on second duplicate event"),
-        "Propagates original transaction abort error",
+        Boolean(sessionEnded),
+        "Transaction session was properly terminated after abort",
+      );
+      assert(
+        txAttempts === 1 &&
+          nonTxActivitySaves === 0 &&
+          txSaveTracker.sessions.length === 1 &&
+          txSaveTracker.sessions[0] === (mockSession as any),
+        "Failed transaction never silently retried as non-transactional writes",
+      );
+      assert(
+        committedWrites.length === 0,
+        "No partial committed database writes remain after transaction abort",
+      );
+      assert(
+        rejRes.success === false &&
+          rejRes.statusCode === 500 &&
+          rejRes.message === "Failed to persist lead rejection",
+        "Caller receives documented transactional failure response",
       );
     } finally {
       Object.defineProperty(mongoose.connection, "readyState", {
@@ -703,6 +782,9 @@ async function runTransactionHelperTests() {
       (mongoose.connection as any).client = origClient;
       mongoose.startSession = origStartSession;
       Enquiry.find = origEnquiryFind;
+      Enquiry.findById = origEnquiryFindById;
+      Enquiry.create = origEnquiryCreate;
+      FollowUpTask.find = origTaskFind;
       EnquiryActivity.prototype.save = origActivitySave;
     }
   }

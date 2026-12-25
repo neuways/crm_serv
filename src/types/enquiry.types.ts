@@ -28,12 +28,15 @@ import {
   JourneyMilestoneKey,
   IJourneyMilestoneRecord,
   DATA_CALLING_LEAD_SOURCE,
+  SERPAPI_LEAD_SOURCE,
   DEFAULT_LEAD_SOURCE,
   LEAD_SOURCE_OPTIONS,
   KNOWN_LEAD_SOURCE_VALUES,
   KnownLeadSource,
   LeadSource,
   LEAD_SOURCE_LABELS,
+  LeadOrigin,
+  IAutomationMetadata,
   normalizeLeadSource,
   formatLeadSourceLabel,
 } from "../models/enquiry.model.js";
@@ -57,12 +60,15 @@ export {
   JourneyMilestoneKey,
   IJourneyMilestoneRecord,
   DATA_CALLING_LEAD_SOURCE,
+  SERPAPI_LEAD_SOURCE,
   DEFAULT_LEAD_SOURCE,
   LEAD_SOURCE_OPTIONS,
   KNOWN_LEAD_SOURCE_VALUES,
   KnownLeadSource,
   LeadSource,
   LEAD_SOURCE_LABELS,
+  LeadOrigin,
+  IAutomationMetadata,
   normalizeLeadSource,
   formatLeadSourceLabel,
 };
@@ -568,13 +574,33 @@ export interface ListEnquiriesQuery {
   assignedTo?: string;
   excludeAssignedTo?: string;
   managerId?: string;
+  teamLeaderId?: string;
   project?: string;
   includeProjects?: boolean | string;
   compact?: "dropdown" | string;
+  leadOrigin?: "MANUAL" | "AUTOMATION" | "ALL" | string;
+  automationProvider?: string;
+  automationSearchEngine?: string;
+  automationCategory?: string;
+  automationLocation?: string;
+  automationVerificationStatus?: string;
+  fetchedDateFrom?: string;
+  fetchedDateTo?: string;
+  importedDateFrom?: string;
+  importedDateTo?: string;
+  sortBy?: "updatedAt" | "createdAt" | "lastFollowUpAt" | "importRowNumber";
+  sortOrder?: "asc" | "desc";
+  sortMode?: "MIXED" | "LATEST" | "OLDEST" | "CATEGORY" | "LOCATION";
   period?: DashboardDatePeriod;
   dateField?: "createdAt" | "updatedAt" | "nextFollowUpDate";
   startDate?: string;
   endDate?: string;
+}
+
+export interface UnassignedOriginCounts {
+  total: number;
+  manual: number;
+  automation: number;
 }
 
 export interface ListEnquiriesResult {
@@ -582,6 +608,7 @@ export interface ListEnquiriesResult {
   enquiries: IEnquiry[];
   pagination: ActivityPaginationMetadata;
   availableProjects?: string[];
+  unassignedCounts?: UnassignedOriginCounts;
 }
 
 export interface UpdateEnquiryInput {

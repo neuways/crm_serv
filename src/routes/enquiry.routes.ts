@@ -34,6 +34,20 @@ enquiryRouter.get(
   enquiryController.exportAllLeads,
 );
 
+// GET/POST /api/v1/enquiries/export/unassigned - Protected: ADMIN only - Export unassigned leads (.xlsx)
+enquiryRouter.get(
+  "/export/unassigned",
+  requireAuth,
+  requireRole("ADMIN"),
+  enquiryController.exportUnassignedLeads,
+);
+enquiryRouter.post(
+  "/export/unassigned",
+  requireAuth,
+  requireRole("ADMIN"),
+  enquiryController.exportUnassignedLeads,
+);
+
 // GET /api/v1/enquiries/follow-ups/schedule - Protected: Retrieve simplified Pending / Today / Future follow-up buckets
 enquiryRouter.get(
   "/follow-ups/schedule",
@@ -145,6 +159,14 @@ enquiryRouter.get(
   requireAuth,
   requireRole("ADMIN", "MANAGER", "TEAM_LEADER", "SALES"),
   enquiryController.getManagers,
+);
+
+// GET /api/v1/enquiries/hierarchy-filter-options - Protected: Role-scoped employee directory for hierarchy lead filtering
+enquiryRouter.get(
+  "/hierarchy-filter-options",
+  requireAuth,
+  requireRole("ADMIN", "MANAGER", "TEAM_LEADER"),
+  enquiryController.getHierarchyFilterOptions,
 );
 
 // GET /api/v1/enquiries/team - Protected: Retrieve team performance metrics (ADMIN, MANAGER & personal metrics for SALES)

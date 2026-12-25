@@ -19,6 +19,8 @@ import {
   LeadExportHttpError,
   leadExportService,
 } from "../services/lead-export.service.js";
+import { unassignedExportService } from "../services/unassigned-export.service.js";
+import type { UnassignedExportScope } from "../utils/unassignedExcelBuilder.js";
 
 /**
  * Zod schema for enquiry assignment payload validation.
@@ -990,12 +992,70 @@ export class EnquiryController {
         | string
         | undefined;
       const managerId = req.query.managerId as string | undefined;
+      const teamLeaderId =
+        typeof req.query.teamLeaderId === "string" &&
+        req.query.teamLeaderId.trim()
+          ? req.query.teamLeaderId.trim()
+          : undefined;
       const project = req.query.project as string | undefined;
       const includeProjects =
         req.query.includeProjects === "true" ? true : undefined;
       const compact =
         typeof req.query.compact === "string" && req.query.compact.trim()
           ? req.query.compact.trim()
+          : undefined;
+      const rawLeadOrigin =
+        typeof req.query.leadOrigin === "string" && req.query.leadOrigin.trim()
+          ? req.query.leadOrigin.trim().toUpperCase()
+          : undefined;
+      const leadOrigin =
+        rawLeadOrigin === "MANUAL" || rawLeadOrigin === "AUTOMATION"
+          ? rawLeadOrigin
+          : undefined;
+      const automationProvider =
+        typeof req.query.automationProvider === "string" &&
+        req.query.automationProvider.trim()
+          ? req.query.automationProvider.trim()
+          : undefined;
+      const automationSearchEngine =
+        typeof req.query.automationSearchEngine === "string" &&
+        req.query.automationSearchEngine.trim()
+          ? req.query.automationSearchEngine.trim()
+          : undefined;
+      const automationCategory =
+        typeof req.query.automationCategory === "string" &&
+        req.query.automationCategory.trim()
+          ? req.query.automationCategory.trim()
+          : undefined;
+      const automationLocation =
+        typeof req.query.automationLocation === "string" &&
+        req.query.automationLocation.trim()
+          ? req.query.automationLocation.trim()
+          : undefined;
+      const automationVerificationStatus =
+        typeof req.query.automationVerificationStatus === "string" &&
+        req.query.automationVerificationStatus.trim()
+          ? req.query.automationVerificationStatus.trim()
+          : undefined;
+      const fetchedDateFrom =
+        typeof req.query.fetchedDateFrom === "string" &&
+        req.query.fetchedDateFrom.trim()
+          ? req.query.fetchedDateFrom.trim()
+          : undefined;
+      const fetchedDateTo =
+        typeof req.query.fetchedDateTo === "string" &&
+        req.query.fetchedDateTo.trim()
+          ? req.query.fetchedDateTo.trim()
+          : undefined;
+      const importedDateFrom =
+        typeof req.query.importedDateFrom === "string" &&
+        req.query.importedDateFrom.trim()
+          ? req.query.importedDateFrom.trim()
+          : undefined;
+      const importedDateTo =
+        typeof req.query.importedDateTo === "string" &&
+        req.query.importedDateTo.trim()
+          ? req.query.importedDateTo.trim()
           : undefined;
       const rawStage =
         typeof req.query.currentStage === "string"
@@ -1023,6 +1083,18 @@ export class EnquiryController {
       const sortOrder =
         rawSortOrder === "asc" || rawSortOrder === "desc"
           ? rawSortOrder
+          : undefined;
+      const rawSortMode =
+        typeof req.query.sortMode === "string"
+          ? req.query.sortMode.trim().toUpperCase()
+          : undefined;
+      const sortMode =
+        rawSortMode === "MIXED" ||
+        rawSortMode === "LATEST" ||
+        rawSortMode === "OLDEST" ||
+        rawSortMode === "CATEGORY" ||
+        rawSortMode === "LOCATION"
+          ? rawSortMode
           : undefined;
       const rawDateField =
         typeof req.query.dateField === "string"
@@ -1067,12 +1139,24 @@ export class EnquiryController {
           assignedTo,
           excludeAssignedTo,
           managerId,
+          teamLeaderId,
           project,
           includeProjects,
           compact,
+          leadOrigin,
+          automationProvider,
+          automationSearchEngine,
+          automationCategory,
+          automationLocation,
+          automationVerificationStatus,
+          fetchedDateFrom,
+          fetchedDateTo,
+          importedDateFrom,
+          importedDateTo,
           currentStage,
           sortBy,
           sortOrder,
+          sortMode,
           dateField,
           startDate,
           endDate,
@@ -1088,6 +1172,9 @@ export class EnquiryController {
           pagination: result.pagination,
           ...(result.availableProjects
             ? { availableProjects: result.availableProjects }
+            : {}),
+          ...(result.unassignedCounts
+            ? { unassignedCounts: result.unassignedCounts }
             : {}),
         },
       });
@@ -3098,6 +3185,43 @@ export class EnquiryController {
   };
 
   /**
+   * HTTP GET handler to retrieve role-scoped Managers, Team Leaders, and Sales Agents
+   * from the authoritative employee directory for dashboard hierarchy filtering.
+   * Includes active employees even when they currently have zero assigned leads.
+   */
+  getHierarchyFilterOptions = async (
+    req: Request,
+    res: Response,
+  ): Promise<Response> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+
+      const data = await this.service.getHierarchyFilterOptions(req.user);
+      return res.status(200).json({
+        success: true,
+        message: "Hierarchy filter options retrieved successfully.",
+        data,
+      });
+    } catch (err: unknown) {
+      console.error(
+        "[EnquiryController] getHierarchyFilterOptions error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "InternalServerError",
+        message: "Unable to load hierarchy filter options.",
+      });
+    }
+  };
+
+  /**
    * HTTP GET handler to retrieve active CRM manager accounts for meeting/site visit selection.
    */
   getManagers = async (_req: Request, res: Response): Promise<Response> => {
@@ -3837,6 +3961,120 @@ export class EnquiryController {
         success: false,
         error: "Internal Server Error",
         message: "Failed to generate Excel export. Please retry.",
+      });
+    }
+  };
+
+  /**
+   * GET/POST /api/v1/enquiries/export/unassigned
+   * Protected: ADMIN only. Exports Manual, Automation, All, Filtered, or Selected unassigned CRM leads.
+   */
+  exportUnassignedLeads = async (req: Request, res: Response): Promise<Response | void> => {
+    try {
+      if (!req.user) {
+        return res.status(401).json({
+          success: false,
+          error: "Unauthorized",
+          message: "Authentication required",
+        });
+      }
+      if (req.user.role !== "ADMIN") {
+        return res.status(403).json({
+          success: false,
+          error: "Forbidden",
+          message: "Only Administrators are authorized to export unassigned leads.",
+        });
+      }
+
+      const src = req.method === "POST" ? req.body || {} : req.query || {};
+      const rawScope = String(src.scope || "ALL").trim().toUpperCase();
+      if (!["ALL", "MANUAL", "AUTOMATION", "FILTERED", "SELECTED"].includes(rawScope)) {
+        return res.status(400).json({
+          success: false,
+          error: "INVALID_SCOPE",
+          message: "Invalid export scope.",
+        });
+      }
+      const scope = rawScope as UnassignedExportScope;
+
+      let selectedIds: string[] | undefined;
+      if (scope === "SELECTED") {
+        if (Array.isArray(src.selectedIds)) {
+          selectedIds = src.selectedIds.map((v: unknown) => String(v ?? ""));
+        } else if (typeof src.selectedIds === "string" && src.selectedIds.trim()) {
+          selectedIds = src.selectedIds.split(",").map((s: string) => s.trim()).filter(Boolean);
+        } else {
+          selectedIds = [];
+        }
+      }
+
+      const f = (src.filters && typeof src.filters === "object" ? src.filters : src) as Record<string, any>;
+      const rawOrigin = String(f.origin || f.leadOrigin || "").trim().toUpperCase();
+      const result = await unassignedExportService.exportUnassignedLeads(req.user, {
+        scope,
+        selectedIds,
+        filters: {
+          origin: rawOrigin === "MANUAL" || rawOrigin === "AUTOMATION" ? rawOrigin : undefined,
+          search: typeof f.search === "string" ? f.search : undefined,
+          unassignedReason: typeof f.unassignedReason === "string" ? f.unassignedReason : undefined,
+          sortBy: f.sortBy === "updatedAt" ? "updatedAt" : "createdAt",
+          sortOrder: f.sortOrder === "asc" ? "asc" : "desc",
+          dateField: f.dateField === "updatedAt" ? "updatedAt" : "createdAt",
+          startDate: typeof f.startDate === "string" ? f.startDate : undefined,
+          endDate: typeof f.endDate === "string" ? f.endDate : undefined,
+          automationCategory: typeof f.automationCategory === "string" ? f.automationCategory : undefined,
+          automationLocation: typeof f.automationLocation === "string" ? f.automationLocation : undefined,
+          automationProvider: typeof f.automationProvider === "string" ? f.automationProvider : undefined,
+          automationSearchEngine: typeof f.automationSearchEngine === "string" ? f.automationSearchEngine : undefined,
+          automationVerificationStatus:
+            typeof f.automationVerificationStatus === "string" ? f.automationVerificationStatus : undefined,
+          fetchedDateFrom: typeof f.fetchedDateFrom === "string" ? f.fetchedDateFrom : undefined,
+          fetchedDateTo: typeof f.fetchedDateTo === "string" ? f.fetchedDateTo : undefined,
+          importedDateFrom: typeof f.importedDateFrom === "string" ? f.importedDateFrom : undefined,
+          importedDateTo: typeof f.importedDateTo === "string" ? f.importedDateTo : undefined,
+        },
+      });
+
+      res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate, private");
+      res.setHeader("Pragma", "no-cache");
+
+      if (result.empty || !result.buffer || !result.filename) {
+        return res.status(200).json({
+          success: true,
+          empty: true,
+          exportedCount: 0,
+          manualCount: 0,
+          automationCount: 0,
+          message: "There are no unassigned leads available for export.",
+        });
+      }
+
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.setHeader("Content-Disposition", `attachment; filename="${result.filename}"`);
+      res.setHeader("X-Export-Count", String(result.exportedCount));
+      res.setHeader("X-Export-Manual-Count", String(result.manualCount));
+      res.setHeader("X-Export-Automation-Count", String(result.automationCount));
+      res.setHeader("X-Export-Filename", result.filename);
+      return res.status(200).send(result.buffer);
+    } catch (err: unknown) {
+      if (err instanceof LeadExportHttpError) {
+        return res.status(err.statusCode).json({
+          success: false,
+          error: err.code || "Export Error",
+          message: err.message,
+        });
+      }
+      console.error(
+        "[EnquiryController] exportUnassignedLeads error:",
+        sanitizeErrorMessage(err),
+      );
+      return res.status(500).json({
+        success: false,
+        error: "Internal Server Error",
+        message: "Failed to generate unassigned leads Excel export. Please retry.",
       });
     }
   };
