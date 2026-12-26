@@ -41,7 +41,7 @@ export interface IEnquiryActivity extends Document {
   createdByName?: string;
   performedBy?: Types.ObjectId | null;
   performedByName?: string;
-  actorRole?: 'ADMIN' | 'MANAGER' | 'TEAM_LEADER' | 'SALES' | 'SYSTEM';
+  actorRole?: 'ADMIN' | 'MANAGER' | 'TEAM_LEADER' | 'SALES' | 'MARKETING_MANAGER' | 'SYSTEM';
   isSystem?: boolean;
   managerId?: Types.ObjectId | null;
   outcome?: string;
@@ -88,7 +88,7 @@ const enquiryActivitySchema = new Schema<IEnquiryActivity>(
     },
     actorRole: {
       type: String,
-      enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES', 'SYSTEM'],
+      enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES', 'MARKETING_MANAGER', 'SYSTEM'],
       index: true
     },
     isSystem: {

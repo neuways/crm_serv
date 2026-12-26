@@ -36,6 +36,7 @@ export type AssignmentActorRole =
   | 'MANAGER'
   | 'TEAM_LEADER'
   | 'SALES'
+  | 'MARKETING_MANAGER'
   | 'SYSTEM'
   | 'UNKNOWN';
 
@@ -107,6 +108,7 @@ const ASSIGNMENT_ROLE_VALUES: AssignmentActorRole[] = [
   'MANAGER',
   'TEAM_LEADER',
   'SALES',
+  'MARKETING_MANAGER',
   'SYSTEM',
   'UNKNOWN',
 ];

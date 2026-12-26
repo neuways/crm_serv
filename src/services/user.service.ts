@@ -299,10 +299,15 @@ export class UserService {
       throw err;
     }
 
-    // Role check: Only MANAGER, TEAM_LEADER, or SALES can be created via this endpoint
-    if (input.role !== 'MANAGER' && input.role !== 'TEAM_LEADER' && input.role !== 'SALES') {
+    // Role check: Only MANAGER, TEAM_LEADER, SALES, or MARKETING_MANAGER can be created via this endpoint
+    if (
+      input.role !== 'MANAGER' &&
+      input.role !== 'TEAM_LEADER' &&
+      input.role !== 'SALES' &&
+      input.role !== 'MARKETING_MANAGER'
+    ) {
       const err = new Error(
-        'Invalid role. Only MANAGER, TEAM_LEADER, and SALES employee accounts can be created through this interface. Initial ADMIN provisioning requires the server bootstrap CLI.'
+        'Invalid role. Only MANAGER, TEAM_LEADER, SALES, and MARKETING_MANAGER employee accounts can be created through this interface. Initial ADMIN provisioning requires the server bootstrap CLI.'
       );
       (err as any).statusCode = 400;
       throw err;
@@ -480,12 +485,21 @@ export class UserService {
     }
 
     if (input.role !== undefined && user.role !== 'ADMIN') {
-      if (input.role !== 'MANAGER' && input.role !== 'TEAM_LEADER' && input.role !== 'SALES') {
-        const err = new Error('Role must be MANAGER, TEAM_LEADER, or SALES.');
+      if (
+        input.role !== 'MANAGER' &&
+        input.role !== 'TEAM_LEADER' &&
+        input.role !== 'SALES' &&
+        input.role !== 'MARKETING_MANAGER'
+      ) {
+        const err = new Error('Role must be MANAGER, TEAM_LEADER, SALES, or MARKETING_MANAGER.');
         (err as any).statusCode = 400;
         throw err;
       }
-      if (input.role === 'SALES' && user.role !== 'SALES') {
+      if (
+        (input.role === 'SALES' || input.role === 'MARKETING_MANAGER') &&
+        user.role !== 'SALES' &&
+        user.role !== 'MARKETING_MANAGER'
+      ) {
         await User.updateMany({ managerId: user._id }, { $set: { managerId: null } });
       } else if (input.role === 'TEAM_LEADER' && user.role === 'MANAGER') {
         await User.updateMany(
@@ -498,7 +512,7 @@ export class UserService {
 
     let managerNameStr: string | null = null;
     let managerRole: UserRole | null = null;
-    if (user.role === 'MANAGER') {
+    if (user.role === 'MANAGER' || user.role === 'MARKETING_MANAGER') {
       user.managerId = null;
     } else if (user.role === 'TEAM_LEADER' || user.role === 'SALES') {
       if (input.managerId !== undefined) {
@@ -544,8 +558,8 @@ export class UserService {
     let assignedProperties: { id: string; name: string }[] | undefined = undefined;
     let assignedPropertyIds: string[] | undefined = undefined;
 
-    if (user.role === 'MANAGER' || user.role === 'TEAM_LEADER') {
-      // Clear properties if user is or became a supervisor (Manager / Team Leader)
+    if (user.role === 'MANAGER' || user.role === 'TEAM_LEADER' || user.role === 'MARKETING_MANAGER') {
+      // Clear properties if user is or became a supervisor or Marketing Manager
       user.assignedPropertyIds = [];
       if (mongoose.connection.readyState === 1 || (PropertyMapping as any)._isMocked) {
         try {

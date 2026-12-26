@@ -211,7 +211,8 @@ async function hydrateAutomationMetadataBatch(
       }
       if (!meta.email && linked.email) meta.email = linked.email;
       // Preserve actual provider fetchedAt strictly (never substitute importedAt or createdAt)
-      if (!meta.fetchedAt && linked.fetchedAt) meta.fetchedAt = linked.fetchedAt;
+      if (!meta.fetchedAt && linked.fetchedAt)
+        meta.fetchedAt = linked.fetchedAt;
       if (!meta.importedAt && linked.importedAt) {
         meta.importedAt = linked.importedAt;
       }
@@ -300,7 +301,11 @@ import {
 } from "../models/user.model.js";
 import { PropertyMapping } from "../models/property-mapping.model.js";
 import { leadDistributionService } from "../modules/lead-automation/services/lead-distribution.service.js";
-import { normalizeMobile, normalizeEmail, isValidMobile } from "../utils/normalization.js";
+import {
+  normalizeMobile,
+  normalizeEmail,
+  isValidMobile,
+} from "../utils/normalization.js";
 import { scanSensitiveContent } from "../utils/sensitive-content.js";
 import {
   sanitizeErrorMessage,
@@ -316,9 +321,7 @@ import { securityService } from "./security.service.js";
 import { notificationService } from "./notification.service.js";
 import { notificationJobService } from "./notification-job.service.js";
 import { propertyMappingService } from "./property-mapping.service.js";
-import {
-  AssignmentMethodType,
-} from "../models/lead-assignment-history.model.js";
+import { AssignmentMethodType } from "../models/lead-assignment-history.model.js";
 import {
   loadEmployeeDirectoryMap,
   recordAssignmentHistoryIdempotent,
@@ -883,35 +886,61 @@ const JOURNEY_STAGE_FILTER_RANK: Record<JourneyStageFilterKey, number> = {
   DEAL_DONE: 8,
 };
 
-function normalizeJourneyStageFilterToken(raw?: unknown): JourneyStageFilterKey | null {
+function normalizeJourneyStageFilterToken(
+  raw?: unknown,
+): JourneyStageFilterKey | null {
   if (typeof raw !== "string") return null;
   const upper = raw.trim().toUpperCase().replace(/\s+/g, " ");
   if (!upper || upper === "ALL") return null;
-  if (upper === "FOLLOW_UP" || upper === "01. FOLLOW-UP" || upper === "FOLLOW-UP") return "FOLLOW_UP";
-  if (upper === "CONNECTED" || upper === "CONNECTED & DISCUSSED") return "CONNECTED";
-  if (upper === "DETAILS_SHARED" || upper === "DETAILS SHARED" || upper === "DETAIL SHARED") return "DETAILS_SHARED";
+  if (
+    upper === "FOLLOW_UP" ||
+    upper === "01. FOLLOW-UP" ||
+    upper === "FOLLOW-UP"
+  )
+    return "FOLLOW_UP";
+  if (upper === "CONNECTED" || upper === "CONNECTED & DISCUSSED")
+    return "CONNECTED";
+  if (
+    upper === "DETAILS_SHARED" ||
+    upper === "DETAILS SHARED" ||
+    upper === "DETAIL SHARED"
+  )
+    return "DETAILS_SHARED";
   if (
     upper === "MEETING_SCHEDULED" ||
     upper === "MEETING_PLAN" ||
     upper === "02. MEETING PLAN" ||
     upper === "MEETING PLANNED" ||
     upper === "MEETING AGREED"
-  ) return "MEETING_SCHEDULED";
-  if (upper === "MEETING_DONE" || upper === "MEETING DONE" || upper === "MEETING COMPLETED") return "MEETING_DONE";
+  )
+    return "MEETING_SCHEDULED";
+  if (
+    upper === "MEETING_DONE" ||
+    upper === "MEETING DONE" ||
+    upper === "MEETING COMPLETED"
+  )
+    return "MEETING_DONE";
   if (
     upper === "SITE_VISIT_PLANNED" ||
     upper === "SITE_VISIT_PLAN" ||
     upper === "03. SITE VISIT PLAN" ||
     upper === "SITE VISIT PLANNED"
-  ) return "SITE_VISIT_PLANNED";
+  )
+    return "SITE_VISIT_PLANNED";
   if (
     upper === "SITE_VISIT_COMPLETED" ||
     upper === "SITE_VISIT_DONE" ||
     upper === "SITE VISIT DONE" ||
     upper === "SITE VISIT COMPLETED"
-  ) return "SITE_VISIT_COMPLETED";
+  )
+    return "SITE_VISIT_COMPLETED";
   if (upper === "NEGOTIATION") return "NEGOTIATION";
-  if (upper === "DEAL_DONE" || upper === "04. DEAL DONE" || upper === "DEAL DONE") return "DEAL_DONE";
+  if (
+    upper === "DEAL_DONE" ||
+    upper === "04. DEAL DONE" ||
+    upper === "DEAL DONE"
+  )
+    return "DEAL_DONE";
   return null;
 }
 
@@ -919,11 +948,16 @@ function normalizeJourneyStageFilterToken(raw?: unknown): JourneyStageFilterKey 
  * Pure read-only resolver returning the authoritative customer journey stage of an enquiry document.
  * Temporary call outcomes (NO_ANSWER, SWITCHED_OFF, CALL_BACK_REQUESTED, OTHER) never overwrite advanced stages.
  */
-export function resolveAuthoritativeJourneyStageForDoc(doc: any): JourneyStageFilterKey {
+export function resolveAuthoritativeJourneyStageForDoc(
+  doc: any,
+): JourneyStageFilterKey {
   if (!doc) return "FOLLOW_UP";
   let best: JourneyStageFilterKey = "FOLLOW_UP";
   const promote = (candidate: JourneyStageFilterKey | null) => {
-    if (candidate && JOURNEY_STAGE_FILTER_RANK[candidate] > JOURNEY_STAGE_FILTER_RANK[best]) {
+    if (
+      candidate &&
+      JOURNEY_STAGE_FILTER_RANK[candidate] > JOURNEY_STAGE_FILTER_RANK[best]
+    ) {
       best = candidate;
     }
   };
@@ -950,17 +984,24 @@ export function resolveAuthoritativeJourneyStageForDoc(doc: any): JourneyStageFi
       neg.quotedPrice !== undefined ||
       neg.customerOfferedPrice !== undefined ||
       neg.finalNegotiatedAmount !== undefined ||
-      Boolean(typeof neg.paymentTerms === "string" && neg.paymentTerms.trim()) ||
+      Boolean(
+        typeof neg.paymentTerms === "string" && neg.paymentTerms.trim(),
+      ) ||
       Boolean(typeof neg.remarks === "string" && neg.remarks.trim()))
   ) {
     promote("NEGOTIATION");
   }
   const sv = doc.siteVisitPlan;
   if (sv && !sv.isCancelled) {
-    if (sv.isCompleted || String(sv.status || "").toUpperCase() === "COMPLETED") {
+    if (
+      sv.isCompleted ||
+      String(sv.status || "").toUpperCase() === "COMPLETED"
+    ) {
       promote("SITE_VISIT_COMPLETED");
     } else if (
-      Boolean(typeof sv.siteVisitDate === "string" && sv.siteVisitDate.trim()) ||
+      Boolean(
+        typeof sv.siteVisitDate === "string" && sv.siteVisitDate.trim(),
+      ) ||
       String(sv.status || "").toUpperCase() === "SCHEDULED"
     ) {
       promote("SITE_VISIT_PLANNED");
@@ -968,7 +1009,10 @@ export function resolveAuthoritativeJourneyStageForDoc(doc: any): JourneyStageFi
   }
   const mp = doc.meetingPlan;
   if (mp && !mp.isCancelled) {
-    if (mp.isCompleted || String(mp.status || "").toUpperCase() === "COMPLETED") {
+    if (
+      mp.isCompleted ||
+      String(mp.status || "").toUpperCase() === "COMPLETED"
+    ) {
       promote("MEETING_DONE");
     } else if (
       Boolean(typeof mp.meetingDate === "string" && mp.meetingDate.trim()) ||
@@ -993,7 +1037,13 @@ export function resolveAuthoritativeJourneyStageForDoc(doc: any): JourneyStageFi
 
 const WORKFLOW_STAGE_FILTER_ALIASES: Record<CanonicalWorkflowStage, string[]> =
   {
-    FOLLOW_UP: ["FOLLOW_UP", "01. Follow-up"],
+    FOLLOW_UP: [
+      "FOLLOW_UP",
+      "01. Follow-up",
+      "Follow-up",
+      "01. FOLLOW-UP",
+      "FOLLOW-UP",
+    ],
     MEETING_PLAN: ["MEETING_PLAN", "02. Meeting Plan"],
     SITE_VISIT_PLAN: ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
     DEAL_DONE: ["DEAL_DONE", "04. Deal Done"],
@@ -1008,8 +1058,12 @@ export function resolveWorkflowStageFilter(
   if (!rawStage || typeof rawStage !== "string") return null;
   const trimmed = rawStage.trim();
   if (!trimmed || trimmed.toUpperCase() === "ALL") return null;
-  const upper = trimmed.toUpperCase();
-  if (upper === "FOLLOW_UP" || upper === "01. FOLLOW-UP") {
+  const upper = trimmed.toUpperCase().replace(/\s+/g, " ");
+  if (
+    upper === "FOLLOW_UP" ||
+    upper === "01. FOLLOW-UP" ||
+    upper === "FOLLOW-UP"
+  ) {
     return {
       canonical: "FOLLOW_UP",
       aliases: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
@@ -1243,8 +1297,12 @@ function computeMatchReasonForEnquiry(
   normalizedMobile?: string,
   normalizedEmail?: string,
 ): "MOBILE" | "EMAIL" | "BOTH" {
-  const mMob = Boolean(normalizedMobile && doc?.normalizedMobile === normalizedMobile);
-  const mEm = Boolean(normalizedEmail && doc?.normalizedEmail === normalizedEmail);
+  const mMob = Boolean(
+    normalizedMobile && doc?.normalizedMobile === normalizedMobile,
+  );
+  const mEm = Boolean(
+    normalizedEmail && doc?.normalizedEmail === normalizedEmail,
+  );
   if (mMob && mEm) return "BOTH";
   if (mEm) return "EMAIL";
   return "MOBILE";
@@ -2583,7 +2641,7 @@ export class EnquiryService {
     return Boolean(
       (this.hasRealDbConnection() &&
         (DuplicateRecord as any).find === (mongoose.Model as any).find) ||
-        (DuplicateRecord as any)._isMocked,
+      (DuplicateRecord as any)._isMocked,
     );
   }
 
@@ -2651,7 +2709,8 @@ export class EnquiryService {
     if (isDealDoneLead) {
       if (role === "ADMIN") return `/admin/completed-deals/${leadId}`;
       if (role === "MANAGER") return `/manager/completed-deals/${leadId}`;
-      if (role === "TEAM_LEADER") return `/team-leader/completed-deals/${leadId}`;
+      if (role === "TEAM_LEADER")
+        return `/team-leader/completed-deals/${leadId}`;
       if (role === "SALES") return `/sales/completed-deals/${leadId}`;
     }
     if (role === "ADMIN") return `/admin/leads/${leadId}/workflow`;
@@ -2722,7 +2781,9 @@ export class EnquiryService {
     let createdByName: string | undefined = doc?.createdByName || undefined;
     if (!createdByName && doc?.createdById) {
       const creatorIdStr = extractRefId(doc.createdById);
-      const fromLookup = creatorIdStr ? hierarchyLookup.get(creatorIdStr) : null;
+      const fromLookup = creatorIdStr
+        ? hierarchyLookup.get(creatorIdStr)
+        : null;
       if (fromLookup?.name) {
         createdByName = fromLookup.name;
       } else if (
@@ -2770,7 +2831,8 @@ export class EnquiryService {
             ],
           },
         });
-        if (typeof actQ?.sort === "function") actQ = actQ.sort({ createdAt: -1 });
+        if (typeof actQ?.sort === "function")
+          actQ = actQ.sort({ createdAt: -1 });
         if (typeof actQ?.select === "function") actQ = actQ.select("note");
         if (typeof actQ?.lean === "function") actQ = actQ.lean();
         const latestAct: any = await actQ;
@@ -2813,7 +2875,8 @@ export class EnquiryService {
       leadStatus,
       currentStage: doc?.currentStage || undefined,
       currentStageLabel,
-      interestedProject: doc?.dealDone?.project || doc?.projectName || undefined,
+      interestedProject:
+        doc?.dealDone?.project || doc?.projectName || undefined,
       leadCreationDate: doc?.createdAt || undefined,
       lastFollowUpDate: doc?.lastFollowUpAt || undefined,
       lastFollowUpOutcome: doc?.lastFollowUpOutcome || undefined,
@@ -2844,7 +2907,8 @@ export class EnquiryService {
     normalizedEmail?: string;
     actor?: AuthUser;
   }): Promise<PendingDuplicateSummary | null> {
-    const { previousEnquiry, normalizedMobile, normalizedEmail, actor } = params;
+    const { previousEnquiry, normalizedMobile, normalizedEmail, actor } =
+      params;
     const prevEnqId = previousEnquiry ? extractRefId(previousEnquiry) : "";
     const hasRealDupModel = this.hasRealDuplicateRecordModel();
 
@@ -2872,7 +2936,8 @@ export class EnquiryService {
             isBulkUpload: { $ne: true },
             $or: orClauses,
           });
-          if (typeof dupQ?.sort === "function") dupQ = dupQ.sort({ firstDetectedAt: 1 });
+          if (typeof dupQ?.sort === "function")
+            dupQ = dupQ.sort({ firstDetectedAt: 1 });
           if (typeof dupQ?.lean === "function") dupQ = dupQ.lean();
           const existingDup: any = await dupQ;
           if (existingDup) {
@@ -2902,7 +2967,9 @@ export class EnquiryService {
               duplicateId: canViewDuplicateRecord ? dupId : "",
               previousEnquiryId: canViewDuplicateRecord ? targetEnqId : "",
               previousCustomerName:
-                refEnquiry?.name || existingDup.attemptedLead?.name || "Customer",
+                refEnquiry?.name ||
+                existingDup.attemptedLead?.name ||
+                "Customer",
               maskedMobile: maskMobileSafely(
                 refEnquiry?.mobile || existingDup.attemptedLead?.mobile,
               ),
@@ -3008,7 +3075,12 @@ export class EnquiryService {
     matchReason: "MOBILE" | "EMAIL" | "BOTH";
     isDncRestricted: boolean;
   }): Promise<
-    | { created: true; duplicateId: string; duplicateRecord?: DuplicateRecordItem; pendingCount: number }
+    | {
+        created: true;
+        duplicateId: string;
+        duplicateRecord?: DuplicateRecordItem;
+        pendingCount: number;
+      }
     | { created: false; pendingDuplicate: PendingDuplicateSummary }
   > {
     const {
@@ -3115,7 +3187,9 @@ export class EnquiryService {
                 duplicateId: canViewFallback ? prevEnqId : "",
                 previousEnquiryId: canViewFallback ? prevEnqId : "",
                 previousCustomerName: matchedDoc?.name || input.name,
-                maskedMobile: maskMobileSafely(matchedDoc?.mobile || input.mobile),
+                maskedMobile: maskMobileSafely(
+                  matchedDoc?.mobile || input.mobile,
+                ),
                 existingDuplicateStatus: isDncRestricted
                   ? "DNC_RESTRICTED"
                   : "PENDING_REVIEW",
@@ -3168,8 +3242,14 @@ export class EnquiryService {
         });
         const savedAct = await duplicateActivity.save();
         duplicateActivityId = extractRefId(savedAct);
-        if (savedDupRecord && duplicateActivityId && Types.ObjectId.isValid(duplicateActivityId)) {
-          savedDupRecord.sourceActivityId = new Types.ObjectId(duplicateActivityId);
+        if (
+          savedDupRecord &&
+          duplicateActivityId &&
+          Types.ObjectId.isValid(duplicateActivityId)
+        ) {
+          savedDupRecord.sourceActivityId = new Types.ObjectId(
+            duplicateActivityId,
+          );
           await savedDupRecord.save().catch(() => {});
         }
       } catch (actErr) {
@@ -3209,7 +3289,8 @@ export class EnquiryService {
     normalizedEmail?: string;
     creator?: AuthUser;
   }): Promise<DuplicateEnquiryResult> {
-    const { existingMatches, normalizedMobile, normalizedEmail, creator } = params;
+    const { existingMatches, normalizedMobile, normalizedEmail, creator } =
+      params;
     const prioritized = sortMatchedEnquiriesByPriority(existingMatches);
 
     const mobileMatch = normalizedMobile
@@ -3420,7 +3501,8 @@ export class EnquiryService {
       }
     | DuplicateEnquiryResult
   > {
-    const rawMobile = typeof input?.mobile === "string" ? input.mobile.trim() : "";
+    const rawMobile =
+      typeof input?.mobile === "string" ? input.mobile.trim() : "";
     const rawEmail = typeof input?.email === "string" ? input.email.trim() : "";
 
     let normalizedMobile: string | undefined;
@@ -3442,7 +3524,8 @@ export class EnquiryService {
         success: true,
         isDuplicate: false,
         isDncRestricted: false,
-        message: "No complete mobile number or email provided for duplicate check.",
+        message:
+          "No complete mobile number or email provided for duplicate check.",
       };
     }
 
@@ -3460,7 +3543,9 @@ export class EnquiryService {
 
     if (normalizedMobile) {
       const all = await this.findDuplicates(normalizedMobile, normalizedEmail);
-      const employeeMatches = all.filter((m: any) => Boolean(m._isEmployeeMatch));
+      const employeeMatches = all.filter((m: any) =>
+        Boolean(m._isEmployeeMatch),
+      );
       if (employeeMatches.length > 0) {
         const emp = employeeMatches[0] as any;
         const empId = extractRefId(emp);
@@ -3911,7 +3996,8 @@ export class EnquiryService {
         responseCode: "DNC_RESTRICTED",
         duplicateType: "MOBILE_MATCH",
         isDncRestricted: true,
-        message: "DO NOT CONTACT: Number is DNC-restricted and cannot be imported.",
+        message:
+          "DO NOT CONTACT: Number is DNC-restricted and cannot be imported.",
         matches: {},
         matchedEnquiries: [],
         isRedFlag: true,
@@ -4007,7 +4093,8 @@ export class EnquiryService {
           isDuplicate: true,
           responseCode: "ACTIVE_LEAD_EXISTS",
           duplicateType: "CONCURRENT_COLLISION",
-          message: "Concurrent duplicate mobile conflict detected during automation import.",
+          message:
+            "Concurrent duplicate mobile conflict detected during automation import.",
           matches: {},
           matchedEnquiries: [],
           isRedFlag: false,
@@ -4051,561 +4138,595 @@ export class EnquiryService {
       : input.assignedToId || null;
     let isRoundRobinAssignment = false;
 
-      let propertyMapped = false;
-      if (trustedAutomationUnassigned) {
-        // Trusted internal automation mode: strictly unassigned, no round-robin, no self-assignment
-        assignedToId = null;
-        isRoundRobinAssignment = false;
-      } else if (creator?.role === "SALES") {
-        // Sales Agent-created lead: automatically assign to the creating sales agent
-        assignedToId = creator.id;
-      } else if (
-        creator?.role === "MANAGER" ||
-        creator?.role === "TEAM_LEADER"
-      ) {
-        if (assignedToId) {
-          const isAllowed = await this.isUserInManagerTeam(
-            creator,
-            assignedToId,
+    let propertyMapped = false;
+    if (trustedAutomationUnassigned) {
+      // Trusted internal automation mode: strictly unassigned, no round-robin, no self-assignment
+      assignedToId = null;
+      isRoundRobinAssignment = false;
+    } else if (creator?.role === "SALES") {
+      // Sales Agent-created lead: automatically assign to the creating sales agent
+      assignedToId = creator.id;
+    } else if (creator?.role === "MANAGER" || creator?.role === "TEAM_LEADER") {
+      if (assignedToId) {
+        const isAllowed = await this.isUserInManagerTeam(creator, assignedToId);
+        if (!isAllowed) {
+          throw new Error(
+            creator.role === "TEAM_LEADER"
+              ? "Access denied: Team Leaders may only assign enquiries to active Sales Agents in their team"
+              : "Access denied: Managers may only assign enquiries to active members of their own team hierarchy",
           );
-          if (!isAllowed) {
-            throw new Error(
-              creator.role === "TEAM_LEADER"
-                ? "Access denied: Team Leaders may only assign enquiries to active Sales Agents in their team"
-                : "Access denied: Managers may only assign enquiries to active members of their own team hierarchy",
-            );
-          }
-        } else {
-          // If the supervisor leaves assignedTo blank or unassigned: assign the lead directly to the supervisor
-          assignedToId = creator.id;
         }
       } else {
-        // Admin or system creation: Round Robin assignment if no explicit assignee is specified
-        if (!assignedToId && mongoose.connection.readyState === 1) {
-          if (input.projectName) {
-            try {
-              const rrResult =
-                await propertyMappingService.getNextRoundRobinAgent(
-                  input.projectName,
+        // If the supervisor leaves assignedTo blank or unassigned: assign the lead directly to the supervisor
+        assignedToId = creator.id;
+      }
+    } else {
+      // Admin or system creation: Round Robin assignment if no explicit assignee is specified
+      if (!assignedToId && mongoose.connection.readyState === 1) {
+        if (input.projectName) {
+          try {
+            const rrResult =
+              await propertyMappingService.getNextRoundRobinAgent(
+                input.projectName,
+              );
+            if (rrResult.success && rrResult.assignedAgent) {
+              assignedToId = rrResult.assignedAgent.id;
+              propertyMapped = true;
+              isRoundRobinAssignment = true;
+            } else if (
+              rrResult.reason === "NO_ACTIVE_AGENTS" ||
+              rrResult.reason === "NO_MAPPED_AGENTS"
+            ) {
+              // Property mapping exists, but no active agents are available:
+              // Route to Unassigned Queue (strict rule: do NOT alert Admins/Managers)
+              assignedToId = null;
+              propertyMapped = true;
+            }
+          } catch (rrErr) {
+            console.error(
+              "[EnquiryService] Property round robin lookup error:",
+              sanitizeErrorMessage(rrErr),
+            );
+          }
+        }
+
+        // Fallback to general Round Robin only if no property mapping exists and lead wasn't routed to unassigned queue
+        if (!assignedToId && !propertyMapped) {
+          try {
+            const eligibleAgents = await User.find({
+              role: "SALES",
+              isActive: true,
+            })
+              .sort({ _id: 1 })
+              .select("_id name");
+
+            if (eligibleAgents.length > 0) {
+              const lastAssigned = await Enquiry.findOne({
+                assignedTo: { $in: eligibleAgents.map((a) => a._id) },
+              }).sort({ createdAt: -1 });
+
+              let nextIndex = 0;
+              if (lastAssigned && lastAssigned.assignedTo) {
+                const lastAgentId = lastAssigned.assignedTo.toString();
+                const lastIdx = eligibleAgents.findIndex(
+                  (a) => a._id.toString() === lastAgentId,
                 );
-              if (rrResult.success && rrResult.assignedAgent) {
-                assignedToId = rrResult.assignedAgent.id;
-                propertyMapped = true;
-                isRoundRobinAssignment = true;
-              } else if (
-                rrResult.reason === "NO_ACTIVE_AGENTS" ||
-                rrResult.reason === "NO_MAPPED_AGENTS"
-              ) {
-                // Property mapping exists, but no active agents are available:
-                // Route to Unassigned Queue (strict rule: do NOT alert Admins/Managers)
-                assignedToId = null;
-                propertyMapped = true;
-              }
-            } catch (rrErr) {
-              console.error(
-                "[EnquiryService] Property round robin lookup error:",
-                sanitizeErrorMessage(rrErr),
-              );
-            }
-          }
-
-          // Fallback to general Round Robin only if no property mapping exists and lead wasn't routed to unassigned queue
-          if (!assignedToId && !propertyMapped) {
-            try {
-              const eligibleAgents = await User.find({
-                role: "SALES",
-                isActive: true,
-              })
-                .sort({ _id: 1 })
-                .select("_id name");
-
-              if (eligibleAgents.length > 0) {
-                const lastAssigned = await Enquiry.findOne({
-                  assignedTo: { $in: eligibleAgents.map((a) => a._id) },
-                }).sort({ createdAt: -1 });
-
-                let nextIndex = 0;
-                if (lastAssigned && lastAssigned.assignedTo) {
-                  const lastAgentId = lastAssigned.assignedTo.toString();
-                  const lastIdx = eligibleAgents.findIndex(
-                    (a) => a._id.toString() === lastAgentId,
-                  );
-                  if (lastIdx !== -1) {
-                    nextIndex = (lastIdx + 1) % eligibleAgents.length;
-                  }
+                if (lastIdx !== -1) {
+                  nextIndex = (lastIdx + 1) % eligibleAgents.length;
                 }
-                assignedToId = eligibleAgents[nextIndex]._id.toString();
-                isRoundRobinAssignment = true;
               }
-            } catch (rrErr) {
-              console.error(
-                "[EnquiryService] Round robin lookup error:",
-                sanitizeErrorMessage(rrErr),
-              );
+              assignedToId = eligibleAgents[nextIndex]._id.toString();
+              isRoundRobinAssignment = true;
             }
+          } catch (rrErr) {
+            console.error(
+              "[EnquiryService] Round robin lookup error:",
+              sanitizeErrorMessage(rrErr),
+            );
           }
         }
       }
+    }
 
-      let unassignedReason: string | undefined = undefined;
-      if (!assignedToId) {
-        if (trustedAutomationUnassigned) {
-          unassignedReason =
-            "Lead automation — pending manual Admin assignment";
-        } else if (!input.projectName) {
-          unassignedReason = "Property/project not selected";
-        } else if (propertyMapped) {
-          unassignedReason = "No eligible active Sales Agent";
-        } else {
-          unassignedReason = "Property mapping unavailable";
-        }
+    let unassignedReason: string | undefined = undefined;
+    if (!assignedToId) {
+      if (trustedAutomationUnassigned) {
+        unassignedReason = "Lead automation — pending manual Admin assignment";
+      } else if (!input.projectName) {
+        unassignedReason = "Property/project not selected";
+      } else if (propertyMapped) {
+        unassignedReason = "No eligible active Sales Agent";
+      } else {
+        unassignedReason = "Property mapping unavailable";
       }
+    }
 
-      // REQ-38: Inherit active Do Not Contact restriction for this customer's mobile
-      const isDncRestricted =
-        await this.isMobileDncRestricted(normalizedMobile);
-      const initialFollowUpDate =
-        assignedToId && !isDncRestricted ? new Date() : undefined;
-      const initialFollowUpTime = initialFollowUpDate
-        ? input.preferredContactTiming?.trim() ||
-          getDefaultInitialFollowUpTime(initialFollowUpDate)
+    // REQ-38: Inherit active Do Not Contact restriction for this customer's mobile
+    const isDncRestricted = await this.isMobileDncRestricted(normalizedMobile);
+    const initialFollowUpDate =
+      assignedToId && !isDncRestricted ? new Date() : undefined;
+    const initialFollowUpTime = initialFollowUpDate
+      ? input.preferredContactTiming?.trim() ||
+        getDefaultInitialFollowUpTime(initialFollowUpDate)
+      : undefined;
+    const initialFollowUpAt =
+      initialFollowUpDate && initialFollowUpTime
+        ? zonedDateTimeToUtcDate(initialFollowUpDate, initialFollowUpTime) ||
+          initialFollowUpDate
         : undefined;
-      const initialFollowUpAt =
-        initialFollowUpDate && initialFollowUpTime
-          ? zonedDateTimeToUtcDate(initialFollowUpDate, initialFollowUpTime) ||
-            initialFollowUpDate
-          : undefined;
 
-      let explicitAssigneeDoc: {
-        _id?: any;
-        name?: string;
-        role?: string;
-        managerId?: any;
-        isActive?: boolean;
-      } | null = null;
-      if (
-        assignedToId &&
-        mongoose.connection.readyState === 1 &&
-        typeof (User as any).findById === "function"
-      ) {
-        try {
-          explicitAssigneeDoc = await User.findById(assignedToId).select(
-            "name role managerId isActive",
-          );
-        } catch {
-          explicitAssigneeDoc = null;
-        }
+    let explicitAssigneeDoc: {
+      _id?: any;
+      name?: string;
+      role?: string;
+      managerId?: any;
+      isActive?: boolean;
+    } | null = null;
+    if (
+      assignedToId &&
+      mongoose.connection.readyState === 1 &&
+      typeof (User as any).findById === "function"
+    ) {
+      try {
+        explicitAssigneeDoc = await User.findById(assignedToId).select(
+          "name role managerId isActive",
+        );
+      } catch {
+        explicitAssigneeDoc = null;
       }
+    }
 
-      if (explicitAssigneeDoc && explicitAssigneeDoc.isActive === false) {
-        throw new Error(
-          "Cannot assign enquiry to a deactivated employee account",
+    if (explicitAssigneeDoc && explicitAssigneeDoc.isActive === false) {
+      throw new Error(
+        "Cannot assign enquiry to a deactivated employee account",
+      );
+    }
+
+    let resolvedCreateManagerId: Types.ObjectId | undefined =
+      creator?.role === "MANAGER" || creator?.role === "TEAM_LEADER"
+        ? new Types.ObjectId(creator.id)
+        : undefined;
+    if (!resolvedCreateManagerId && explicitAssigneeDoc) {
+      const assigneeMgrIdStr = extractRefId(explicitAssigneeDoc.managerId);
+      if (assigneeMgrIdStr && Types.ObjectId.isValid(assigneeMgrIdStr)) {
+        resolvedCreateManagerId = new Types.ObjectId(assigneeMgrIdStr);
+      } else if (
+        (explicitAssigneeDoc.role === "MANAGER" ||
+          explicitAssigneeDoc.role === "TEAM_LEADER") &&
+        explicitAssigneeDoc._id
+      ) {
+        resolvedCreateManagerId = new Types.ObjectId(
+          explicitAssigneeDoc._id.toString(),
         );
       }
+    }
 
-      let resolvedCreateManagerId: Types.ObjectId | undefined =
-        creator?.role === "MANAGER" || creator?.role === "TEAM_LEADER"
+    const isSelfHeldSupervisorPool =
+      Boolean(assignedToId) &&
+      Boolean(creator?.id) &&
+      (creator?.role === "MANAGER" || creator?.role === "TEAM_LEADER") &&
+      assignedToId === creator.id;
+    const shouldLockOnCreate =
+      Boolean(assignedToId) && !isSelfHeldSupervisorPool;
+    const createAssignedAt = assignedToId ? new Date() : null;
+    const createDirectoryMap =
+      assignedToId && mongoose.connection.readyState === 1
+        ? await loadEmployeeDirectoryMap().catch(() => undefined)
+        : undefined;
+    const createAssignMethod: AssignmentMethodType = isRoundRobinAssignment
+      ? "ROUND_ROBIN"
+      : isReEnquiryLead
+        ? "RE_ENQUIRY"
+        : "MANUAL";
+    const createAttribution = assignedToId
+      ? resolveAssignmentAttribution({
+          actor: isRoundRobinAssignment ? null : creator,
+          assigneeId: assignedToId,
+          assigneeManagerId: resolvedCreateManagerId?.toString() || null,
+          previousAssignedTo: null,
+          method: createAssignMethod,
+          trigger: "CREATE",
+          byId: createDirectoryMap,
+        })
+      : null;
+
+    const enquiry = new Enquiry({
+      name: input.name.trim(),
+      mobile: input.mobile.trim(),
+      normalizedMobile,
+      email: normalizedEmail ? input.email!.trim() : undefined,
+      normalizedEmail,
+      projectName: input.projectName?.trim(),
+      preferredLocation: input.preferredLocation?.trim() || undefined,
+      requirement: input.requirement?.trim(),
+      budgetMin: input.budgetMin,
+      budgetMax: input.budgetMax,
+      description: input.description?.trim(),
+      remark: input.remark?.trim() || undefined,
+      source: normalizeLeadSource(input.source),
+      preferredContactMethod: input.preferredContactMethod,
+      preferredContactTiming: input.preferredContactTiming?.trim(),
+      status: "ACTIVE",
+      isActive: true,
+      isDoNotContact: isDncRestricted,
+      previousEnquiryId: linkedPreviousEnquiry
+        ? linkedPreviousEnquiry._id
+        : null,
+      isReEnquiry: isReEnquiryLead,
+      ...(reopenedFromDuplicateId ? { reopenedFromDuplicateId } : {}),
+      assignedTo: assignedToId ? new Types.ObjectId(assignedToId) : null,
+      isAssignmentLocked: shouldLockOnCreate,
+      assignedBy:
+        shouldLockOnCreate &&
+        !createAttribution?.isSystem &&
+        creator?.id &&
+        Types.ObjectId.isValid(creator.id)
           ? new Types.ObjectId(creator.id)
-          : undefined;
-      if (!resolvedCreateManagerId && explicitAssigneeDoc) {
-        const assigneeMgrIdStr = extractRefId(explicitAssigneeDoc.managerId);
-        if (assigneeMgrIdStr && Types.ObjectId.isValid(assigneeMgrIdStr)) {
-          resolvedCreateManagerId = new Types.ObjectId(assigneeMgrIdStr);
-        } else if (
-          (explicitAssigneeDoc.role === "MANAGER" ||
-            explicitAssigneeDoc.role === "TEAM_LEADER") &&
-          explicitAssigneeDoc._id
-        ) {
-          resolvedCreateManagerId = new Types.ObjectId(
-            explicitAssigneeDoc._id.toString(),
-          );
-        }
-      }
-
-      const isSelfHeldSupervisorPool =
-        Boolean(assignedToId) &&
-        Boolean(creator?.id) &&
-        (creator?.role === "MANAGER" || creator?.role === "TEAM_LEADER") &&
-        assignedToId === creator.id;
-      const shouldLockOnCreate =
-        Boolean(assignedToId) && !isSelfHeldSupervisorPool;
-      const createAssignedAt = assignedToId ? new Date() : null;
-      const createDirectoryMap =
-        assignedToId && mongoose.connection.readyState === 1
-          ? await loadEmployeeDirectoryMap().catch(() => undefined)
-          : undefined;
-      const createAssignMethod: AssignmentMethodType = isRoundRobinAssignment
-        ? "ROUND_ROBIN"
-        : isReEnquiryLead
-          ? "RE_ENQUIRY"
-          : "MANUAL";
-      const createAttribution = assignedToId
-        ? resolveAssignmentAttribution({
-            actor: isRoundRobinAssignment ? null : creator,
-            assigneeId: assignedToId,
-            assigneeManagerId: resolvedCreateManagerId?.toString() || null,
-            previousAssignedTo: null,
-            method: createAssignMethod,
-            trigger: "CREATE",
-            byId: createDirectoryMap,
-          })
-        : null;
-
-      const enquiry = new Enquiry({
-        name: input.name.trim(),
-        mobile: input.mobile.trim(),
-        normalizedMobile,
-        email: normalizedEmail ? input.email!.trim() : undefined,
-        normalizedEmail,
-        projectName: input.projectName?.trim(),
-        preferredLocation: input.preferredLocation?.trim() || undefined,
-        requirement: input.requirement?.trim(),
-        budgetMin: input.budgetMin,
-        budgetMax: input.budgetMax,
-        description: input.description?.trim(),
-        remark: input.remark?.trim() || undefined,
-        source: normalizeLeadSource(input.source),
-        preferredContactMethod: input.preferredContactMethod,
-        preferredContactTiming: input.preferredContactTiming?.trim(),
-        status: "ACTIVE",
-        isActive: true,
-        isDoNotContact: isDncRestricted,
-        previousEnquiryId: linkedPreviousEnquiry
-          ? linkedPreviousEnquiry._id
           : null,
-        isReEnquiry: isReEnquiryLead,
-        ...(reopenedFromDuplicateId ? { reopenedFromDuplicateId } : {}),
-        assignedTo: assignedToId ? new Types.ObjectId(assignedToId) : null,
-        isAssignmentLocked: shouldLockOnCreate,
-        assignedBy:
-          shouldLockOnCreate &&
-          !createAttribution?.isSystem &&
-          creator?.id &&
-          Types.ObjectId.isValid(creator.id)
-            ? new Types.ObjectId(creator.id)
-            : null,
-        assignedByName: createAttribution?.assignedByName || undefined,
-        assignedByRole: createAttribution?.assignedByRole || undefined,
-        assignmentSource: createAttribution?.assignmentSource || undefined,
-        assignmentType: createAttribution?.assignmentType || undefined,
-        assignmentMethod: createAttribution?.assignmentMethod || undefined,
-        assignedAt: shouldLockOnCreate ? createAssignedAt : null,
-        unassignedReason: assignedToId
-          ? undefined
-          : unassignedReason || "Assignment pending manual review",
-        teamLeaderId: createAttribution?.teamLeaderId || null,
-        managerId:
-          resolvedCreateManagerId || createAttribution?.managerId || undefined,
-        createdById: creator?.id ? new Types.ObjectId(creator.id) : undefined,
-        createdByName: creator?.name || undefined,
-        ...(initialFollowUpDate
-          ? {
-              nextFollowUpDate: initialFollowUpDate,
-              nextFollowUpTime: initialFollowUpTime,
-              nextFollowUpAt: initialFollowUpAt,
-            }
-          : {}),
-        ...(trustedAutomationUnassigned && automationMetadata
-          ? { leadOrigin: "AUTOMATION" as const, automationMetadata }
-          : { leadOrigin: "MANUAL" as const }),
-      });
-
-      await enquiry.save();
-
-      if (
-        enquiry.assignedTo &&
-        typeof (enquiry as any).populate === "function" &&
-        mongoose.connection.readyState === 1 &&
-        !(mongoose.connection as any).db?.mock
-      ) {
-        await enquiry
-          .populate(buildAssignedHierarchyPopulateOptions(true))
-          .catch(() => {});
-      }
-
-      // Initial follow-up task generation on write-path for active assigned leads (suppressed if DNC active)
-      const canSaveInitialTask =
-        (FollowUpTask as any).prototype.save !==
-          (mongoose.Model as any).prototype.save ||
-        (Enquiry as any).prototype.save ===
-          (mongoose.Model as any).prototype.save;
-
-      if (
-        assignedToId &&
-        enquiry.status === "ACTIVE" &&
-        canSaveInitialTask &&
-        !isDncRestricted &&
-        !enquiry.isDoNotContact
-      ) {
-        try {
-          const taskDate = initialFollowUpDate || new Date();
-          const method = enquiry.preferredContactMethod || "CALL";
-          const purpose =
-            method === "EMAIL"
-              ? "EMAIL"
-              : method === "WHATSAPP"
-                ? "WHATSAPP"
-                : "CALL";
-
-          const initialTask = new FollowUpTask({
-            enquiryId: enquiry._id,
-            assignedTo: enquiry.assignedTo?._id || enquiry.assignedTo,
-            purpose,
-            followUpDate: taskDate,
-            followUpTime:
-              initialFollowUpTime || getDefaultInitialFollowUpTime(taskDate),
-            notes: "System initialized pending follow-up task",
-            status: "PENDING",
-            isInitialTask: true,
-          });
-
-          let initialTaskSaved = true;
-          await initialTask.save().catch((tErr: any) => {
-            initialTaskSaved = false;
-            if (isInitialTaskDuplicateKeyError(tErr)) {
-              return; // Verified expected idempotent race on unique_initial_task_per_enquiry
-            }
-            console.warn(
-              "[EnquiryService] Initial task creation warning on createEnquiry:",
-              sanitizeErrorMessage(tErr),
-            );
-          });
-          if (initialTaskSaved) {
-            await notificationJobService
-              .scheduleJobsForTask({
-                task: initialTask,
-                customerName: enquiry.name,
-              })
-              .catch(() => {});
+      assignedByName: createAttribution?.assignedByName || undefined,
+      assignedByRole: createAttribution?.assignedByRole || undefined,
+      assignmentSource: createAttribution?.assignmentSource || undefined,
+      assignmentType: createAttribution?.assignmentType || undefined,
+      assignmentMethod: createAttribution?.assignmentMethod || undefined,
+      assignedAt: shouldLockOnCreate ? createAssignedAt : null,
+      unassignedReason: assignedToId
+        ? undefined
+        : unassignedReason || "Assignment pending manual review",
+      teamLeaderId: createAttribution?.teamLeaderId || null,
+      managerId:
+        resolvedCreateManagerId || createAttribution?.managerId || undefined,
+      createdById: creator?.id ? new Types.ObjectId(creator.id) : undefined,
+      createdByName: creator?.name || undefined,
+      ...(initialFollowUpDate
+        ? {
+            nextFollowUpDate: initialFollowUpDate,
+            nextFollowUpTime: initialFollowUpTime,
+            nextFollowUpAt: initialFollowUpAt,
           }
-        } catch (taskErr: any) {
-          if (!isInitialTaskDuplicateKeyError(taskErr)) {
-            console.warn(
-              "[EnquiryService] Initial task creation error:",
-              sanitizeErrorMessage(taskErr),
-            );
+        : {}),
+      ...(trustedAutomationUnassigned && automationMetadata
+        ? { leadOrigin: "AUTOMATION" as const, automationMetadata }
+        : { leadOrigin: "MANUAL" as const }),
+    });
+
+    await enquiry.save();
+
+    if (
+      enquiry.assignedTo &&
+      typeof (enquiry as any).populate === "function" &&
+      mongoose.connection.readyState === 1 &&
+      !(mongoose.connection as any).db?.mock
+    ) {
+      await enquiry
+        .populate(buildAssignedHierarchyPopulateOptions(true))
+        .catch(() => {});
+    }
+
+    // Initial follow-up task generation on write-path for active assigned leads (suppressed if DNC active)
+    const canSaveInitialTask =
+      (FollowUpTask as any).prototype.save !==
+        (mongoose.Model as any).prototype.save ||
+      (Enquiry as any).prototype.save ===
+        (mongoose.Model as any).prototype.save;
+
+    if (
+      assignedToId &&
+      enquiry.status === "ACTIVE" &&
+      canSaveInitialTask &&
+      !isDncRestricted &&
+      !enquiry.isDoNotContact
+    ) {
+      try {
+        const taskDate = initialFollowUpDate || new Date();
+        const method = enquiry.preferredContactMethod || "CALL";
+        const purpose =
+          method === "EMAIL"
+            ? "EMAIL"
+            : method === "WHATSAPP"
+              ? "WHATSAPP"
+              : "CALL";
+
+        const initialTask = new FollowUpTask({
+          enquiryId: enquiry._id,
+          assignedTo: enquiry.assignedTo?._id || enquiry.assignedTo,
+          purpose,
+          followUpDate: taskDate,
+          followUpTime:
+            initialFollowUpTime || getDefaultInitialFollowUpTime(taskDate),
+          notes: "System initialized pending follow-up task",
+          status: "PENDING",
+          isInitialTask: true,
+        });
+
+        let initialTaskSaved = true;
+        await initialTask.save().catch((tErr: any) => {
+          initialTaskSaved = false;
+          if (isInitialTaskDuplicateKeyError(tErr)) {
+            return; // Verified expected idempotent race on unique_initial_task_per_enquiry
           }
+          console.warn(
+            "[EnquiryService] Initial task creation warning on createEnquiry:",
+            sanitizeErrorMessage(tErr),
+          );
+        });
+        if (initialTaskSaved) {
+          await notificationJobService
+            .scheduleJobsForTask({
+              task: initialTask,
+              customerName: enquiry.name,
+            })
+            .catch(() => {});
         }
-      }
-
-      // Record initial audit activity & assignment history event accurately
-      if (assignedToId && createAttribution && mongoose.connection.readyState === 1) {
-        try {
-          const assignedAgent = explicitAssigneeDoc?.name
-            ? { name: explicitAssigneeDoc.name, role: explicitAssigneeDoc.role }
-            : await User.findById(assignedToId).select("name role");
-          const assigneeDisplayName = assignedAgent?.name || "Sales Agent";
-          const assignmentNote = isRoundRobinAssignment
-            ? `Enquiry automatically assigned to ${assigneeDisplayName} via Round Robin`
-            : createAttribution.assignmentSource === "SELF"
-              ? `Enquiry self-assigned to ${assigneeDisplayName} on creation`
-              : `Enquiry assigned to ${assigneeDisplayName} by ${createAttribution.assignedByName}`;
-          const assignmentActivity = new EnquiryActivity({
-            enquiryId: enquiry._id,
-            performedBy: createAttribution.assignedBy,
-            performedByName: createAttribution.assignedByName,
-            actorRole: createAttribution.isSystem
-              ? "SYSTEM"
-              : (creator?.role as any) || "SYSTEM",
-            isSystem: createAttribution.isSystem,
-            managerId:
-              resolvedCreateManagerId || createAttribution.managerId || null,
-            type: "ASSIGNMENT_CHANGED",
-            note: assignmentNote,
-            metadata: {
-              newAssigneeId: assignedToId,
-              newAssigneeName: assigneeDisplayName,
-              assignedById: createAttribution.assignedBy?.toString() || null,
-              assignedByName: createAttribution.assignedByName,
-              assignedByRole: createAttribution.assignedByRole,
-              assignmentSource: createAttribution.assignmentSource,
-              assignmentType: createAttribution.assignmentType,
-              assignmentMethod: createAttribution.assignmentMethod,
-            },
-          });
-          await assignmentActivity.save();
-          await recordAssignmentHistoryIdempotent({
-            enquiryId: enquiry._id as Types.ObjectId,
-            previousAssignedTo: null,
-            assignedTo: assignedToId,
-            assignedToName: assigneeDisplayName,
-            assignedToRole: (assignedAgent?.role as UserRole) || null,
-            attribution: createAttribution,
-            reason: isReEnquiryLead ? "RE_ENQUIRY_CREATE" : "INITIAL_CREATE",
-            assignedAt: createAssignedAt || new Date(),
-            idempotencyKey: `initial:${enquiry._id.toString()}`,
-          });
-        } catch (actErr) {
-          console.error(
-            "[EnquiryService] Initial round robin activity log warning:",
-            sanitizeErrorMessage(actErr),
+      } catch (taskErr: any) {
+        if (!isInitialTaskDuplicateKeyError(taskErr)) {
+          console.warn(
+            "[EnquiryService] Initial task creation error:",
+            sanitizeErrorMessage(taskErr),
           );
         }
       }
+    }
 
-      // Trigger in-app notifications
-      if (isReEnquiryLead && linkedPreviousEnquiry) {
-        // Section 7 Re-Enquiry Notification Policy:
-        // Sales Agent creates -> Creating Sales Agent, their Manager, and Admin
-        // Manager creates and keeps -> Manager and Admin
-        // Manager creates and assigns -> Assigned Sales Agent, Manager and Admin
-        // Admin creates through Round Robin -> Newly assigned Sales Agent and Admin
-        // Admin creates and manually assigns -> Newly assigned user and Admin
-        try {
-          const recipientIds = new Set<string>();
+    // Record initial audit activity & assignment history event accurately
+    if (
+      assignedToId &&
+      createAttribution &&
+      mongoose.connection.readyState === 1
+    ) {
+      try {
+        const assignedAgent = explicitAssigneeDoc?.name
+          ? { name: explicitAssigneeDoc.name, role: explicitAssigneeDoc.role }
+          : await User.findById(assignedToId).select("name role");
+        const assigneeDisplayName = assignedAgent?.name || "Sales Agent";
+        const assignmentNote = isRoundRobinAssignment
+          ? `Enquiry automatically assigned to ${assigneeDisplayName} via Round Robin`
+          : createAttribution.assignmentSource === "SELF"
+            ? `Enquiry self-assigned to ${assigneeDisplayName} on creation`
+            : `Enquiry assigned to ${assigneeDisplayName} by ${createAttribution.assignedByName}`;
+        const assignmentActivity = new EnquiryActivity({
+          enquiryId: enquiry._id,
+          performedBy: createAttribution.assignedBy,
+          performedByName: createAttribution.assignedByName,
+          actorRole: createAttribution.isSystem
+            ? "SYSTEM"
+            : (creator?.role as any) || "SYSTEM",
+          isSystem: createAttribution.isSystem,
+          managerId:
+            resolvedCreateManagerId || createAttribution.managerId || null,
+          type: "ASSIGNMENT_CHANGED",
+          note: assignmentNote,
+          metadata: {
+            newAssigneeId: assignedToId,
+            newAssigneeName: assigneeDisplayName,
+            assignedById: createAttribution.assignedBy?.toString() || null,
+            assignedByName: createAttribution.assignedByName,
+            assignedByRole: createAttribution.assignedByRole,
+            assignmentSource: createAttribution.assignmentSource,
+            assignmentType: createAttribution.assignmentType,
+            assignmentMethod: createAttribution.assignmentMethod,
+          },
+        });
+        await assignmentActivity.save();
+        await recordAssignmentHistoryIdempotent({
+          enquiryId: enquiry._id as Types.ObjectId,
+          previousAssignedTo: null,
+          assignedTo: assignedToId,
+          assignedToName: assigneeDisplayName,
+          assignedToRole: (assignedAgent?.role as UserRole) || null,
+          attribution: createAttribution,
+          reason: isReEnquiryLead ? "RE_ENQUIRY_CREATE" : "INITIAL_CREATE",
+          assignedAt: createAssignedAt || new Date(),
+          idempotencyKey: `initial:${enquiry._id.toString()}`,
+        });
+      } catch (actErr) {
+        console.error(
+          "[EnquiryService] Initial round robin activity log warning:",
+          sanitizeErrorMessage(actErr),
+        );
+      }
+    }
 
-          // 1. All active Admins always receive re-enquiry notifications
-          if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
-            const activeAdmins = await User.find({
-              role: "ADMIN",
-              isActive: true,
-            }).select("_id");
-            for (const adm of activeAdmins) {
-              recipientIds.add(adm._id.toString());
-            }
+    // Trigger in-app notifications
+    if (isReEnquiryLead && linkedPreviousEnquiry) {
+      // Section 7 Re-Enquiry Notification Policy:
+      // Sales Agent creates -> Creating Sales Agent, their Manager, and Admin
+      // Manager creates and keeps -> Manager and Admin
+      // Manager creates and assigns -> Assigned Sales Agent, Manager and Admin
+      // Admin creates through Round Robin -> Newly assigned Sales Agent and Admin
+      // Admin creates and manually assigns -> Newly assigned user and Admin
+      try {
+        const recipientIds = new Set<string>();
+
+        // 1. All active Admins always receive re-enquiry notifications
+        if (mongoose.connection.readyState === 1 || (User as any)._isMocked) {
+          const activeAdmins = await User.find({
+            role: "ADMIN",
+            isActive: true,
+          }).select("_id");
+          for (const adm of activeAdmins) {
+            recipientIds.add(adm._id.toString());
           }
+        }
 
-          if (creator?.role === "SALES") {
-            if (creator.id) {
-              const salesUser = await User.findById(creator.id).select(
-                "_id managerId isActive",
-              );
-              if (salesUser && salesUser.isActive) {
-                recipientIds.add(salesUser._id.toString());
-                if (salesUser.managerId) {
-                  const sup = await User.findById(salesUser.managerId).select(
-                    "_id managerId isActive",
-                  );
-                  if (sup && sup.isActive) {
-                    recipientIds.add(sup._id.toString());
-                    if (sup.managerId) {
-                      const topMgr = await User.findById(sup.managerId).select(
-                        "_id isActive",
-                      );
-                      if (topMgr && topMgr.isActive) {
-                        recipientIds.add(topMgr._id.toString());
-                      }
+        if (creator?.role === "SALES") {
+          if (creator.id) {
+            const salesUser = await User.findById(creator.id).select(
+              "_id managerId isActive",
+            );
+            if (salesUser && salesUser.isActive) {
+              recipientIds.add(salesUser._id.toString());
+              if (salesUser.managerId) {
+                const sup = await User.findById(salesUser.managerId).select(
+                  "_id managerId isActive",
+                );
+                if (sup && sup.isActive) {
+                  recipientIds.add(sup._id.toString());
+                  if (sup.managerId) {
+                    const topMgr = await User.findById(sup.managerId).select(
+                      "_id isActive",
+                    );
+                    if (topMgr && topMgr.isActive) {
+                      recipientIds.add(topMgr._id.toString());
                     }
                   }
                 }
               }
             }
-          } else if (
-            creator?.role === "MANAGER" ||
-            creator?.role === "TEAM_LEADER"
-          ) {
-            if (creator.id) {
-              const supUser = await User.findById(creator.id).select(
-                "_id managerId isActive",
-              );
-              if (supUser && supUser.isActive) {
-                recipientIds.add(supUser._id.toString());
-                if (creator.role === "TEAM_LEADER" && supUser.managerId) {
-                  const parentMgr = await User.findById(
-                    supUser.managerId,
-                  ).select("_id isActive");
-                  if (parentMgr && parentMgr.isActive) {
-                    recipientIds.add(parentMgr._id.toString());
-                  }
+          }
+        } else if (
+          creator?.role === "MANAGER" ||
+          creator?.role === "TEAM_LEADER"
+        ) {
+          if (creator.id) {
+            const supUser = await User.findById(creator.id).select(
+              "_id managerId isActive",
+            );
+            if (supUser && supUser.isActive) {
+              recipientIds.add(supUser._id.toString());
+              if (creator.role === "TEAM_LEADER" && supUser.managerId) {
+                const parentMgr = await User.findById(supUser.managerId).select(
+                  "_id isActive",
+                );
+                if (parentMgr && parentMgr.isActive) {
+                  recipientIds.add(parentMgr._id.toString());
                 }
               }
             }
-            if (
-              assignedToId &&
-              assignedToId.toString() !== creator.id?.toString()
-            ) {
-              const assignedAgent =
-                await User.findById(assignedToId).select("_id isActive");
-              if (assignedAgent && assignedAgent.isActive) {
-                recipientIds.add(assignedAgent._id.toString());
-              }
-            }
-          } else if (creator?.role === "ADMIN") {
-            if (assignedToId) {
-              const assignedUser =
-                await User.findById(assignedToId).select("_id isActive");
-              if (assignedUser && assignedUser.isActive) {
-                recipientIds.add(assignedUser._id.toString());
-              }
+          }
+          if (
+            assignedToId &&
+            assignedToId.toString() !== creator.id?.toString()
+          ) {
+            const assignedAgent =
+              await User.findById(assignedToId).select("_id isActive");
+            if (assignedAgent && assignedAgent.isActive) {
+              recipientIds.add(assignedAgent._id.toString());
             }
           }
-
-          const customerName = enquiry.name || "Returning Customer";
-          const isDD = Boolean(
-            linkedPreviousEnquiry.dealDone?.isConfirmed ||
-            linkedPreviousEnquiry.currentStage === "DEAL_DONE",
-          );
-          const previousStatus: "Deal Done" | "Rejected" = isDD
-            ? "Deal Done"
-            : "Rejected";
-          const assignedUserObj = assignedToId
-            ? await User.findById(assignedToId).select("name")
-            : null;
-          const assignedAgentName = assignedUserObj?.name || "Unassigned";
-          const assignmentMethod = isRoundRobinAssignment
-            ? "ROUND_ROBIN"
-            : creator?.role === "SALES"
-              ? "CREATOR_ASSIGNMENT"
-              : "MANUAL";
-
-          const budgetStr =
-            enquiry.budgetMin || enquiry.budgetMax
-              ? `₹${enquiry.budgetMin || 0} - ₹${enquiry.budgetMax || 0}`
-              : "N/A";
-
-          await notificationService.dispatchCrmEvent({
-            eventType: "RE_ENQUIRY",
-            actor: {
-              id: creator?.id || "",
-              name: creator?.name || "System",
-              role: creator?.role || "SYSTEM",
-            },
-            enquiry,
-            payload: {
-              recipientIds: Array.from(recipientIds),
-              previousStatus,
-              metadata: {
-                customerName,
-                mobile: enquiry.mobile,
-                email: enquiry.email || "N/A",
-                previousProject:
-                  linkedPreviousEnquiry.dealDone?.project ||
-                  linkedPreviousEnquiry.projectName ||
-                  "N/A",
-                newProject: enquiry.projectName || "N/A",
-                previousStatus,
-                updatedBudget: budgetStr,
-                updatedRequirement: enquiry.requirement || "N/A",
-                newLeadId: enquiry._id.toString(),
-                assignedAgent: assignedAgentName,
-                createdBy: creator?.name || "System",
-                assignmentType: assignmentMethod,
-                creationDate: new Date().toISOString(),
-                isReEnquiry: true,
-              },
-            },
-          });
-        } catch (reNotifErr) {
-          console.error(
-            "[EnquiryService] Re-enquiry notification error:",
-            sanitizeErrorMessage(reNotifErr),
-          );
+        } else if (creator?.role === "ADMIN") {
+          if (assignedToId) {
+            const assignedUser =
+              await User.findById(assignedToId).select("_id isActive");
+            if (assignedUser && assignedUser.isActive) {
+              recipientIds.add(assignedUser._id.toString());
+            }
+          }
         }
-      } else if (assignedToId) {
-        try {
-          const targetUser =
-            await User.findById(assignedToId).select("name role isActive");
-          if (input.isBulkUpload) {
-            // Preserve existing bulk-upload single-assignee Sales notification behavior (Phase 2 handles batch bulk summaries)
-            if (
-              targetUser &&
-              targetUser.role === "SALES" &&
-              targetUser.isActive
-            ) {
-              const customerName = enquiry.name || "New Lead";
-              const assignmentType: "ROUND_ROBIN" | "INITIAL_ASSIGNMENT" =
-                isRoundRobinAssignment ? "ROUND_ROBIN" : "INITIAL_ASSIGNMENT";
-              const metadata = buildLeadAssignmentMetadata({
+
+        const customerName = enquiry.name || "Returning Customer";
+        const isDD = Boolean(
+          linkedPreviousEnquiry.dealDone?.isConfirmed ||
+          linkedPreviousEnquiry.currentStage === "DEAL_DONE",
+        );
+        const previousStatus: "Deal Done" | "Rejected" = isDD
+          ? "Deal Done"
+          : "Rejected";
+        const assignedUserObj = assignedToId
+          ? await User.findById(assignedToId).select("name")
+          : null;
+        const assignedAgentName = assignedUserObj?.name || "Unassigned";
+        const assignmentMethod = isRoundRobinAssignment
+          ? "ROUND_ROBIN"
+          : creator?.role === "SALES"
+            ? "CREATOR_ASSIGNMENT"
+            : "MANUAL";
+
+        const budgetStr =
+          enquiry.budgetMin || enquiry.budgetMax
+            ? `₹${enquiry.budgetMin || 0} - ₹${enquiry.budgetMax || 0}`
+            : "N/A";
+
+        await notificationService.dispatchCrmEvent({
+          eventType: "RE_ENQUIRY",
+          actor: {
+            id: creator?.id || "",
+            name: creator?.name || "System",
+            role: creator?.role || "SYSTEM",
+          },
+          enquiry,
+          payload: {
+            recipientIds: Array.from(recipientIds),
+            previousStatus,
+            metadata: {
+              customerName,
+              mobile: enquiry.mobile,
+              email: enquiry.email || "N/A",
+              previousProject:
+                linkedPreviousEnquiry.dealDone?.project ||
+                linkedPreviousEnquiry.projectName ||
+                "N/A",
+              newProject: enquiry.projectName || "N/A",
+              previousStatus,
+              updatedBudget: budgetStr,
+              updatedRequirement: enquiry.requirement || "N/A",
+              newLeadId: enquiry._id.toString(),
+              assignedAgent: assignedAgentName,
+              createdBy: creator?.name || "System",
+              assignmentType: assignmentMethod,
+              creationDate: new Date().toISOString(),
+              isReEnquiry: true,
+            },
+          },
+        });
+      } catch (reNotifErr) {
+        console.error(
+          "[EnquiryService] Re-enquiry notification error:",
+          sanitizeErrorMessage(reNotifErr),
+        );
+      }
+    } else if (assignedToId) {
+      try {
+        const targetUser =
+          await User.findById(assignedToId).select("name role isActive");
+        if (input.isBulkUpload) {
+          // Preserve existing bulk-upload single-assignee Sales notification behavior (Phase 2 handles batch bulk summaries)
+          if (
+            targetUser &&
+            targetUser.role === "SALES" &&
+            targetUser.isActive
+          ) {
+            const customerName = enquiry.name || "New Lead";
+            const assignmentType: "ROUND_ROBIN" | "INITIAL_ASSIGNMENT" =
+              isRoundRobinAssignment ? "ROUND_ROBIN" : "INITIAL_ASSIGNMENT";
+            const metadata = buildLeadAssignmentMetadata({
+              enquiry,
+              input,
+              assignedBy: creator
+                ? { id: creator.id, name: creator.name, role: creator.role }
+                : null,
+              assignedTo: {
+                id: targetUser._id.toString(),
+                name: targetUser.name,
+                role: targetUser.role,
+              },
+              assignmentType,
+              previousAssigneeName: null,
+            });
+
+            await notificationService.createNotification({
+              recipient: targetUser._id.toString(),
+              sender: creator?.id || null,
+              senderName:
+                creator?.name ||
+                (isRoundRobinAssignment
+                  ? "System / Round Robin"
+                  : "Management"),
+              type: "NEW_LEAD_ASSIGNED",
+              title: `New Lead Assigned: ${customerName}`,
+              message: `A new enquiry for "${customerName}" has been assigned to you.`,
+              relatedEnquiryId: enquiry._id,
+              relatedCustomerName: customerName,
+              relatedStage: enquiry.currentStage || "FOLLOW_UP",
+              link: `/sales/leads/${enquiry._id}/workflow`,
+              idempotencyKey: `lead_assigned_${enquiry._id}_${targetUser._id.toString()}_initial`,
+              metadata,
+            });
+          }
+        } else {
+          const assignmentType: "ROUND_ROBIN" | "INITIAL_ASSIGNMENT" =
+            isRoundRobinAssignment ? "ROUND_ROBIN" : "INITIAL_ASSIGNMENT";
+          const metadata = targetUser
+            ? buildLeadAssignmentMetadata({
                 enquiry,
                 input,
                 assignedBy: creator
@@ -4618,107 +4739,69 @@ export class EnquiryService {
                 },
                 assignmentType,
                 previousAssigneeName: null,
-              });
+              })
+            : {};
 
-              await notificationService.createNotification({
-                recipient: targetUser._id.toString(),
-                sender: creator?.id || null,
-                senderName:
-                  creator?.name ||
-                  (isRoundRobinAssignment
-                    ? "System / Round Robin"
-                    : "Management"),
-                type: "NEW_LEAD_ASSIGNED",
-                title: `New Lead Assigned: ${customerName}`,
-                message: `A new enquiry for "${customerName}" has been assigned to you.`,
-                relatedEnquiryId: enquiry._id,
-                relatedCustomerName: customerName,
-                relatedStage: enquiry.currentStage || "FOLLOW_UP",
-                link: `/sales/leads/${enquiry._id}/workflow`,
-                idempotencyKey: `lead_assigned_${enquiry._id}_${targetUser._id.toString()}_initial`,
-                metadata,
-              });
-            }
-          } else {
-            const assignmentType: "ROUND_ROBIN" | "INITIAL_ASSIGNMENT" =
-              isRoundRobinAssignment ? "ROUND_ROBIN" : "INITIAL_ASSIGNMENT";
-            const metadata = targetUser
-              ? buildLeadAssignmentMetadata({
-                  enquiry,
-                  input,
-                  assignedBy: creator
-                    ? { id: creator.id, name: creator.name, role: creator.role }
-                    : null,
-                  assignedTo: {
-                    id: targetUser._id.toString(),
-                    name: targetUser.name,
-                    role: targetUser.role,
-                  },
-                  assignmentType,
-                  previousAssigneeName: null,
-                })
-              : {};
-
-            await notificationService.dispatchCrmEvent({
-              eventType: "NEW_LEAD_CREATED",
-              actor: {
-                id: creator?.id || "",
-                name:
-                  creator?.name ||
-                  (isRoundRobinAssignment
-                    ? "System / Round Robin"
-                    : "Management"),
-                role: creator?.role || "SYSTEM",
-              },
-              enquiry,
-              payload: {
-                assignedToId: targetUser
-                  ? targetUser._id.toString()
-                  : assignedToId,
-                assigneeName: targetUser?.name || undefined,
-                assigneeRole: targetUser?.role || undefined,
-                isRoundRobinAssignment,
-                metadata,
-              },
-            });
-          }
-        } catch (notifErr) {
-          console.error(
-            "[EnquiryService] New lead assignment notification error:",
-            sanitizeErrorMessage(notifErr),
-          );
+          await notificationService.dispatchCrmEvent({
+            eventType: "NEW_LEAD_CREATED",
+            actor: {
+              id: creator?.id || "",
+              name:
+                creator?.name ||
+                (isRoundRobinAssignment
+                  ? "System / Round Robin"
+                  : "Management"),
+              role: creator?.role || "SYSTEM",
+            },
+            enquiry,
+            payload: {
+              assignedToId: targetUser
+                ? targetUser._id.toString()
+                : assignedToId,
+              assigneeName: targetUser?.name || undefined,
+              assigneeRole: targetUser?.role || undefined,
+              isRoundRobinAssignment,
+              metadata,
+            },
+          });
         }
-      } else if (
-        !assignedToId &&
-        !isReEnquiryLead &&
-        !trustedAutomationUnassigned &&
-        creator?.role !== "ADMIN"
-      ) {
-        // Unassigned lead notification for active Admins when created by non-Admin (e.g. portal, system, external) via centralized dispatcher
-        await notificationService.dispatchCrmEvent({
-          eventType: "UNASSIGNED_LEAD",
-          actor: {
-            id: creator?.id || "",
-            name: creator?.name || "System",
-            role: creator?.role || "SYSTEM",
-          },
-          enquiry,
-          payload: {
-            customerName: enquiry.name || "New Lead",
-            projectName: enquiry.projectName || "General",
-          },
-        });
+      } catch (notifErr) {
+        console.error(
+          "[EnquiryService] New lead assignment notification error:",
+          sanitizeErrorMessage(notifErr),
+        );
       }
+    } else if (
+      !assignedToId &&
+      !isReEnquiryLead &&
+      !trustedAutomationUnassigned &&
+      creator?.role !== "ADMIN"
+    ) {
+      // Unassigned lead notification for active Admins when created by non-Admin (e.g. portal, system, external) via centralized dispatcher
+      await notificationService.dispatchCrmEvent({
+        eventType: "UNASSIGNED_LEAD",
+        actor: {
+          id: creator?.id || "",
+          name: creator?.name || "System",
+          role: creator?.role || "SYSTEM",
+        },
+        enquiry,
+        payload: {
+          customerName: enquiry.name || "New Lead",
+          projectName: enquiry.projectName || "General",
+        },
+      });
+    }
 
-      const enrichedCreatedEnquiry =
-        await this.attachReportingHierarchyToEnquiry(enquiry);
+    const enrichedCreatedEnquiry =
+      await this.attachReportingHierarchyToEnquiry(enquiry);
 
-      return {
-        success: true,
-        isDuplicate: false,
-        enquiry: enrichedCreatedEnquiry,
-        isReEnquiry: isReEnquiryLead,
-      };
+    return {
+      success: true,
+      isDuplicate: false,
+      enquiry: enrichedCreatedEnquiry,
+      isReEnquiry: isReEnquiryLead,
+    };
   }
 
   private hasRealActivityModel(): boolean {
@@ -4732,9 +4815,7 @@ export class EnquiryService {
   /**
    * Resolves reopened duplicate tracking records from DuplicateRecord and append-only DUPLICATE_REOPENED audit events.
    */
-  private async getReopenedDuplicateMap(
-    duplicateIds?: string[],
-  ): Promise<
+  private async getReopenedDuplicateMap(duplicateIds?: string[]): Promise<
     Map<
       string,
       {
@@ -4788,7 +4869,10 @@ export class EnquiryService {
             if (recId && (!duplicateIds || duplicateIds.includes(recId))) {
               result.set(recId, entry);
             }
-            if (srcActId && (!duplicateIds || duplicateIds.includes(srcActId))) {
+            if (
+              srcActId &&
+              (!duplicateIds || duplicateIds.includes(srcActId))
+            ) {
               result.set(srcActId, entry);
             }
           }
@@ -4825,7 +4909,10 @@ export class EnquiryService {
       }
       if (typeof q?.lean === "function") {
         q = q.lean();
-      } else if (typeof q?.populate === "function" && typeof q?.then !== "function") {
+      } else if (
+        typeof q?.populate === "function" &&
+        typeof q?.then !== "function"
+      ) {
         q = q.populate("enquiryId");
       }
 
@@ -4875,7 +4962,8 @@ export class EnquiryService {
         success: false,
         statusCode: 403,
         error: "Forbidden",
-        message: "Access denied: Insufficient permissions to reopen duplicate records.",
+        message:
+          "Access denied: Insufficient permissions to reopen duplicate records.",
       };
     }
 
@@ -4930,8 +5018,13 @@ export class EnquiryService {
           if (typeof q?.lean === "function") q = q.lean();
           duplicateActivity = await q;
         } else if (typeof (EnquiryActivity as any).find === "function") {
-          let q: any = EnquiryActivity.find({ type: "DUPLICATE_MATCH_DETECTED" });
-          if (typeof q?.populate === "function" && typeof q?.then !== "function") {
+          let q: any = EnquiryActivity.find({
+            type: "DUPLICATE_MATCH_DETECTED",
+          });
+          if (
+            typeof q?.populate === "function" &&
+            typeof q?.then !== "function"
+          ) {
             q = q.populate("enquiryId");
           }
           const rows = (await q) || [];
@@ -4949,7 +5042,9 @@ export class EnquiryService {
         duplicateRecord.sourceActivityId &&
         (hasRealActivityDb || hasCustomActivityFindById)
       ) {
-        let aq: any = EnquiryActivity.findById(duplicateRecord.sourceActivityId);
+        let aq: any = EnquiryActivity.findById(
+          duplicateRecord.sourceActivityId,
+        );
         if (typeof aq?.lean === "function") aq = aq.lean();
         duplicateActivity = await aq.catch(() => null);
       } else if (
@@ -5041,12 +5136,18 @@ export class EnquiryService {
           message:
             "This duplicate enquiry has already been reopened as a new lead.",
           ...(extractRefId(duplicateRecord.reopenedEnquiryId)
-            ? { reopenedEnquiryId: extractRefId(duplicateRecord.reopenedEnquiryId) }
+            ? {
+                reopenedEnquiryId: extractRefId(
+                  duplicateRecord.reopenedEnquiryId,
+                ),
+              }
             : {}),
         };
       }
 
-      const reopenedMap = await this.getReopenedDuplicateMap(candidateDuplicateIds);
+      const reopenedMap = await this.getReopenedDuplicateMap(
+        candidateDuplicateIds,
+      );
       for (const candId of candidateDuplicateIds) {
         const alreadyReopenedEntry = reopenedMap.get(candId);
         if (alreadyReopenedEntry) {
@@ -5076,7 +5177,8 @@ export class EnquiryService {
       const duplicateObjIds = candidateDuplicateIds
         .filter((id) => Types.ObjectId.isValid(id))
         .map((id) => new Types.ObjectId(id));
-      const duplicateObjId = duplicateObjIds[0] || new Types.ObjectId(duplicateId);
+      const duplicateObjId =
+        duplicateObjIds[0] || new Types.ObjectId(duplicateId);
 
       if (
         (hasRealActivityDb ||
@@ -5220,7 +5322,11 @@ export class EnquiryService {
         );
 
         // If backed by a PENDING DuplicateRecord, mark it non-actionable (preserve historical record)
-        if (duplicateRecord && duplicateRecord.status === "PENDING" && hasRealDupModel) {
+        if (
+          duplicateRecord &&
+          duplicateRecord.status === "PENDING" &&
+          hasRealDupModel
+        ) {
           await DuplicateRecord.updateOne(
             { _id: duplicateRecord._id, status: "PENDING" },
             { $set: { status: "RESOLVED_BY_ACTIVE" } },
@@ -5268,7 +5374,9 @@ export class EnquiryService {
         ...(previousEnquiry.preferredContactTiming
           ? { preferredContactTiming: previousEnquiry.preferredContactTiming }
           : {}),
-        ...(input.assignedToId ? { assignedToId: input.assignedToId.trim() } : {}),
+        ...(input.assignedToId
+          ? { assignedToId: input.assignedToId.trim() }
+          : {}),
       };
 
       const persistedDuplicateKeyObjId =
@@ -5608,8 +5716,7 @@ export class EnquiryService {
     );
     const isRejected = (m: IEnquiry) =>
       Boolean(
-        m.rejection?.reason ||
-        (m.status === "CLOSED" && !isEnquiryDealDone(m)),
+        m.rejection?.reason || (m.status === "CLOSED" && !isEnquiryDealDone(m)),
       );
     const isClosedCustomer =
       !hasActiveLead &&
@@ -6263,8 +6370,7 @@ export class EnquiryService {
         mongoose.connection.readyState === 1
           ? await loadEmployeeDirectoryMap().catch(() => undefined)
           : undefined;
-      const resolvedMethod: AssignmentMethodType =
-        options?.method || "MANUAL";
+      const resolvedMethod: AssignmentMethodType = options?.method || "MANUAL";
       const assignTrigger =
         options?.trigger || (isReassignment ? "REASSIGN" : "ASSIGN");
       const assignAttribution = resolveAssignmentAttribution({
@@ -6407,7 +6513,8 @@ export class EnquiryService {
 
         enquiry.assignedTo = assignee._id as Types.ObjectId;
         (enquiry as any).isAssignmentLocked = true;
-        (enquiry as any).assignedBy = assignAttribution.assignedBy ?? actorObjectId;
+        (enquiry as any).assignedBy =
+          assignAttribution.assignedBy ?? actorObjectId;
         (enquiry as any).assignedByName = assignAttribution.assignedByName;
         (enquiry as any).assignedByRole = assignAttribution.assignedByRole;
         (enquiry as any).assignmentSource = assignAttribution.assignmentSource;
@@ -6439,9 +6546,13 @@ export class EnquiryService {
 
               const assignmentActivity = new EnquiryActivity({
                 enquiryId: updatedEnquiry._id,
-                performedBy: assignAttribution.assignedBy ?? (actor?.id ? new Types.ObjectId(actor.id) : null),
+                performedBy:
+                  assignAttribution.assignedBy ??
+                  (actor?.id ? new Types.ObjectId(actor.id) : null),
                 performedByName: assignAttribution.assignedByName,
-                actorRole: assignAttribution.isSystem ? "SYSTEM" : (actor?.role as any) || "SYSTEM",
+                actorRole: assignAttribution.isSystem
+                  ? "SYSTEM"
+                  : (actor?.role as any) || "SYSTEM",
                 isSystem: assignAttribution.isSystem,
                 managerId: nextManagerId || null,
                 type: "ASSIGNMENT_CHANGED",
@@ -6487,9 +6598,13 @@ export class EnquiryService {
               try {
                 const assignmentActivity = new EnquiryActivity({
                   enquiryId: updatedEnquiry._id,
-                  performedBy: assignAttribution.assignedBy ?? (actor?.id ? new Types.ObjectId(actor.id) : null),
+                  performedBy:
+                    assignAttribution.assignedBy ??
+                    (actor?.id ? new Types.ObjectId(actor.id) : null),
                   performedByName: assignAttribution.assignedByName,
-                  actorRole: assignAttribution.isSystem ? "SYSTEM" : (actor?.role as any) || "SYSTEM",
+                  actorRole: assignAttribution.isSystem
+                    ? "SYSTEM"
+                    : (actor?.role as any) || "SYSTEM",
                   isSystem: assignAttribution.isSystem,
                   managerId: nextManagerId || null,
                   type: "ASSIGNMENT_CHANGED",
@@ -6556,9 +6671,11 @@ export class EnquiryService {
                     (enquiry as any).assignedBy = previousAssignedBy;
                     (enquiry as any).assignedByName = previousAssignedByName;
                     (enquiry as any).assignedByRole = previousAssignedByRole;
-                    (enquiry as any).assignmentSource = previousAssignmentSource;
+                    (enquiry as any).assignmentSource =
+                      previousAssignmentSource;
                     (enquiry as any).assignmentType = previousAssignmentType;
-                    (enquiry as any).assignmentMethod = previousAssignmentMethod;
+                    (enquiry as any).assignmentMethod =
+                      previousAssignmentMethod;
                     (enquiry as any).assignedAt = previousAssignedAt;
                     enquiry.unassignedReason = previousUnassignedReason;
                     (enquiry as any).teamLeaderId = previousTeamLeaderId;
@@ -7185,7 +7302,10 @@ export class EnquiryService {
             }
           }
           await notificationJobService
-            .cancelJobsForEnquiry(enquiry._id.toString(), `ENQUIRY_REJECTED_${reason}`)
+            .cancelJobsForEnquiry(
+              enquiry._id.toString(),
+              `ENQUIRY_REJECTED_${reason}`,
+            )
             .catch(() => {});
 
           enquiry.nextFollowUpDate = undefined;
@@ -8521,7 +8641,8 @@ export class EnquiryService {
               ).trim();
               const inScope = effectiveAllowedIds.some(
                 (id) =>
-                  id.toString().toLowerCase() === targetAssignedTo.toLowerCase(),
+                  id.toString().toLowerCase() ===
+                  targetAssignedTo.toLowerCase(),
               );
               const isValidTarget =
                 inScope &&
@@ -8647,9 +8768,8 @@ export class EnquiryService {
           if (!Types.ObjectId.isValid(reqAdminManagerId)) {
             adminHierarchyInvalid = true;
           } else {
-            const mgrTeamIds = await this.resolveSupervisorTeamIds(
-              reqAdminManagerId,
-            );
+            const mgrTeamIds =
+              await this.resolveSupervisorTeamIds(reqAdminManagerId);
             const mgrIdSet = new Set<string>(
               mgrTeamIds.map((id) => id.toString().toLowerCase()),
             );
@@ -8743,7 +8863,9 @@ export class EnquiryService {
     const requestedStage = resolveWorkflowStageFilter(
       query.currentStage ?? query.stage,
     );
-    const requestedRawStageUpper = String(query.currentStage ?? query.stage ?? "")
+    const requestedRawStageUpper = String(
+      query.currentStage ?? query.stage ?? "",
+    )
       .trim()
       .toUpperCase();
     const requestedJourneyStage =
@@ -8934,7 +9056,11 @@ export class EnquiryService {
         }
         const stageCandidates = (await stageCandidateQuery) || [];
         const matchedIds = stageCandidates
-          .filter((doc: any) => resolveAuthoritativeJourneyStageForDoc(doc) === requestedJourneyStage)
+          .filter(
+            (doc: any) =>
+              resolveAuthoritativeJourneyStageForDoc(doc) ===
+              requestedJourneyStage,
+          )
           .map((doc: any) => doc._id)
           .filter(Boolean);
         if (matchedIds.length === 0) {
@@ -8986,17 +9112,24 @@ export class EnquiryService {
     }
 
     // Specialized filters for Automation Leads
-    if (query.automationProvider && query.automationProvider.trim() && query.automationProvider.toUpperCase() !== "ALL") {
-      const provEsc = query.automationProvider.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    if (
+      query.automationProvider &&
+      query.automationProvider.trim() &&
+      query.automationProvider.toUpperCase() !== "ALL"
+    ) {
+      const provEsc = query.automationProvider
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const provRx = new RegExp(`^${provEsc}$`, "i");
       andConditions.push({
-        $or: [
-          { "automationMetadata.provider": provRx },
-          { source: provRx },
-        ],
+        $or: [{ "automationMetadata.provider": provRx }, { source: provRx }],
       });
     }
-    if (query.automationSearchEngine && query.automationSearchEngine.trim() && query.automationSearchEngine.toUpperCase() !== "ALL") {
+    if (
+      query.automationSearchEngine &&
+      query.automationSearchEngine.trim() &&
+      query.automationSearchEngine.toUpperCase() !== "ALL"
+    ) {
       const engVal = query.automationSearchEngine.trim();
       const engRx =
         engVal === "google_maps" || /^google\s*maps$/i.test(engVal)
@@ -9006,14 +9139,22 @@ export class EnquiryService {
             : new RegExp(engVal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "i");
       andConditions.push({ "automationMetadata.searchEngine": engRx });
     }
-    if (query.automationCategory && query.automationCategory.trim() && query.automationCategory.toUpperCase() !== "ALL") {
+    if (
+      query.automationCategory &&
+      query.automationCategory.trim() &&
+      query.automationCategory.toUpperCase() !== "ALL"
+    ) {
       const catRx = new RegExp(
         query.automationCategory.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
         "i",
       );
       andConditions.push({ "automationMetadata.businessCategory": catRx });
     }
-    if (query.automationLocation && query.automationLocation.trim() && query.automationLocation.toUpperCase() !== "ALL") {
+    if (
+      query.automationLocation &&
+      query.automationLocation.trim() &&
+      query.automationLocation.toUpperCase() !== "ALL"
+    ) {
       const locRx = new RegExp(
         query.automationLocation.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&"),
         "i",
@@ -9042,11 +9183,17 @@ export class EnquiryService {
           ],
         });
       } else {
-        andConditions.push({ "automationMetadata.verificationStatus": verStatus });
+        andConditions.push({
+          "automationMetadata.verificationStatus": verStatus,
+        });
       }
     }
     if (query.fetchedDateFrom || query.fetchedDateTo) {
-      const fStart = parseCrmDateBoundary(query.fetchedDateFrom, false, crmDateTz);
+      const fStart = parseCrmDateBoundary(
+        query.fetchedDateFrom,
+        false,
+        crmDateTz,
+      );
       const fEnd = parseCrmDateBoundary(query.fetchedDateTo, true, crmDateTz);
       if (fStart || fEnd) {
         andConditions.push({
@@ -9058,7 +9205,11 @@ export class EnquiryService {
       }
     }
     if (query.importedDateFrom || query.importedDateTo) {
-      const iStart = parseCrmDateBoundary(query.importedDateFrom, false, crmDateTz);
+      const iStart = parseCrmDateBoundary(
+        query.importedDateFrom,
+        false,
+        crmDateTz,
+      );
       const iEnd = parseCrmDateBoundary(query.importedDateTo, true, crmDateTz);
       if (iStart || iEnd) {
         const range = {
@@ -9342,8 +9493,8 @@ export class EnquiryService {
 
     const hasExplicitAutoCategory = Boolean(
       query.automationCategory &&
-        query.automationCategory.trim() &&
-        query.automationCategory.trim().toUpperCase() !== "ALL",
+      query.automationCategory.trim() &&
+      query.automationCategory.trim().toUpperCase() !== "ALL",
     );
     const resolvedAutoSortMode = query.sortMode
       ? query.sortMode
@@ -9405,7 +9556,9 @@ export class EnquiryService {
                 .select("-__v")
                 .lean()
             : await Enquiry.find({ _id: { $in: pageObjIds } })
-                .populate(buildAssignedHierarchyPopulateOptions(hasRealDb) as any)
+                .populate(
+                  buildAssignedHierarchyPopulateOptions(hasRealDb) as any,
+                )
                 .populate("rejection.rejectedBy", "name email role");
           const byId = new Map<string, any>();
           for (const doc of pageDocs || []) {
@@ -9467,12 +9620,13 @@ export class EnquiryService {
           })()
         : Promise.resolve(undefined);
 
-    const [enquiries, total, availableProjects, unassignedCounts] = await Promise.all([
-      enquiriesQueryPromise,
-      Enquiry.countDocuments(filter),
-      availableProjectsPromise,
-      unassignedCountsPromise,
-    ]);
+    const [enquiries, total, availableProjects, unassignedCounts] =
+      await Promise.all([
+        enquiriesQueryPromise,
+        Enquiry.countDocuments(filter),
+        availableProjectsPromise,
+        unassignedCountsPromise,
+      ]);
 
     const hierarchyUserLookup =
       await this.resolveHierarchyUserLookupBatch(enquiries);
@@ -9954,7 +10108,9 @@ export class EnquiryService {
         await notificationJobService
           .cancelJobsForTask(taskIdStr, `TASK_${task.status}`)
           .catch(() => {});
-      } else if (["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(task.status)) {
+      } else if (
+        ["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(task.status)
+      ) {
         await notificationJobService
           .rescheduleJobsForTask({ task })
           .catch(() => {});
@@ -10017,7 +10173,9 @@ export class EnquiryService {
         t.purpose !== "SITE_VISIT" &&
         (!t.assignedTo ||
           extractRefId(t.assignedTo) === actor.id ||
-          actor.role !== "SALES"),
+          actor.role === "ADMIN" ||
+          actor.role === "MANAGER" ||
+          actor.role === "TEAM_LEADER"),
     );
     const explicitTask = taskId
       ? activeTasks.find((t) => extractRefId(t._id || t.id) === taskId)
@@ -10148,7 +10306,10 @@ export class EnquiryService {
         nextFollowUpTime: hasValidNextDate ? trimmedNextTime : undefined,
       });
       await completedOrTargetTask.save();
-      if (effectiveTaskStatus !== "COMPLETED" && effectiveTaskStatus !== "CANCELLED") {
+      if (
+        effectiveTaskStatus !== "COMPLETED" &&
+        effectiveTaskStatus !== "CANCELLED"
+      ) {
         await notificationJobService
           .scheduleJobsForTask({
             task: completedOrTargetTask,
@@ -10330,7 +10491,8 @@ export class EnquiryService {
     const outcome = input.outcome || "CONNECTED";
     const serverNow = new Date();
     const isAutoCurrentOutcome = AUTO_CURRENT_TIMESTAMP_OUTCOMES.has(outcome);
-    const isClosureCurrentOutcome = CLOSURE_CURRENT_TIMESTAMP_OUTCOMES.has(outcome);
+    const isClosureCurrentOutcome =
+      CLOSURE_CURRENT_TIMESTAMP_OUTCOMES.has(outcome);
     const isDealDoneOutcome = outcome === "DEAL_DONE";
     const effectiveRequestedStatus: TaskStatus = input.status || "COMPLETED";
     const shouldCompleteActive =
@@ -10339,17 +10501,30 @@ export class EnquiryService {
         : effectiveRequestedStatus === "COMPLETED";
 
     const hasNextFieldsInCreate =
-      (input.nextFollowUpDate !== undefined && input.nextFollowUpDate !== null) ||
+      (input.nextFollowUpDate !== undefined &&
+        input.nextFollowUpDate !== null) ||
       (input.nextFollowUpTime !== undefined && input.nextFollowUpTime !== null);
 
-    let validatedScheduleMode: "MANUAL_FUTURE" | "AUTO_CURRENT" | "CLOSURE_CURRENT" | "DEAL_DONE" | null = null;
+    let validatedScheduleMode:
+      | "MANUAL_FUTURE"
+      | "AUTO_CURRENT"
+      | "CLOSURE_CURRENT"
+      | "DEAL_DONE"
+      | null = null;
     let validatedNextDateKey: string | undefined;
     let validatedNextTime: string | undefined;
     let validatedDealCompletionUtc: Date | undefined;
     let validatedDealCompletionDateKey: string | undefined;
     let validatedDealCompletionTime: string | undefined;
 
-    if (shouldCompleteActive || isAutoCurrentOutcome || isClosureCurrentOutcome || isDealDoneOutcome || outcome === "CALL_BACK_REQUESTED" || hasNextFieldsInCreate) {
+    if (
+      shouldCompleteActive ||
+      isAutoCurrentOutcome ||
+      isClosureCurrentOutcome ||
+      isDealDoneOutcome ||
+      outcome === "CALL_BACK_REQUESTED" ||
+      hasNextFieldsInCreate
+    ) {
       const scheduleValidation = validateOutcomeSchedulePolicy({
         outcome,
         nextFollowUpDate: input.nextFollowUpDate,
@@ -10371,7 +10546,11 @@ export class EnquiryService {
       validatedDealCompletionUtc = scheduleValidation.dealCompletionUtc;
       validatedDealCompletionDateKey = scheduleValidation.dealCompletionDateKey;
       validatedDealCompletionTime = scheduleValidation.dealCompletionTime;
-    } else if (["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(effectiveRequestedStatus)) {
+    } else if (
+      ["PENDING", "IN_PROGRESS", "RESCHEDULED"].includes(
+        effectiveRequestedStatus,
+      )
+    ) {
       const pendingScheduleCheck = validateFutureDateTime({
         rawDate: input.followUpDate,
         rawTime: input.followUpTime,
@@ -10404,13 +10583,18 @@ export class EnquiryService {
       isAutoCurrentOutcome || isClosureCurrentOutcome
         ? serverNow
         : new Date(input.followUpDate);
-    const zonedServerNow = getZonedDateTimeParts(serverNow, getBusinessTimezone());
+    const zonedServerNow = getZonedDateTimeParts(
+      serverNow,
+      getBusinessTimezone(),
+    );
     const serverTime24 = `${String(zonedServerNow.hour).padStart(2, "0")}:${String(zonedServerNow.minute).padStart(2, "0")}`;
     const reqFollowUpTime =
       isAutoCurrentOutcome || isClosureCurrentOutcome
         ? serverTime24
         : input.followUpTime.trim();
-    const hasExplicitNextSchedule = Boolean(effectiveNextDateStr && effectiveNextTimeStr);
+    const hasExplicitNextSchedule = Boolean(
+      effectiveNextDateStr && effectiveNextTimeStr,
+    );
 
     if (shouldCompleteActive) {
       const stageLockCheck = validateForwardJourneySequenceTransition(
@@ -10481,7 +10665,8 @@ export class EnquiryService {
           ? `Auto +1h retry (${outcome}): ${trimmedNotes}`
           : `Scheduled callback from ${effectiveNextDateStr || input.followUpDate}: ${trimmedNotes}`,
       });
-      followUp = syncResult.completedOrTargetTask || syncResult.futureScheduledTask;
+      followUp =
+        syncResult.completedOrTargetTask || syncResult.futureScheduledTask;
       futureScheduledTask = syncResult.futureScheduledTask;
     }
 
@@ -10522,7 +10707,9 @@ export class EnquiryService {
 
     // Create EnquiryActivity record for audit trail
     const outcomeLabel =
-      outcome === "CALL_BACK_REQUESTED" && effectiveNextDateStr && effectiveNextTimeStr
+      outcome === "CALL_BACK_REQUESTED" &&
+      effectiveNextDateStr &&
+      effectiveNextTimeStr
         ? `Call Back Requested (Next: ${effectiveNextDateStr} ${effectiveNextTimeStr})`
         : this.getOutcomeDisplayLabel(outcome);
 
@@ -10544,8 +10731,14 @@ export class EnquiryService {
         followUpId: followUp?._id?.toString(),
         futureTaskId: futureScheduledTask?._id?.toString(),
         purpose: input.purpose,
-        followUpDate: isAutoCurrentOutcome || isClosureCurrentOutcome ? zonedServerNow.dateKey : input.followUpDate,
-        followUpTime: isAutoCurrentOutcome || isClosureCurrentOutcome ? serverTime24 : input.followUpTime,
+        followUpDate:
+          isAutoCurrentOutcome || isClosureCurrentOutcome
+            ? zonedServerNow.dateKey
+            : input.followUpDate,
+        followUpTime:
+          isAutoCurrentOutcome || isClosureCurrentOutcome
+            ? serverTime24
+            : input.followUpTime,
         outcome,
         actorRole: actorHierarchy.actorRole,
         managerId: actorHierarchy.managerId?.toString() || null,
@@ -11127,8 +11320,7 @@ export class EnquiryService {
           status: "ACTIVE",
           isDoNotContact: { $ne: true },
           $or: [
-            { currentStage: "FOLLOW_UP" },
-            { currentStage: "01. Follow-up" },
+            { currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP } },
             { currentStage: { $exists: false } },
           ],
           "dealDone.isConfirmed": { $ne: true },
@@ -11843,7 +12035,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["FOLLOW_UP", "01. Follow-up"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -12112,7 +12304,7 @@ export class EnquiryService {
                 ...enquiryFilter,
                 status: "ACTIVE",
                 "dealDone.isConfirmed": { $ne: true },
-                currentStage: { $in: ["FOLLOW_UP", "01. Follow-up"] },
+                currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP },
               }),
             ),
             Enquiry.countDocuments(
@@ -15309,7 +15501,7 @@ export class EnquiryService {
       );
 
       const stageLabels: Record<WorkflowStage, string> = {
-        FOLLOW_UP: "01. Follow-up",
+        FOLLOW_UP: "Follow-up",
         MEETING_PLAN: "02. Meeting Plan",
         SITE_VISIT_PLAN: "03. Site Visit Plan",
         DEAL_DONE: "04. Deal Done",
@@ -16218,7 +16410,7 @@ export class EnquiryService {
       );
 
       const stageLabels: Record<WorkflowStage, string> = {
-        FOLLOW_UP: "01. Follow-up",
+        FOLLOW_UP: "Follow-up",
         MEETING_PLAN: "02. Meeting Plan",
         SITE_VISIT_PLAN: "03. Site Visit Plan",
         DEAL_DONE: "04. Deal Done",
@@ -17377,7 +17569,10 @@ export class EnquiryService {
       }
 
       // Complete/update FollowUpTask cleanly without creating duplicates or altering stage
-      const stepZonedNow = getZonedDateTimeParts(stepServerNow, getBusinessTimezone());
+      const stepZonedNow = getZonedDateTimeParts(
+        stepServerNow,
+        getBusinessTimezone(),
+      );
       const stepServerTime24 = `${String(stepZonedNow.hour).padStart(2, "0")}:${String(stepZonedNow.minute).padStart(2, "0")}`;
       const stepFollowUpDate = isStepAutoCurrent
         ? stepServerNow
@@ -17406,7 +17601,8 @@ export class EnquiryService {
         nextTimeStr: stepEffectiveNextTime,
         taskId: input.taskId,
         markCompleted: shouldCompleteFollowUp,
-        createCompletedRecordIfNoActive: stepScheduleCheck.mode !== "AUTO_CURRENT",
+        createCompletedRecordIfNoActive:
+          stepScheduleCheck.mode !== "AUTO_CURRENT",
         nextTaskNotes:
           stepScheduleCheck.mode === "AUTO_CURRENT"
             ? `Auto +1h retry (${outcome}): ${notes}`
@@ -17415,10 +17611,14 @@ export class EnquiryService {
       createdFollowUp =
         syncStepRes.futureScheduledTask || syncStepRes.completedOrTargetTask;
 
-      if (stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc) {
+      if (
+        stepScheduleCheck.mode === "DEAL_DONE" &&
+        stepScheduleCheck.dealCompletionUtc
+      ) {
         enquiry.dealDone = {
           ...(enquiry.dealDone || {}),
-          project: enquiry.dealDone?.project || enquiry.projectName || undefined,
+          project:
+            enquiry.dealDone?.project || enquiry.projectName || undefined,
           remarks: enquiry.dealDone?.remarks || notes,
           isConfirmed: true,
           confirmedAt: stepScheduleCheck.dealCompletionUtc,
@@ -17441,7 +17641,10 @@ export class EnquiryService {
       enquiry.lastFollowUpOutcome = outcome;
       enquiry.lastFollowUpAt = stepServerNow;
 
-      activityType = stepScheduleCheck.mode === "DEAL_DONE" ? "DEAL_COMPLETED" : "REMARK_ADDED";
+      activityType =
+        stepScheduleCheck.mode === "DEAL_DONE"
+          ? "DEAL_COMPLETED"
+          : "REMARK_ADDED";
       activityNote = `[Follow-up: ${purpose} | ${outcome}] ${notes}`;
       activityMeta = {
         step: "FOLLOW_UP",
@@ -17452,11 +17655,13 @@ export class EnquiryService {
         nextFollowUpTime: stepEffectiveNextTime,
         recordedAt: stepServerNow.toISOString(),
         recordedAtIst: formatIstDateTime(stepServerNow),
-        ...(stepScheduleCheck.mode === "DEAL_DONE" && stepScheduleCheck.dealCompletionUtc
+        ...(stepScheduleCheck.mode === "DEAL_DONE" &&
+        stepScheduleCheck.dealCompletionUtc
           ? {
               dealCompletionDate: stepScheduleCheck.dealCompletionDateKey,
               dealCompletionTime: stepScheduleCheck.dealCompletionTime,
-              dealCompletionAt: stepScheduleCheck.dealCompletionUtc.toISOString(),
+              dealCompletionAt:
+                stepScheduleCheck.dealCompletionUtc.toISOString(),
               submittedAt: stepServerNow.toISOString(),
             }
           : {}),
@@ -19379,7 +19584,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["FOLLOW_UP", "01. Follow-up"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -20215,7 +20420,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["FOLLOW_UP", "01. Follow-up"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -20572,7 +20777,7 @@ export class EnquiryService {
             Enquiry.countDocuments({
               assignedTo: agentId,
               status: "ACTIVE",
-              currentStage: { $in: ["FOLLOW_UP", "01. Follow-up"] },
+              currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP },
               ...fallbackActFilter,
             }),
             Enquiry.countDocuments({
@@ -20713,8 +20918,14 @@ export class EnquiryService {
   private normalizeWorkloadWorkflowStage(stage?: string | null): string {
     const raw = String(stage || "")
       .trim()
-      .toUpperCase();
-    if (raw === "01. FOLLOW-UP" || raw === "FOLLOW_UP") return "FOLLOW_UP";
+      .toUpperCase()
+      .replace(/\s+/g, " ");
+    if (
+      raw === "01. FOLLOW-UP" ||
+      raw === "FOLLOW-UP" ||
+      raw === "FOLLOW_UP"
+    )
+      return "FOLLOW_UP";
     if (raw === "02. MEETING PLAN" || raw === "MEETING_PLAN")
       return "MEETING_PLAN";
     if (raw === "03. SITE VISIT PLAN" || raw === "SITE_VISIT_PLAN")
@@ -21585,7 +21796,7 @@ export class EnquiryService {
       ) {
         const targetStage = STAGE_CATEGORY_TARGET[query.category];
         const stageDbAliases: Record<string, string[]> = {
-          FOLLOW_UP: ["FOLLOW_UP", "01. Follow-up"],
+          FOLLOW_UP: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
           MEETING_PLAN: ["MEETING_PLAN", "02. Meeting Plan"],
           SITE_VISIT_PLAN: ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
         };
@@ -23254,8 +23465,8 @@ export class EnquiryService {
       const targetUserRole: UserRole =
         targetMode === "SALES_AGENT"
           ? "SALES"
-          : (removalDirectoryMap?.get(targetOwnerObjId.toString())?.role ||
-            (actor.role === "ADMIN" ? "ADMIN" : actor.role));
+          : removalDirectoryMap?.get(targetOwnerObjId.toString())?.role ||
+            (actor.role === "ADMIN" ? "ADMIN" : actor.role);
 
       await withOptionalTransaction(async (session) => {
         const sessionOpt = session ? { session } : undefined;
@@ -23788,7 +23999,8 @@ export class EnquiryService {
         }
 
         let dq: any = DuplicateRecord.find(dupFilter);
-        if (typeof dq?.sort === "function") dq = dq.sort({ latestAttemptAt: -1, createdAt: -1 });
+        if (typeof dq?.sort === "function")
+          dq = dq.sort({ latestAttemptAt: -1, createdAt: -1 });
         if (typeof dq?.populate === "function") {
           dq = dq.populate({
             path: "previousEnquiryId",
@@ -23924,7 +24136,8 @@ export class EnquiryService {
         id: recId,
         createdAt: rec.firstDetectedAt || rec.createdAt || new Date(),
         firstDetectedAt: rec.firstDetectedAt || rec.createdAt || new Date(),
-        latestAttemptAt: rec.latestAttemptAt || rec.attemptedAt || rec.createdAt || new Date(),
+        latestAttemptAt:
+          rec.latestAttemptAt || rec.attemptedAt || rec.createdAt || new Date(),
         attemptCount: rec.attemptCount || 1,
         historicalAttempts: Array.isArray(rec.historicalAttempts)
           ? rec.historicalAttempts
@@ -23945,7 +24158,9 @@ export class EnquiryService {
         performedByName: rec.attemptedByName || "Submitting Employee",
         performedById: rec.attemptedBy ? extractRefId(rec.attemptedBy) : null,
         isBulkUpload: Boolean(rec.isBulkUpload),
-        isDoNotContactFlag: Boolean(rec.isDoNotContact || prevEnq?.isDoNotContact),
+        isDoNotContactFlag: Boolean(
+          rec.isDoNotContact || prevEnq?.isDoNotContact,
+        ),
         explicitReviewStatus:
           rec.status === "RESOLVED_BY_ACTIVE"
             ? "ACTIVE_LEAD_EXISTS"
@@ -23973,12 +24188,17 @@ export class EnquiryService {
     for (const act of activities) {
       const actId = extractRefId(act);
       const enq = act.enquiryId as any;
-      const prevId = extractRefId(enq) || act.metadata?.matchedEnquiryId || actId;
+      const prevId =
+        extractRefId(enq) || act.metadata?.matchedEnquiryId || actId;
       const reopenedInfo = actId ? reopenedMap.get(actId) : undefined;
       const isBulkAct = Boolean(
         act.metadata?.isBulkUpload ||
-          String(act.metadata?.attemptedSource || "").toLowerCase().includes("bulk") ||
-          String(act.note || "").toLowerCase().includes("bulk"),
+        String(act.metadata?.attemptedSource || "")
+          .toLowerCase()
+          .includes("bulk") ||
+        String(act.note || "")
+          .toLowerCase()
+          .includes("bulk"),
       );
 
       const candMob =
@@ -24031,20 +24251,28 @@ export class EnquiryService {
         importId: act.metadata?.importId as string | undefined,
         importRowNumber: act.metadata?.importRowNumber as number | undefined,
         attemptedLead: {
-          name: (act.metadata?.attemptedName as string) || enq?.name || "Unknown",
+          name:
+            (act.metadata?.attemptedName as string) || enq?.name || "Unknown",
           mobile: candMob,
-          email: (act.metadata?.attemptedEmail as string) || enq?.email || undefined,
+          email:
+            (act.metadata?.attemptedEmail as string) || enq?.email || undefined,
           projectName:
             (act.metadata?.attemptedProjectName as string) ||
             enq?.projectName ||
             undefined,
           source:
-            (act.metadata?.attemptedSource as string) || enq?.source || "Direct",
+            (act.metadata?.attemptedSource as string) ||
+            enq?.source ||
+            "Direct",
         },
         prevEnq: enq,
       };
 
-      if (isBulkAct || reopenedInfo || act.metadata?.reviewStatus === "REOPENED") {
+      if (
+        isBulkAct ||
+        reopenedInfo ||
+        act.metadata?.reviewStatus === "REOPENED"
+      ) {
         legacyPassthroughItems.push(item);
         continue;
       }
@@ -24104,7 +24332,10 @@ export class EnquiryService {
     const activeLeadByEmail = new Map<string, IEnquiry>();
 
     const hasEnquiryFind = typeof (Enquiry as any).find === "function";
-    if (hasEnquiryFind && (uniqueMobiles.length > 0 || uniqueEmails.length > 0)) {
+    if (
+      hasEnquiryFind &&
+      (uniqueMobiles.length > 0 || uniqueEmails.length > 0)
+    ) {
       try {
         const orClauses: Array<Record<string, any>> = [];
         if (uniqueMobiles.length > 0) {
@@ -24127,10 +24358,16 @@ export class EnquiryService {
         if (Array.isArray(matchedLeads)) {
           for (const lead of matchedLeads) {
             if (!isEnquiryOpenActive(lead)) continue;
-            if (lead.normalizedMobile && !activeLeadByMobile.has(lead.normalizedMobile)) {
+            if (
+              lead.normalizedMobile &&
+              !activeLeadByMobile.has(lead.normalizedMobile)
+            ) {
               activeLeadByMobile.set(lead.normalizedMobile, lead);
             }
-            if (lead.normalizedEmail && !activeLeadByEmail.has(lead.normalizedEmail)) {
+            if (
+              lead.normalizedEmail &&
+              !activeLeadByEmail.has(lead.normalizedEmail)
+            ) {
               activeLeadByEmail.set(lead.normalizedEmail, lead);
             }
           }
@@ -24189,8 +24426,8 @@ export class EnquiryService {
       );
       const isDnc = Boolean(
         item.isDoNotContactFlag ||
-          (item.matchedNormalizedMobile &&
-            dncMobileSet.has(item.matchedNormalizedMobile)),
+        (item.matchedNormalizedMobile &&
+          dncMobileSet.has(item.matchedNormalizedMobile)),
       );
 
       const activeConflictEnquiry =
@@ -24202,8 +24439,8 @@ export class EnquiryService {
 
       const hasActiveLeadConflict = Boolean(
         !isReopened &&
-          (activeConflictEnquiry ||
-            item.explicitReviewStatus === "ACTIVE_LEAD_EXISTS"),
+        (activeConflictEnquiry ||
+          item.explicitReviewStatus === "ACTIVE_LEAD_EXISTS"),
       );
 
       let category: "PENDING" | "REOPENED" | "DNC" | "ACTIVE_CONFLICT" =
@@ -24244,12 +24481,11 @@ export class EnquiryService {
           matchType: item.matchReason,
           ...(canViewConflict
             ? {
-                authorizedDestination:
-                  this.resolveAuthorizedLeadDestination(
-                    extractRefId(activeConflictEnquiry),
-                    actor?.role,
-                    isEnquiryDealDone(activeConflictEnquiry),
-                  ),
+                authorizedDestination: this.resolveAuthorizedLeadDestination(
+                  extractRefId(activeConflictEnquiry),
+                  actor?.role,
+                  isEnquiryDealDone(activeConflictEnquiry),
+                ),
               }
             : {}),
         };
@@ -24263,13 +24499,13 @@ export class EnquiryService {
           ? "DNC_RESTRICTED"
           : hasActiveLeadConflict
             ? "ACTIVE_LEAD_EXISTS"
-            : ((item.explicitReviewStatus as any) ||
+            : (item.explicitReviewStatus as any) ||
               (isEnquiryDealDone(enq)
                 ? "DEAL_DONE"
                 : enq?.rejection?.reason ||
                     (enq?.status === "CLOSED" && !isEnquiryDealDone(enq))
                   ? "REJECTED"
-                  : "PENDING_REVIEW"));
+                  : "PENDING_REVIEW");
 
       const dto: DuplicateRecordItem = {
         id: item.id,
@@ -24309,7 +24545,7 @@ export class EnquiryService {
           isDealDone: isEnquiryDealDone(enq),
           isRejected: Boolean(
             enq?.rejection?.reason ||
-              (enq?.status === "CLOSED" && !isEnquiryDealDone(enq)),
+            (enq?.status === "CLOSED" && !isEnquiryDealDone(enq)),
           ),
           isDoNotContact: isDnc,
           rejectionReason: enq?.rejection?.reason,
@@ -24452,8 +24688,9 @@ export class EnquiryService {
       } else if (typeof (EnquiryActivity as any).find === "function") {
         try {
           const rows =
-            (await EnquiryActivity.find({ type: "DUPLICATE_MATCH_DETECTED" })) ||
-            [];
+            (await EnquiryActivity.find({
+              type: "DUPLICATE_MATCH_DETECTED",
+            })) || [];
           if (Array.isArray(rows)) {
             duplicateActivity = rows.find(
               (r: any) =>
@@ -24467,7 +24704,8 @@ export class EnquiryService {
     }
 
     const isValidActivity =
-      duplicateActivity && duplicateActivity.type === "DUPLICATE_MATCH_DETECTED";
+      duplicateActivity &&
+      duplicateActivity.type === "DUPLICATE_MATCH_DETECTED";
     if (!duplicateRecord && !isValidActivity) {
       return {
         success: false,
@@ -24512,7 +24750,7 @@ export class EnquiryService {
 
     const isBulk = Boolean(
       duplicateRecord?.isBulkUpload ||
-        duplicateActivity?.metadata?.isBulkUpload,
+      duplicateActivity?.metadata?.isBulkUpload,
     );
     const listed = await this.resolveDuplicateBucketsAndRecords(
       {
@@ -24528,11 +24766,7 @@ export class EnquiryService {
         r.id === extractRefId(duplicateRecord) ||
         r.id === extractRefId(duplicateActivity),
     );
-    for (
-      let p = 2;
-      !matchedDto && p <= listed.pagination.totalPages;
-      p++
-    ) {
+    for (let p = 2; !matchedDto && p <= listed.pagination.totalPages; p++) {
       const nextPage = await this.resolveDuplicateBucketsAndRecords(
         {
           category: "ALL",
@@ -24572,7 +24806,11 @@ export class EnquiryService {
    */
   async getDuplicateCount(
     actor: AuthUser,
-    query?: { includeBulk?: boolean | string; source?: string; category?: string },
+    query?: {
+      includeBulk?: boolean | string;
+      source?: string;
+      category?: string;
+    },
   ): Promise<number> {
     const result = await this.resolveDuplicateBucketsAndRecords(
       {
@@ -25615,7 +25853,7 @@ export class EnquiryService {
     actor: AuthUser,
     enquiry?: any,
   ): Promise<{
-    actorRole: "ADMIN" | "MANAGER" | "TEAM_LEADER" | "SALES";
+    actorRole: "ADMIN" | "MANAGER" | "TEAM_LEADER" | "SALES" | "MARKETING_MANAGER";
     managerId: Types.ObjectId | null;
   }> {
     const actorRole = actor.role;
@@ -26030,8 +26268,7 @@ export class EnquiryService {
         };
       }
 
-      const isAutoCurrentOutcome =
-        scheduleValidation.mode === "AUTO_CURRENT";
+      const isAutoCurrentOutcome = scheduleValidation.mode === "AUTO_CURRENT";
       const nextDate =
         scheduleValidation.mode === "MANUAL_FUTURE" ||
         scheduleValidation.mode === "AUTO_CURRENT"
@@ -26504,7 +26741,8 @@ export class EnquiryService {
             ? {
                 dealCompletionDate: scheduleValidation.dealCompletionDateKey,
                 dealCompletionTime: scheduleValidation.dealCompletionTime,
-                dealCompletionAt: scheduleValidation.dealCompletionUtc.toISOString(),
+                dealCompletionAt:
+                  scheduleValidation.dealCompletionUtc.toISOString(),
                 submittedAt: now.toISOString(),
               }
             : {}),

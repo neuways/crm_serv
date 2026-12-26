@@ -13,6 +13,7 @@ import { teamPerformanceRouter } from "./routes/team-performance.routes.js";
 import { personalReminderRouter } from "./routes/personal-reminder.routes.js";
 import { dailyWorkReportRouter } from "./routes/daily-work-report.routes.js";
 import { leadAutomationRouter } from "./modules/lead-automation/routes/lead-automation.routes.js";
+import { marketingManagerRouter } from "./routes/marketing-manager.routes.js";
 import { parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
@@ -127,6 +128,9 @@ export const createApp = (): Application => {
 
   // Protected Lead Automation Routes (ADMIN only — Phase 1: SerpApi)
   app.use("/api/v1/lead-automation", leadAutomationRouter);
+
+  // Protected Restricted Marketing Manager Routes (MARKETING_MANAGER only, masked DTOs)
+  app.use("/api/v1/marketing-manager", marketingManagerRouter);
 
   // 5. Centralized Error Handling Middleware (including HTTP 413 Payload Too Large)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

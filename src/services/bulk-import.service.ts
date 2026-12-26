@@ -200,7 +200,9 @@ export class BulkImportService {
           throw new Error('File content does not match a valid Excel (.xlsx) workbook.');
         }
       }
-      workbook = xlsx.read(buffer, { type: 'buffer', cellDates: true });
+      // For CSV, read raw strings to preserve leading zeros, country codes, and long phone numbers.
+      // For XLSX, inspect underlying numeric cell values directly to avoid scientific-notation loss.
+      workbook = xlsx.read(buffer, { type: 'buffer', cellDates: !isCsv, raw: isCsv });
     } catch (err: any) {
       throw new Error(`Failed to parse file: ${err.message || 'Invalid or corrupted file content.'}`);
     }
@@ -215,28 +217,90 @@ export class BulkImportService {
       throw new Error('First worksheet is empty or unreadable.');
     }
 
-    // Convert sheet to 2D array
-    const rawMatrix: any[][] = xlsx.utils.sheet_to_json(sheet, {
-      header: 1,
-      defval: '',
-      blankrows: false
-    });
-
-    if (!rawMatrix || rawMatrix.length === 0) {
+    const ref = sheet['!ref'];
+    if (!ref) {
       throw new Error('Uploaded file is completely empty.');
     }
 
-    // 4. Header validation
-    const headerRow = rawMatrix[0];
-    if (!headerRow || headerRow.length === 0) {
+    const formatExactNumeric = (value: number): string => {
+      if (!Number.isFinite(value)) return '';
+      if (Object.is(value, -0)) return '0';
+      if (Number.isInteger(value)) {
+        if (Number.isSafeInteger(value)) {
+          return String(value);
+        }
+        try {
+          return BigInt(value).toString();
+        } catch {
+          return String(value);
+        }
+      }
+      const str = String(value);
+      if (!/[eE]/.test(str)) return str;
+      const [mantissa, expStr] = str.split(/[eE]/);
+      const exp = Number(expStr);
+      if (!Number.isFinite(exp) || Math.abs(exp) > 30) return str;
+      const negative = mantissa.startsWith('-');
+      const unsigned = negative ? mantissa.slice(1) : mantissa;
+      const [intPart, fracPart = ''] = unsigned.split('.');
+      const digits = intPart + fracPart;
+      const decimalPos = intPart.length + exp;
+      if (decimalPos <= 0) {
+        return `${negative ? '-' : ''}0.${'0'.repeat(-decimalPos)}${digits}`;
+      }
+      if (decimalPos >= digits.length) {
+        return `${negative ? '-' : ''}${digits}${'0'.repeat(decimalPos - digits.length)}`;
+      }
+      return `${negative ? '-' : ''}${digits.slice(0, decimalPos)}.${digits.slice(decimalPos)}`;
+    };
+
+    const readCellText = (r: number, c: number): string => {
+      const addr = xlsx.utils.encode_cell({ r, c });
+      const cell = sheet[addr];
+      if (!cell || cell.v === undefined || cell.v === null) return '';
+      if (cell.t === 'n' && typeof cell.v === 'number') {
+        return formatExactNumeric(cell.v);
+      }
+      if (cell.t === 'd' && cell.v instanceof Date && !Number.isNaN(cell.v.getTime())) {
+        return typeof cell.w === 'string' && cell.w.trim()
+          ? cell.w.trim()
+          : cell.v.toISOString().split('T')[0];
+      }
+      if (cell.t === 'b') {
+        return String(cell.v);
+      }
+      return String(cell.v).trim();
+    };
+
+    const range = xlsx.utils.decode_range(ref);
+
+    // 4. Find first non-empty row as header row, preserving exact column positions
+    let headerRowIdx = -1;
+    for (let r = range.s.r; r <= range.e.r; r++) {
+      let hasHeaderContent = false;
+      for (let c = range.s.c; c <= range.e.c; c++) {
+        if (readCellText(r, c).length > 0) {
+          hasHeaderContent = true;
+          break;
+        }
+      }
+      if (hasHeaderContent) {
+        headerRowIdx = r;
+        break;
+      }
+    }
+
+    if (headerRowIdx === -1) {
       throw new Error('Header row is missing or empty.');
     }
 
     const detectedHeaders: string[] = [];
-    for (let c = 0; c < headerRow.length; c++) {
-      const hStr = String(headerRow[c] ?? '').trim();
+    const headerPositions: number[] = [];
+    for (let c = range.s.c; c <= range.e.c; c++) {
+      const hStr = readCellText(headerRowIdx, c);
       if (hStr) {
         detectedHeaders.push(hStr);
+        headerPositions.push(c);
       }
     }
 
@@ -244,21 +308,20 @@ export class BulkImportService {
       throw new Error('File contains no valid header columns.');
     }
 
-    // 5. Data rows extraction & limits
-    const rawDataRows = rawMatrix.slice(1);
+    // 5. Data rows extraction using exact worksheet column positions & limits
     const validDataRows: Array<Record<string, any>> = [];
 
-    for (let r = 0; r < rawDataRows.length; r++) {
-      const row = rawDataRows[r];
-      // Check if row has at least one non-empty value
-      const hasContent = row && row.some((val: any) => String(val ?? '').trim().length > 0);
-      if (!hasContent) continue;
-
-      const rowObj: Record<string, any> = { _originalRowNumber: r + 2 };
-      for (let c = 0; c < detectedHeaders.length; c++) {
-        const headerName = detectedHeaders[c];
-        rowObj[headerName] = row[c] !== undefined ? String(row[c]).trim() : '';
+    for (let r = headerRowIdx + 1; r <= range.e.r; r++) {
+      const rowObj: Record<string, any> = { _originalRowNumber: r + 1 };
+      let hasContent = false;
+      for (let i = 0; i < detectedHeaders.length; i++) {
+        const headerName = detectedHeaders[i];
+        const colIdx = headerPositions[i];
+        const val = readCellText(r, colIdx);
+        rowObj[headerName] = val;
+        if (val.length > 0) hasContent = true;
       }
+      if (!hasContent) continue;
       validDataRows.push(rowObj);
     }
 
@@ -287,7 +350,12 @@ export class BulkImportService {
 
     // Default assignment config based on actor role
     const initialAssignmentConfig = {
-      method: actor.role === 'SALES' ? ('SELF' as const) : ('ROUND_ROBIN' as const),
+      method:
+        actor.role === 'SALES'
+          ? ('SELF' as const)
+          : actor.role === 'MARKETING_MANAGER'
+            ? ('MANUAL' as const)
+            : ('ROUND_ROBIN' as const),
       assignedToId: actor.role === 'SALES' ? new Types.ObjectId(actor.id) : null,
       assignedToName: actor.role === 'SALES' ? actor.name : undefined
     };
@@ -679,6 +747,11 @@ export class BulkImportService {
       resolvedMethod = 'MANUAL';
       resolvedAssignedToId = new Types.ObjectId(assignedToStr);
       resolvedAssignedToName = assignedUser.name;
+    } else if (actor.role === 'MARKETING_MANAGER') {
+      // Marketing Manager bulk uploads ALWAYS enter the Bulk Uploaded unassigned pool
+      resolvedMethod = 'MANUAL';
+      resolvedAssignedToId = null;
+      resolvedAssignedToName = undefined;
     } else if (actor.role === 'ADMIN') {
       if (assignmentConfig.method === 'MANUAL') {
         if (!assignmentConfig.assignedToId) {
@@ -1092,6 +1165,11 @@ export class BulkImportService {
             // Sales agent leads always assigned to uploader
             assignedToId = actor.id;
             isAssigned = true;
+          } else if (actor.role === 'MARKETING_MANAGER') {
+            // Marketing Manager bulk uploads always enter the Bulk Uploaded unassigned pool
+            assignedToId = null;
+            isAssigned = false;
+            unassignedReason = 'Pending Marketing Manager distribution';
           } else {
             // ADMIN or MANAGER
             if (rawProject) {
@@ -1216,6 +1294,7 @@ export class BulkImportService {
             createdByName: actor.name,
             importId: importDoc.importId,
             importRowNumber: rowNumber,
+            leadOrigin: 'MANUAL',
             ...(initialFollowUpDate
               ? {
                   nextFollowUpDate: initialFollowUpDate,

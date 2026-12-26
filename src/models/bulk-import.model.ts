@@ -116,7 +116,7 @@ const bulkImportSchema = new Schema<IBulkImport>(
     },
     userRole: {
       type: String,
-      enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES'],
+      enum: ['ADMIN', 'MANAGER', 'TEAM_LEADER', 'SALES', 'MARKETING_MANAGER'],
       required: true
     },
     originalFilename: {

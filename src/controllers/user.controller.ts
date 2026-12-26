@@ -25,9 +25,9 @@ export const createEmployeeSchema = z.object({
     .trim()
     .email({ message: 'Invalid email address format' }),
   phone: optionalPhoneSchema,
-  role: z.enum(['MANAGER', 'TEAM_LEADER', 'SALES'], {
+  role: z.enum(['MANAGER', 'TEAM_LEADER', 'SALES', 'MARKETING_MANAGER'], {
     errorMap: () => ({
-      message: 'Role must be MANAGER, TEAM_LEADER, or SALES. Initial ADMIN provisioning requires server CLI.'
+      message: 'Role must be MANAGER, TEAM_LEADER, SALES, or MARKETING_MANAGER. Initial ADMIN provisioning requires server CLI.'
     })
   }),
   temporaryPassword: z
@@ -45,7 +45,7 @@ export const updateEmployeeSchema = z.object({
     .max(100, { message: 'Full name cannot exceed 100 characters' })
     .optional(),
   phone: optionalPhoneSchema,
-  role: z.enum(['MANAGER', 'TEAM_LEADER', 'SALES']).optional(),
+  role: z.enum(['MANAGER', 'TEAM_LEADER', 'SALES', 'MARKETING_MANAGER']).optional(),
   managerId: z.string().nullable().optional(),
   temporaryPassword: z
     .string()

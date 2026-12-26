@@ -297,6 +297,22 @@ export async function resolveCallerHierarchyScope(
     };
   }
 
+  if (callerRole === 'MARKETING_MANAGER') {
+    // Independent of the Sales hierarchy: deny-by-default on existing hierarchy-scoped endpoints.
+    // Dedicated read-only marketing-manager endpoints load sales org rows explicitly.
+    return {
+      callerId,
+      callerRole: 'MARKETING_MANAGER',
+      visibleEmployeeIds: [],
+      subordinateIds: [],
+      directSalesIds: [],
+      teamLeaderIds: [],
+      nestedSalesIds: [],
+      visibleLeadOwnerIds: [],
+      byId,
+    };
+  }
+
   // SALES: strictly own ID only
   return {
     callerId,
