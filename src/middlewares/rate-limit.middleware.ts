@@ -1,4 +1,7 @@
+import crypto from 'crypto';
 import { NextFunction, Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
+import { env } from '../config/env.js';
 
 interface RateLimitOptions {
   windowMs: number;
@@ -67,18 +70,109 @@ const computeRetryAfterSec = (
 };
 
 const sendRateLimitResponse = (
+  req: Request,
   res: Response,
   retryAfterSec: number,
+  limiterName: string,
   message: string = FRIENDLY_RATE_LIMIT_MESSAGE,
 ): Response => {
   res.setHeader('Retry-After', String(retryAfterSec));
   res.setHeader('X-RateLimit-Reset', String(Math.ceil(Date.now() / 1000) + retryAfterSec));
+  if (env.NODE_ENV !== 'test') {
+    const xffHeader = req.headers['x-forwarded-for'];
+    const xffHops = typeof xffHeader === 'string'
+      ? xffHeader.split(',').map((s) => s.trim()).filter(Boolean).length
+      : Array.isArray(xffHeader)
+        ? xffHeader.length
+        : 0;
+    console.warn(
+      `[RateLimit] HTTP 429 limiter=${limiterName} method=${req.method} path=${(req.originalUrl || req.url || '').split('?')[0]} retryAfterSec=${retryAfterSec} xffHops=${xffHops} trustProxy=${String(req.app?.get?.('trust proxy'))}`,
+    );
+  }
   return res.status(429).json({
     success: false,
     error: 'TooManyRequests',
     retryAfterSeconds: retryAfterSec,
     message,
   });
+};
+
+const JWT_ISSUER = 'nueways-crm-api';
+const JWT_AUDIENCE = 'nueways-crm-client';
+
+const extractCookieValue = (req: Request, cookieName: string): string | undefined => {
+  if (req.cookies && typeof req.cookies[cookieName] === 'string') {
+    return req.cookies[cookieName];
+  }
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return undefined;
+  for (const part of cookieHeader.split(';')) {
+    const [rawKey, ...rawVal] = part.trim().split('=');
+    if (rawKey === cookieName) {
+      const encoded = rawVal.join('=');
+      try {
+        return decodeURIComponent(encoded);
+      } catch {
+        return encoded;
+      }
+    }
+  }
+  return undefined;
+};
+
+/**
+ * Cryptographically checks whether the request presents an HMAC-signed CRM access JWT
+ * (either active or legitimately expired). Unforgeable without JWT_SECRET; returns
+ * `{ userId, isExpired }` so normal expired-session recovery is never conflated with
+ * unauthenticated / forged-token floods.
+ */
+const inspectSignedAccessJwt = (
+  req: Request,
+): { userId: string; isExpired: boolean } | null => {
+  const candidates: string[] = [];
+  const authHeader = req.headers.authorization;
+  if (authHeader && authHeader.startsWith('Bearer ')) {
+    const bearer = authHeader.slice(7).trim();
+    if (bearer) candidates.push(bearer);
+  }
+  const sessionCookie = extractCookieValue(req, 'nueways_session');
+  if (sessionCookie && !candidates.includes(sessionCookie)) {
+    candidates.push(sessionCookie);
+  }
+
+  for (const token of candidates) {
+    try {
+      const decoded = jwt.verify(token, env.JWT_SECRET, {
+        algorithms: ['HS256'],
+        issuer: JWT_ISSUER,
+        audience: JWT_AUDIENCE,
+      }) as { sub?: string; tokenType?: string };
+      if ((!decoded.tokenType || decoded.tokenType === 'access') && decoded.sub) {
+        return { userId: String(decoded.sub), isExpired: false };
+      }
+    } catch (err: unknown) {
+      if ((err as { name?: string })?.name === 'TokenExpiredError') {
+        try {
+          const decodedExpired = jwt.verify(token, env.JWT_SECRET, {
+            algorithms: ['HS256'],
+            issuer: JWT_ISSUER,
+            audience: JWT_AUDIENCE,
+            ignoreExpiration: true,
+          }) as { sub?: string; tokenType?: string };
+          if (
+            (!decodedExpired.tokenType || decodedExpired.tokenType === 'access') &&
+            decodedExpired.sub
+          ) {
+            return { userId: String(decodedExpired.sub), isExpired: true };
+          }
+        } catch {
+          // Invalid signature/claims
+        }
+      }
+    }
+  }
+
+  return null;
 };
 
 const createPruneTimer = (
@@ -128,8 +222,10 @@ export const createRateLimiter = (options: RateLimitOptions) => {
     if (timestamps.length >= options.maxRequests) {
       const retryAfterSec = computeRetryAfterSec(timestamps, options.windowMs, now);
       return sendRateLimitResponse(
+        req,
         res,
         retryAfterSec,
+        options.keyPrefix,
         options.message || FRIENDLY_RATE_LIMIT_MESSAGE,
       );
     }
@@ -172,25 +268,28 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
 
   const sessionVerifyWindowMs = cfg.sessionVerifyWindowMs ?? 60_000;
   const maxSessionVerifyPerUser = cfg.maxSessionVerifyPerUser ?? 120;
-  const maxSessionVerifyRequestsPerIp = cfg.maxSessionVerifyRequestsPerIp ?? 1000;
   const maxUnauthSessionVerifyFailuresPerIp =
-    cfg.maxUnauthSessionVerifyFailuresPerIp ?? 300;
+    cfg.maxUnauthSessionVerifyFailuresPerIp ?? 400;
 
   const refreshWindowMs = cfg.refreshWindowMs ?? 60_000;
-  const refreshFailureWindowMs = 5 * 60_000;
-  const maxRefreshRequestsPerIp = cfg.maxRefreshRequestsPerIp ?? 500;
-  const maxRefreshFailuresPerIp = cfg.maxRefreshFailuresPerIp ?? 150;
+  const refreshFailureWindowMs = 60_000;
+  const maxRefreshRequestsPerIp = cfg.maxRefreshRequestsPerIp ?? 1000;
+  const maxRefreshFailuresPerIp = cfg.maxRefreshFailuresPerIp ?? 400;
+  const maxRefreshFailuresPerToken = 12;
+  const tokenRefreshFailureWindowMs = 5 * 60_000;
 
   const accountIpFailureBuckets = new Map<string, BucketEntry>();
   const ipLoginFailureBuckets = new Map<string, BucketEntry>();
   const ipLoginBurstBuckets = new Map<string, BucketEntry>();
 
   const userSessionVerifyBuckets = new Map<string, BucketEntry>();
-  const ipSessionVerifyBurstBuckets = new Map<string, BucketEntry>();
+  const userExpiredVerifyBuckets = new Map<string, BucketEntry>();
   const ipUnauthSessionFailureBuckets = new Map<string, BucketEntry>();
 
   const ipRefreshBurstBuckets = new Map<string, BucketEntry>();
   const ipRefreshFailureBuckets = new Map<string, BucketEntry>();
+  const ipMissingRefreshCookieBuckets = new Map<string, BucketEntry>();
+  const tokenRefreshFailureBuckets = new Map<string, BucketEntry>();
   const userAuthMutationBuckets = new Map<string, BucketEntry>();
 
   createPruneTimer(
@@ -199,10 +298,12 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
       { map: ipLoginFailureBuckets, windowMs: loginFailureWindowMs },
       { map: ipLoginBurstBuckets, windowMs: loginBurstWindowMs },
       { map: userSessionVerifyBuckets, windowMs: sessionVerifyWindowMs },
-      { map: ipSessionVerifyBurstBuckets, windowMs: sessionVerifyWindowMs },
+      { map: userExpiredVerifyBuckets, windowMs: sessionVerifyWindowMs },
       { map: ipUnauthSessionFailureBuckets, windowMs: sessionVerifyWindowMs },
       { map: ipRefreshBurstBuckets, windowMs: refreshWindowMs },
       { map: ipRefreshFailureBuckets, windowMs: refreshFailureWindowMs },
+      { map: ipMissingRefreshCookieBuckets, windowMs: refreshWindowMs },
+      { map: tokenRefreshFailureBuckets, windowMs: tokenRefreshFailureWindowMs },
       { map: userAuthMutationBuckets, windowMs: 15 * 60_000 },
     ],
     60_000,
@@ -230,7 +331,7 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
           loginFailureWindowMs,
           now,
         );
-        return sendRateLimitResponse(res, retryAfterSec);
+        return sendRateLimitResponse(req, res, retryAfterSec, 'login-account-ip');
       }
     }
 
@@ -247,14 +348,14 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
         loginFailureWindowMs,
         now,
       );
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'login-ip-failures');
     }
 
     // 3. Check shared-office high-ceiling total request burst (prevents pure DoS floods)
     const ipBursts = pruneBucket(ipLoginBurstBuckets, clientIp, loginBurstWindowMs, now);
     if (ipBursts.length >= maxLoginRequestsPerIp) {
       const retryAfterSec = computeRetryAfterSec(ipBursts, loginBurstWindowMs, now);
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'login-ip-burst');
     }
     recordHit(ipLoginBurstBuckets, clientIp, loginBurstWindowMs, now);
 
@@ -274,52 +375,78 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
     return next();
   };
 
-  // Pre-auth guard on GET /auth/me: allows 100+ employees behind one office IP,
-  // while guarding against unauthenticated 401 polling loops or DoS floods.
+  // Pre-auth guard on GET /auth/me:
+  // - Requests bearing a cryptographically valid JWT (active or expired) are isolated per signed
+  //   subject ID (`sub`) so shared-office employees never block each other and unauthenticated
+  //   floods can never lock out authenticated employees.
+  // - Requests without a valid JWT signature are bounded per trusted client IP.
   const sessionVerifyPreLimiter = (
     req: Request,
     res: Response,
     next: NextFunction,
   ): Response | void => {
     const now = Date.now();
-    const clientIp = resolveTrustedClientIp(req);
+    const signedJwt = inspectSignedAccessJwt(req);
 
-    const ipBursts = pruneBucket(
-      ipSessionVerifyBurstBuckets,
+    if (signedJwt) {
+      if (signedJwt.isExpired) {
+        const expiredHits = pruneBucket(
+          userExpiredVerifyBuckets,
+          signedJwt.userId,
+          sessionVerifyWindowMs,
+          now,
+        );
+        if (expiredHits.length >= maxSessionVerifyPerUser) {
+          const retryAfterSec = computeRetryAfterSec(
+            expiredHits,
+            sessionVerifyWindowMs,
+            now,
+          );
+          return sendRateLimitResponse(req, res, retryAfterSec, 'session-verify-expired-user');
+        }
+        recordHit(userExpiredVerifyBuckets, signedJwt.userId, sessionVerifyWindowMs, now);
+      } else {
+        // Active signed JWTs are metered once in sessionVerifyUserLimiter (after requireAuth).
+        // Still enforce existing per-sub cap here (read-only) in case the account was deactivated/deleted.
+        const existingUserHits = pruneBucket(
+          userSessionVerifyBuckets,
+          signedJwt.userId,
+          sessionVerifyWindowMs,
+          now,
+        );
+        if (existingUserHits.length >= maxSessionVerifyPerUser) {
+          const retryAfterSec = computeRetryAfterSec(
+            existingUserHits,
+            sessionVerifyWindowMs,
+            now,
+          );
+          return sendRateLimitResponse(req, res, retryAfterSec, 'session-verify-user');
+        }
+        // If requireAuth rejects a signed token (e.g. deleted/deactivated user), meter once per sub.
+        res.on('finish', () => {
+          if (res.statusCode === 401) {
+            recordHit(userSessionVerifyBuckets, signedJwt.userId, sessionVerifyWindowMs, Date.now());
+          }
+        });
+      }
+      return next();
+    }
+
+    const clientIp = resolveTrustedClientIp(req);
+    const unauthFailures = pruneBucket(
+      ipUnauthSessionFailureBuckets,
       clientIp,
       sessionVerifyWindowMs,
       now,
     );
-    if (ipBursts.length >= maxSessionVerifyRequestsPerIp) {
+    if (unauthFailures.length >= maxUnauthSessionVerifyFailuresPerIp) {
       const retryAfterSec = computeRetryAfterSec(
-        ipBursts,
+        unauthFailures,
         sessionVerifyWindowMs,
         now,
       );
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'session-verify-unauth-ip');
     }
-
-    const hasPresentedCredential = Boolean(
-      req.headers.authorization || (req.cookies && Object.keys(req.cookies).length > 0),
-    );
-    if (!hasPresentedCredential) {
-      const unauthFailures = pruneBucket(
-        ipUnauthSessionFailureBuckets,
-        clientIp,
-        sessionVerifyWindowMs,
-        now,
-      );
-      if (unauthFailures.length >= maxUnauthSessionVerifyFailuresPerIp) {
-        const retryAfterSec = computeRetryAfterSec(
-          unauthFailures,
-          sessionVerifyWindowMs,
-          now,
-        );
-        return sendRateLimitResponse(res, retryAfterSec);
-      }
-    }
-
-    recordHit(ipSessionVerifyBurstBuckets, clientIp, sessionVerifyWindowMs, now);
 
     res.on('finish', () => {
       if (res.statusCode === 401) {
@@ -358,7 +485,7 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
         sessionVerifyWindowMs,
         now,
       );
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'session-verify-user');
     }
     recordHit(userSessionVerifyBuckets, userId, sessionVerifyWindowMs, now);
     return next();
@@ -371,6 +498,52 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
   ): Response | void => {
     const now = Date.now();
     const clientIp = resolveTrustedClientIp(req);
+    const rawRefreshCookie = extractCookieValue(req, 'nueways_refresh');
+
+    if (!rawRefreshCookie) {
+      const missingHits = pruneBucket(
+        ipMissingRefreshCookieBuckets,
+        clientIp,
+        refreshWindowMs,
+        now,
+      );
+      if (missingHits.length >= maxRefreshFailuresPerIp) {
+        const retryAfterSec = computeRetryAfterSec(
+          missingHits,
+          refreshWindowMs,
+          now,
+        );
+        return sendRateLimitResponse(req, res, retryAfterSec, 'refresh-missing-cookie-ip');
+      }
+      res.on('finish', () => {
+        if (res.statusCode === 401) {
+          recordHit(ipMissingRefreshCookieBuckets, clientIp, refreshWindowMs, Date.now());
+        }
+      });
+      return next();
+    }
+
+    const tokenDigest = crypto
+      .createHash('sha256')
+      .update(rawRefreshCookie)
+      .digest('hex')
+      .slice(0, 16);
+    const tokenKey = `${clientIp}|${tokenDigest}`;
+
+    const tokenFailures = pruneBucket(
+      tokenRefreshFailureBuckets,
+      tokenKey,
+      tokenRefreshFailureWindowMs,
+      now,
+    );
+    if (tokenFailures.length >= maxRefreshFailuresPerToken) {
+      const retryAfterSec = computeRetryAfterSec(
+        tokenFailures,
+        tokenRefreshFailureWindowMs,
+        now,
+      );
+      return sendRateLimitResponse(req, res, retryAfterSec, 'refresh-token-failures');
+    }
 
     const refreshFailures = pruneBucket(
       ipRefreshFailureBuckets,
@@ -384,19 +557,21 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
         refreshFailureWindowMs,
         now,
       );
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'refresh-ip-failures');
     }
 
     const ipBursts = pruneBucket(ipRefreshBurstBuckets, clientIp, refreshWindowMs, now);
     if (ipBursts.length >= maxRefreshRequestsPerIp) {
       const retryAfterSec = computeRetryAfterSec(ipBursts, refreshWindowMs, now);
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'refresh-ip-burst');
     }
     recordHit(ipRefreshBurstBuckets, clientIp, refreshWindowMs, now);
 
     res.on('finish', () => {
       if (res.statusCode === 401) {
-        recordHit(ipRefreshFailureBuckets, clientIp, refreshFailureWindowMs, Date.now());
+        const doneAt = Date.now();
+        recordHit(tokenRefreshFailureBuckets, tokenKey, tokenRefreshFailureWindowMs, doneAt);
+        recordHit(ipRefreshFailureBuckets, clientIp, refreshFailureWindowMs, doneAt);
       }
     });
 
@@ -414,7 +589,7 @@ export const createAuthRateLimiters = (cfg: AuthRateLimiterConfig = {}) => {
     const hits = pruneBucket(userAuthMutationBuckets, key, windowMs, now);
     if (hits.length >= 30) {
       const retryAfterSec = computeRetryAfterSec(hits, windowMs, now);
-      return sendRateLimitResponse(res, retryAfterSec);
+      return sendRateLimitResponse(req, res, retryAfterSec, 'auth-mutation-user');
     }
     recordHit(userAuthMutationBuckets, key, windowMs, now);
     return next();

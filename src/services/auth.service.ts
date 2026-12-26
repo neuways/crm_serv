@@ -26,7 +26,9 @@ import {
 
 export const BCRYPT_SALT_ROUNDS = 12;
 export const ACCESS_TOKEN_EXPIRES_IN = env.ACCESS_TOKEN_EXPIRES_IN || "15m";
-export const REFRESH_TOKEN_EXPIRES_IN = env.REFRESH_TOKEN_EXPIRES_IN || "7d";
+export const REFRESH_TOKEN_EXPIRES_IN = env.REFRESH_TOKEN_EXPIRES_IN || "30d";
+export const REFRESH_SESSION_ABSOLUTE_EXPIRES_IN =
+  env.REFRESH_SESSION_ABSOLUTE_EXPIRES_IN || "90d";
 export const JWT_EXPIRES_IN = ACCESS_TOKEN_EXPIRES_IN;
 export const JWT_ISSUER = "nueways-crm-api";
 export const JWT_AUDIENCE = "nueways-crm-client";
@@ -35,6 +37,8 @@ export const REFRESH_COOKIE_NAME = "nueways_refresh";
 export const REFRESH_COOKIE_PATH = "/api/v1/auth";
 
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 
 /**
  * Parses duration strings such as '15m', '8h', or '7d' into milliseconds.
@@ -64,11 +68,15 @@ export const parseDurationToMs = (
   return value * (multipliers[unit] || 1000);
 };
 
-export const AUTH_COOKIE_MAX_AGE_MS = parseDurationToMs(
+export const REFRESH_COOKIE_MAX_AGE_MS = parseDurationToMs(
   REFRESH_TOKEN_EXPIRES_IN,
-  SEVEN_DAYS_MS,
+  THIRTY_DAYS_MS,
 );
-export const REFRESH_COOKIE_MAX_AGE_MS = AUTH_COOKIE_MAX_AGE_MS;
+export const AUTH_COOKIE_MAX_AGE_MS = REFRESH_COOKIE_MAX_AGE_MS;
+export const ABSOLUTE_SESSION_MAX_AGE_MS = Math.max(
+  REFRESH_COOKIE_MAX_AGE_MS,
+  parseDurationToMs(REFRESH_SESSION_ABSOLUTE_EXPIRES_IN, NINETY_DAYS_MS),
+);
 
 const extractHostname = (hostOrUrl?: string): string | null => {
   if (!hostOrUrl) return null;
@@ -131,13 +139,19 @@ const resolveCookieSecurity = (
   };
 };
 
-export const getAuthCookieOptions = (req?: Request): CookieOptions => {
+export const getAuthCookieOptions = (
+  req?: Request,
+  maxAgeMs?: number,
+): CookieOptions => {
   const security = resolveCookieSecurity(req);
   return {
     httpOnly: true,
     secure: security.secure,
     sameSite: security.sameSite,
-    maxAge: AUTH_COOKIE_MAX_AGE_MS,
+    maxAge:
+      maxAgeMs !== undefined
+        ? Math.max(0, maxAgeMs)
+        : AUTH_COOKIE_MAX_AGE_MS,
     path: "/",
     ...(security.domain ? { domain: security.domain } : {}),
   };
@@ -241,6 +255,10 @@ export class RealGoogleTokenVerifier implements IGoogleTokenVerifier {
 
 export class AuthService {
   private googleVerifier: IGoogleTokenVerifier = new RealGoogleTokenVerifier();
+  private inflightRefreshByTokenHash = new Map<
+    string,
+    Promise<LoginResult & { refreshTokenExpiresAt?: Date }>
+  >();
 
   /**
    * Allows automated tests to inject a mock verifier without compromising production security.
@@ -307,7 +325,7 @@ export class AuthService {
 
   /**
    * Issues a cryptographic rotating refresh token linked to a device session family.
-   * Preserves the configured absolute session lifetime across rotations.
+   * Sets the initial sliding inactivity expiration and anchors the 90-day absolute session cap.
    */
   private async issueRefreshSession(
     userId: string,
@@ -316,32 +334,44 @@ export class AuthService {
       skipPasswordChange?: boolean;
       familyId?: string;
       expiresAt?: Date;
+      sessionStartedAt?: Date;
+      absoluteExpiresAt?: Date;
       overrideTokenHash?: string;
       rawToken?: string;
     },
-  ): Promise<string | undefined> {
+  ): Promise<{ rawToken: string; expiresAt: Date } | undefined> {
     if (!isRefreshStoreAvailable()) {
       return undefined;
     }
+
+    const nowMs = Date.now();
+    const sessionStartedAt = options?.sessionStartedAt || new Date(nowMs);
+    const absoluteExpiresAt =
+      options?.absoluteExpiresAt ||
+      new Date(sessionStartedAt.getTime() + ABSOLUTE_SESSION_MAX_AGE_MS);
+    const slidingExpiresAt = new Date(
+      Math.min(nowMs + REFRESH_COOKIE_MAX_AGE_MS, absoluteExpiresAt.getTime()),
+    );
 
     const rawToken =
       options?.rawToken || crypto.randomBytes(48).toString("base64url");
     const tokenHash = options?.overrideTokenHash || hashRefreshToken(rawToken);
     const familyId = options?.familyId || crypto.randomUUID();
-    const expiresAt =
-      options?.expiresAt || new Date(Date.now() + REFRESH_COOKIE_MAX_AGE_MS);
+    const expiresAt = options?.expiresAt || slidingExpiresAt;
 
     await RefreshToken.create({
       userId,
       familyId,
       tokenHash,
       expiresAt,
+      sessionStartedAt,
+      absoluteExpiresAt,
       skipPasswordChange: Boolean(options?.skipPasswordChange),
       createdByIp: metadata?.ipAddress || null,
       userAgent: metadata?.userAgent || null,
     });
 
-    return rawToken;
+    return { rawToken, expiresAt };
   }
 
   /**
@@ -403,11 +433,16 @@ export class AuthService {
     };
 
     const token = this.generateToken(authUser);
-    const refreshToken = await this.issueRefreshSession(authUser.id, metadata);
+    const issuedRefresh = await this.issueRefreshSession(authUser.id, metadata);
 
     return {
       token,
-      ...(refreshToken ? { refreshToken } : {}),
+      ...(issuedRefresh
+        ? {
+            refreshToken: issuedRefresh.rawToken,
+            refreshTokenExpiresAt: issuedRefresh.expiresAt,
+          }
+        : {}),
       expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser,
     };
@@ -578,20 +613,74 @@ export class AuthService {
     };
 
     const token = this.generateToken(authUser);
-    const refreshToken = await this.issueRefreshSession(authUser.id, metadata);
+    const issuedRefresh = await this.issueRefreshSession(authUser.id, metadata);
 
     return {
       token,
-      ...(refreshToken ? { refreshToken } : {}),
+      ...(issuedRefresh
+        ? {
+            refreshToken: issuedRefresh.rawToken,
+            refreshTokenExpiresAt: issuedRefresh.expiresAt,
+          }
+        : {}),
       expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser,
     };
   }
 
   /**
+   * Computes bounded sliding refresh expiration:
+   *   newExpiry = min(now + REFRESH_COOKIE_MAX_AGE_MS, sessionAbsoluteCap)
+   * Preserves backward compatibility for legacy refresh tokens lacking sessionStartedAt/absoluteExpiresAt
+   * without inventing an original session start date.
+   */
+  private resolveRefreshExpiryBounds(
+    existingToken: IRefreshToken,
+    nowMs: number,
+  ): {
+    nextExpiry: Date;
+    sessionStartedAt: Date | null;
+    absoluteExpiresAt: Date;
+    isAbsoluteExpired: boolean;
+  } {
+    let sessionStartedAt: Date | null =
+      existingToken.sessionStartedAt instanceof Date
+        ? existingToken.sessionStartedAt
+        : null;
+    let absoluteCapMs: number;
+
+    if (existingToken.absoluteExpiresAt instanceof Date) {
+      absoluteCapMs = existingToken.absoluteExpiresAt.getTime();
+    } else if (sessionStartedAt) {
+      absoluteCapMs = sessionStartedAt.getTime() + ABSOLUTE_SESSION_MAX_AGE_MS;
+    } else {
+      // Safe bounded fallback for legacy 7-day tokens created prior to sessionStartedAt metadata:
+      // anchor relative to record createdAt minus the prior 7-day window so total session age stays <= 90d.
+      const anchorMs =
+        existingToken.createdAt instanceof Date
+          ? existingToken.createdAt.getTime()
+          : nowMs;
+      const legacyOffsetMs =
+        ABSOLUTE_SESSION_MAX_AGE_MS > SEVEN_DAYS_MS ? SEVEN_DAYS_MS : 0;
+      absoluteCapMs = anchorMs + (ABSOLUTE_SESSION_MAX_AGE_MS - legacyOffsetMs);
+    }
+
+    const isAbsoluteExpired = absoluteCapMs <= nowMs;
+    const nextExpiry = new Date(
+      Math.min(nowMs + REFRESH_COOKIE_MAX_AGE_MS, absoluteCapMs),
+    );
+    return {
+      nextExpiry,
+      sessionStartedAt,
+      absoluteExpiresAt: new Date(absoluteCapMs),
+      isAbsoluteExpired,
+    };
+  }
+
+  /**
    * Refreshes an active session using a rotating refresh token cookie.
-   * Implements reuse detection (revoking the entire token family if a rotated token is replayed),
-   * live DB user status/role checks, and 503 reporting on temporary DB outages.
+   * Coalesces concurrent in-flight refreshes for the same tokenHash to prevent false reuse detection
+   * without weakening post-rotation replay revocation.
    */
   async refreshSession(
     rawRefreshToken: string,
@@ -618,7 +707,24 @@ export class AuthService {
     }
 
     const tokenHash = hashRefreshToken(rawRefreshToken);
+    const inflight = this.inflightRefreshByTokenHash.get(tokenHash);
+    if (inflight) {
+      return inflight;
+    }
 
+    const work = this.executeRefreshSession(tokenHash, metadata).finally(() => {
+      if (this.inflightRefreshByTokenHash.get(tokenHash) === work) {
+        this.inflightRefreshByTokenHash.delete(tokenHash);
+      }
+    });
+    this.inflightRefreshByTokenHash.set(tokenHash, work);
+    return work;
+  }
+
+  private async executeRefreshSession(
+    tokenHash: string,
+    metadata?: SessionMetadata,
+  ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
     let existingToken: IRefreshToken | null;
     try {
       existingToken = (await RefreshToken.findOne({
@@ -654,7 +760,7 @@ export class AuthService {
           await RefreshToken.updateMany(
             { familyId: existingToken.familyId, revokedAt: null },
             {
-              $set: { revokedAt: new Date(), revokedReason: "REUSE_DETECTED" },
+              $set: { revokedAt: new Date(Date.now()), revokedReason: "REUSE_DETECTED" },
             },
           );
         } catch {
@@ -669,9 +775,21 @@ export class AuthService {
       throw err;
     }
 
-    if (existingToken.expiresAt <= new Date()) {
+    const nowMs = Date.now();
+    const now = new Date(nowMs);
+    if (existingToken.expiresAt.getTime() <= nowMs) {
       const err = new Error(
         "Session has expired. Please log in again.",
+      ) as Error & { statusCode?: number };
+      err.statusCode = 401;
+      throw err;
+    }
+
+    const { nextExpiry, sessionStartedAt, absoluteExpiresAt, isAbsoluteExpired } =
+      this.resolveRefreshExpiryBounds(existingToken, nowMs);
+    if (isAbsoluteExpired || nextExpiry.getTime() <= nowMs) {
+      const err = new Error(
+        "Maximum session lifetime exceeded. Please log in again.",
       ) as Error & { statusCode?: number };
       err.statusCode = 401;
       throw err;
@@ -698,7 +816,7 @@ export class AuthService {
     if (!user) {
       await RefreshToken.updateMany(
         { familyId: existingToken.familyId, revokedAt: null },
-        { $set: { revokedAt: new Date(), revokedReason: "USER_DEACTIVATED" } },
+        { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
       ).catch(() => undefined);
 
       const err = new Error("User account no longer exists.") as Error & {
@@ -711,7 +829,7 @@ export class AuthService {
     if (!user.isActive) {
       await RefreshToken.updateMany(
         { userId: existingToken.userId, revokedAt: null },
-        { $set: { revokedAt: new Date(), revokedReason: "USER_DEACTIVATED" } },
+        { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
       ).catch(() => undefined);
 
       const err = new Error(
@@ -735,15 +853,16 @@ export class AuthService {
     try {
       rotation = await withOptionalTransaction(async (session) => {
         if (!session) throw unavailable();
-        const now = new Date();
+        const txNowMs = Date.now();
+        const txNow = new Date(txNowMs);
         const rotatedOld = await RefreshToken.findOneAndUpdate(
-          { _id: existingToken._id, revokedAt: null, expiresAt: { $gt: now } },
+          { _id: existingToken._id, revokedAt: null, expiresAt: { $gt: txNow } },
           {
             $set: {
-              revokedAt: now,
+              revokedAt: txNow,
               revokedReason: "ROTATED",
               replacedByTokenHash: nextTokenHash,
-              lastUsedAt: now,
+              lastUsedAt: txNow,
             },
           },
           { new: true, session },
@@ -755,7 +874,7 @@ export class AuthService {
           if (current?.revokedReason === "ROTATED") {
             await RefreshToken.updateMany(
               { familyId: existingToken.familyId, revokedAt: null },
-              { $set: { revokedAt: now, revokedReason: "REUSE_DETECTED" } },
+              { $set: { revokedAt: txNow, revokedReason: "REUSE_DETECTED" } },
               { session },
             );
           }
@@ -769,7 +888,9 @@ export class AuthService {
               userId: rotatedOld.userId,
               familyId: rotatedOld.familyId,
               tokenHash: nextTokenHash,
-              expiresAt: rotatedOld.expiresAt,
+              expiresAt: nextExpiry,
+              ...(sessionStartedAt ? { sessionStartedAt } : {}),
+              absoluteExpiresAt,
               skipPasswordChange,
               createdByIp: metadata?.ipAddress || null,
               userAgent: metadata?.userAgent || null,
@@ -806,7 +927,7 @@ export class AuthService {
     return {
       token: accessToken,
       refreshToken: nextRawToken,
-      refreshTokenExpiresAt: existingToken.expiresAt,
+      refreshTokenExpiresAt: nextExpiry,
       expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser,
     };

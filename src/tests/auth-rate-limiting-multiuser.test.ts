@@ -14,6 +14,7 @@
  */
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import http from "node:http";
 import { Types } from "mongoose";
 import express from "express";
@@ -130,8 +131,11 @@ async function runTests(): Promise<void> {
   }) as any;
   RefreshToken.updateMany = (async () => ({ modifiedCount: 0 } as any)) as any;
   authService.refreshSession = (async (rawToken: string) => {
-    const rec = Array.from(refreshStore.values()).find((r) => !r.revokedAt) || null;
-    if (!rawToken || !rec) {
+    const tokenHash = rawToken
+      ? crypto.createHash("sha256").update(rawToken).digest("hex")
+      : "";
+    const rec = (tokenHash && refreshStore.get(tokenHash)) || null;
+    if (!rawToken || !rec || rec.revokedAt) {
       const err = new Error("Session has expired. Please log in again.") as Error & {
         statusCode?: number;
       };
@@ -452,10 +456,114 @@ async function runTests(): Promise<void> {
       });
       unauthStatuses.push(r.status);
     }
+    const authUserDuringFlood = await fetch(`${unauthSrv.baseUrl}/api/v1/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${tok103}`,
+        "X-Forwarded-For": "198.51.100.99",
+      },
+    });
     check(
       unauthStatuses.slice(0, 5).every((s) => s === 401) &&
-        unauthStatuses[5] === 429,
-      "5d. Unauthenticated /auth/me polling flood triggers 429 protection after threshold",
+        unauthStatuses[5] === 429 &&
+        authUserDuringFlood.status === 200,
+      "5d. Unauthenticated /auth/me polling flood triggers 429 protection after threshold without blocking authenticated users on same IP",
+    );
+
+    // -----------------------------------------------------------------------
+    // 6. Regression Issue E & F: Stale Refresh Cookies, Expired JWTs & 3-Hop Proxy
+    // -----------------------------------------------------------------------
+    const staleCookieApp = express();
+    staleCookieApp.set("trust proxy", 3);
+    staleCookieApp.use(express.json());
+    staleCookieApp.use(
+      "/api/v1/auth",
+      createAuthRouter({ maxRefreshRequestsPerIp: 500, maxRefreshFailuresPerIp: 400 }),
+    );
+    const staleCookieSrv = await startServer(staleCookieApp);
+    servers.push(staleCookieSrv.server);
+
+    // 6a. One employee replaying a stale/revoked refresh cookie 15 times on shared IP gets 429 for that cookie,
+    //     while a different employee on the EXACT SAME IP refreshes cleanly (200)
+    let staleHit429 = false;
+    for (let i = 0; i < 15; i++) {
+      const r = await fetch(`${staleCookieSrv.baseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Cookie: "nueways_refresh=stale_revoked_cookie_token_xyz",
+          "X-Forwarded-For": "198.51.100.88, 76.76.21.21, 172.68.1.1",
+        },
+        body: "{}",
+      });
+      if (r.status === 429) {
+        staleHit429 = true;
+        break;
+      }
+    }
+    const innocentRefreshSameIp = await fetch(`${staleCookieSrv.baseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: batch50[0].cookieHeader,
+        "X-Forwarded-For": "198.51.100.88, 76.76.21.21, 172.68.1.1",
+      },
+      body: "{}",
+    });
+    check(
+      staleHit429 && innocentRefreshSameIp.status === 200,
+      "6a. Stale refresh cookie lockout isolates only that token digest while other employees on same shared IP refresh cleanly",
+    );
+
+    // 6b. Missing-cookie /auth/refresh flood does not lock out employees presenting valid refresh cookies on same IP
+    const missingCookieApp = express();
+    missingCookieApp.set("trust proxy", 2);
+    missingCookieApp.use(express.json());
+    missingCookieApp.use(
+      "/api/v1/auth",
+      createAuthRouter({ maxRefreshFailuresPerIp: 4 }),
+    );
+    const missingCookieSrv = await startServer(missingCookieApp);
+    servers.push(missingCookieSrv.server);
+
+    const missingStatuses: number[] = [];
+    for (let i = 0; i < 6; i++) {
+      const r = await fetch(`${missingCookieSrv.baseUrl}/api/v1/auth/refresh`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-Forwarded-For": "198.51.100.44, 172.68.1.1" },
+        body: "{}",
+      });
+      missingStatuses.push(r.status);
+    }
+    const validCookieAfterMissingFlood = await fetch(`${missingCookieSrv.baseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Cookie: batch50[1].cookieHeader,
+        "X-Forwarded-For": "198.51.100.44, 172.68.1.1",
+      },
+      body: "{}",
+    });
+    check(
+      missingStatuses.slice(0, 4).every((s) => s === 401) &&
+        missingStatuses[4] === 429 &&
+        validCookieAfterMissingFlood.status === 200,
+      "6b. Missing-cookie /auth/refresh flood returns 429 without blocking employees with valid refresh cookies",
+    );
+
+    // 6c. 3-hop trust proxy configuration (Client -> Vercel Edge -> Cloudflare -> Render LB -> Express) resolves real office IP
+    const threeHopApp = express();
+    threeHopApp.set("trust proxy", 3);
+    threeHopApp.get("/probe", (req, res) => {
+      res.json({ ip: resolveTrustedClientIp(req) });
+    });
+    const threeHopSrv = await startServer(threeHopApp);
+    servers.push(threeHopSrv.server);
+    const threeHopRes = await fetch(`${threeHopSrv.baseUrl}/probe`, {
+      headers: { "X-Forwarded-For": "9.9.9.9, 203.0.113.70, 76.76.21.21, 172.68.1.1" },
+    }).then((r) => r.json() as Promise<{ ip: string }>);
+    check(
+      threeHopRes.ip === "203.0.113.70",
+      "6c. 3-hop trust proxy resolves real office IP behind Vercel+Cloudflare while rejecting spoofed leftmost IP",
     );
 
     // Application restart check: fresh createApp() starts with clean buckets so locked account works cleanly after server restart

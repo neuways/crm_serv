@@ -56,7 +56,8 @@ const envSchema = z.object({
       message: "JWT_SECRET is required and must be at least 32 characters long",
     }),
   ACCESS_TOKEN_EXPIRES_IN: z.string().trim().min(1).default("15m"),
-  REFRESH_TOKEN_EXPIRES_IN: z.string().trim().min(1).default("7d"),
+  REFRESH_TOKEN_EXPIRES_IN: z.string().trim().min(1).default("30d"),
+  REFRESH_SESSION_ABSOLUTE_EXPIRES_IN: z.string().trim().min(1).default("90d"),
   COOKIE_SAME_SITE: z.enum(["lax", "strict", "none"]).optional(),
   COOKIE_DOMAIN: z.string().trim().min(1).optional(),
   ACTIVE_ENQUIRY_STATUSES: z

@@ -16,6 +16,8 @@ export interface IRefreshToken extends Document {
   revokedAt?: Date | null;
   revokedReason?: RefreshTokenRevokeReason | null;
   replacedByTokenHash?: string | null;
+  sessionStartedAt?: Date | null;
+  absoluteExpiresAt?: Date | null;
   skipPasswordChange: boolean;
   createdByIp?: string | null;
   userAgent?: string | null;
@@ -66,6 +68,14 @@ const refreshTokenSchema = new Schema<IRefreshToken>(
     },
     replacedByTokenHash: {
       type: String,
+      default: null
+    },
+    sessionStartedAt: {
+      type: Date,
+      default: null
+    },
+    absoluteExpiresAt: {
+      type: Date,
       default: null
     },
     skipPasswordChange: {

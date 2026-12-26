@@ -60,9 +60,9 @@ export class AuthController {
     refreshToken?: string,
     refreshExpiresAt?: Date
   ): void {
-    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions(req));
+    const remainingMs = refreshExpiresAt ? Math.max(0, refreshExpiresAt.getTime() - Date.now()) : undefined;
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions(req, remainingMs));
     if (refreshToken) {
-      const remainingMs = refreshExpiresAt ? Math.max(0, refreshExpiresAt.getTime() - Date.now()) : undefined;
       res.cookie(REFRESH_COOKIE_NAME, refreshToken, getRefreshCookieOptions(req, remainingMs));
     }
   }
@@ -90,7 +90,7 @@ export class AuthController {
 
       const result = await this.service.login(parseResult.data, this.getSessionMetadata(req));
 
-      this.setSessionCookies(req, res, result.token, result.refreshToken);
+      this.setSessionCookies(req, res, result.token, result.refreshToken, result.refreshTokenExpiresAt);
 
       return res.status(200).json({
         success: true,
@@ -152,7 +152,7 @@ export class AuthController {
 
       const result = await this.service.loginWithGoogle(parseResult.data, this.getSessionMetadata(req));
 
-      this.setSessionCookies(req, res, result.token, result.refreshToken);
+      this.setSessionCookies(req, res, result.token, result.refreshToken, result.refreshTokenExpiresAt);
 
       return res.status(200).json({
         success: true,

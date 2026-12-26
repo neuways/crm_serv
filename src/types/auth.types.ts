@@ -37,6 +37,7 @@ export interface SessionMetadata {
 export interface LoginResult {
   token: string;
   refreshToken?: string;
+  refreshTokenExpiresAt?: Date;
   expiresIn?: string;
   user: AuthUser;
 }
