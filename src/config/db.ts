@@ -118,13 +118,39 @@ export const resilientLookup = (
 /**
  * Identifies whether an error was caused by a transient database, connection, or network failure.
  */
+const TRANSIENT_MONGO_ERROR_CODES = new Set([
+  112, // WriteConflict
+  251, // NoSuchTransaction
+  10107, // NotWritablePrimary
+  13435, // NotPrimaryNoSecondaryOk
+  13436, // NotPrimaryOrSecondary
+]);
+
 export const isDatabaseError = (err: unknown): boolean => {
   if (!err) return false;
   const msg = err instanceof Error ? err.message : String(err);
   const name = err instanceof Error ? err.name : "";
+  const errObj = err as { code?: number; errorLabels?: unknown; hasErrorLabel?: (label: string) => boolean };
+  const hasTransientLabel =
+    typeof errObj?.hasErrorLabel === "function"
+      ? errObj.hasErrorLabel("TransientTransactionError") ||
+        errObj.hasErrorLabel("UnknownTransactionCommitResult")
+      : Array.isArray(errObj?.errorLabels) &&
+        (errObj.errorLabels.includes("TransientTransactionError") ||
+          errObj.errorLabels.includes("UnknownTransactionCommitResult"));
+  const hasTransientCode =
+    typeof errObj?.code === "number" &&
+    TRANSIENT_MONGO_ERROR_CODES.has(errObj.code);
   return (
+    hasTransientLabel ||
+    hasTransientCode ||
     name.includes("Mongo") ||
     name.includes("Mongoose") ||
+    msg.includes("MongoNetworkError") ||
+    msg.includes("MongoServerSelectionError") ||
+    msg.includes("MongoTimeoutError") ||
+    msg.includes("MongoTransactionError") ||
+    msg.includes("WriteConflict") ||
     msg.includes("buffering timed out") ||
     msg.includes("ECONNREFUSED") ||
     msg.includes("ENOTFOUND") ||
@@ -132,10 +158,13 @@ export const isDatabaseError = (err: unknown): boolean => {
     msg.includes("Server selection timed out") ||
     msg.includes("topology was destroyed") ||
     msg.includes("connection closed") ||
+    msg.includes("connection lost") ||
     msg.includes("not connected") ||
     mongoose.connection.readyState !== 1
   );
 };
+
+let warnedNoTransactionSupport = false;
 
 /**
  * Checks whether the current active Mongoose connection supports replica-set or sharded multi-document transactions.
@@ -154,9 +183,15 @@ export const supportsTransactions = (): boolean => {
       return false;
     }
     const topologyType = client.topology.description?.type;
-    return (
-      topologyType === "ReplicaSetWithPrimary" || topologyType === "Sharded"
-    );
+    const supported =
+      topologyType === "ReplicaSetWithPrimary" || topologyType === "Sharded";
+    if (!supported && !warnedNoTransactionSupport) {
+      warnedNoTransactionSupport = true;
+      console.warn(
+        `[Neuways CRM] MongoDB topology "${topologyType || "unknown"}" does not support multi-document transactions. Refresh token rotation requires a replica set or sharded cluster.`,
+      );
+    }
+    return supported;
   } catch {
     return false;
   }

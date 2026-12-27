@@ -25,6 +25,7 @@ marketingManagerRouter.get('/dashboard/leads', marketingManagerController.getDas
 marketingManagerRouter.get('/property-options', marketingManagerController.getPropertyOptions);
 marketingManagerRouter.get('/hierarchy-options', marketingManagerController.getHierarchyOptions);
 marketingManagerRouter.get('/team-performance', marketingManagerController.getTeamPerformance);
+marketingManagerRouter.get('/team-performance/export', marketingManagerController.exportTeamPerformance);
 marketingManagerRouter.get('/team-performance/stage', marketingManagerController.getStageDetails);
 
 marketingManagerRouter.post('/leads', marketingManagerController.createLead);

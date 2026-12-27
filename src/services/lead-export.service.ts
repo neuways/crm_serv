@@ -9,6 +9,10 @@ import {
 import { AuthUser } from '../types/auth.types.js';
 import { sanitizeErrorMessage } from '../config/db.js';
 import {
+  UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH,
+  isUnconfirmedAutomationEnquiryDoc,
+} from './enquiry.service.js';
+import {
   DirectoryUserNode,
   loadEmployeeDirectoryMap,
   resolveCallerHierarchyScope,
@@ -136,6 +140,9 @@ const ENQUIRY_EXPORT_PROJECTION = [
   'rejection',
   'isReEnquiry',
   'previousEnquiryId',
+  'leadOrigin',
+  'automationMetadata',
+  'unassignedReason',
   'createdAt',
   'updatedAt',
 ].join(' ');
@@ -968,11 +975,13 @@ export class LeadExportService {
     });
     const byId = directoryMap || scope.byId;
 
-    // Exclude soft-deleted, archived, and duplicate-marker records while keeping all actual enquiries
+    // Exclude soft-deleted, archived, duplicate-marker, and unconfirmed legacy automation records
+    // while preserving genuinely assigned, interacted, or converted automation-origin CRM enquiries.
     const baseFilter: Record<string, any> = {
       isDeleted: { $ne: true },
       isArchived: { $ne: true },
       isDuplicate: { $ne: true },
+      $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH],
     };
 
     return { filter: baseFilter, directoryMap: byId };
@@ -1066,6 +1075,7 @@ export class LeadExportService {
         if (batch.length === 0) break;
 
         for (const doc of batch) {
+          if (isUnconfirmedAutomationEnquiryDoc(doc)) continue;
           const eid = toIdString(doc?._id ?? doc?.id);
           if (!eid || seenIds.has(eid)) continue;
           seenIds.add(eid);

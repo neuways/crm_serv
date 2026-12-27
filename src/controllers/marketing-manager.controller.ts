@@ -204,12 +204,47 @@ export class MarketingManagerController {
         period: req.query.period as string | undefined,
         startDate: req.query.startDate as string | undefined,
         endDate: req.query.endDate as string | undefined,
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+        search: req.query.search as string | undefined,
         page: req.query.page ? Number(req.query.page) : 1,
         limit: req.query.limit ? Number(req.query.limit) : 10,
       });
       return res.status(200).json({ success: true, data });
     } catch (err) {
       return handleError(res, err, 'Failed to load stage details.');
+    }
+  };
+
+  exportTeamPerformance = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const { buffer, filename, rowCount } = await marketingManagerService.exportTeamPerformanceExcel(
+        req.user!,
+        {
+          period: req.query.period as string | undefined,
+          startDate: req.query.startDate as string | undefined,
+          endDate: req.query.endDate as string | undefined,
+          managerId: req.query.managerId as string | undefined,
+          teamLeaderId: req.query.teamLeaderId as string | undefined,
+          salesAgentId: req.query.salesAgentId as string | undefined,
+          search: req.query.search as string | undefined,
+        }
+      );
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.setHeader('X-Export-Count', String(rowCount));
+      res.setHeader('X-Export-Filename', filename);
+      res.setHeader(
+        'Access-Control-Expose-Headers',
+        'Content-Disposition, X-Export-Count, X-Export-Filename'
+      );
+      return res.status(200).send(buffer);
+    } catch (err) {
+      return handleError(res, err, 'Failed to export team performance summary.');
     }
   };
 

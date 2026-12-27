@@ -14,7 +14,7 @@ import { personalReminderRouter } from "./routes/personal-reminder.routes.js";
 import { dailyWorkReportRouter } from "./routes/daily-work-report.routes.js";
 import { leadAutomationRouter } from "./modules/lead-automation/routes/lead-automation.routes.js";
 import { marketingManagerRouter } from "./routes/marketing-manager.routes.js";
-import { parseCookies } from "./middlewares/auth.middleware.js";
+import { isAllowedOrigin, parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
   const app = express();
@@ -24,11 +24,7 @@ export const createApp = (): Application => {
     env.TRUST_PROXY_HOPS ?? (env.NODE_ENV === "production" ? 2 : 1);
   app.set("trust proxy", trustProxyHops);
 
-  // 1. CORS Middleware (Supports configured origins and all localhost/127.0.0.1 ports in development)
-  const configuredOrigins = env.CLIENT_ORIGIN
-    ? env.CLIENT_ORIGIN.split(',').map((o) => o.trim()).filter(Boolean)
-    : ['http://localhost:5173'];
-
+  // 1. CORS Middleware (URL-normalized explicit origins + localhost/127.0.0.1 in development)
   app.use(
     cors({
       origin: (requestOrigin, callback) => {
@@ -37,20 +33,8 @@ export const createApp = (): Application => {
           return callback(null, true);
         }
 
-        // Allow explicitly configured origins
-        if (configuredOrigins.includes(requestOrigin)) {
-          return callback(null, true);
-        }
-
-        // In development, automatically allow any localhost / 127.0.0.1 port (e.g. 5173, 5174, 5175)
-        if (env.NODE_ENV === 'development') {
-          const isLocalhost = /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(requestOrigin);
-          if (isLocalhost) {
-            return callback(null, true);
-          }
-        }
-
-        return callback(null, false);
+        // Reject literal "null", wildcards, and untrusted origins; allow normalized configured origins
+        return callback(null, isAllowedOrigin(requestOrigin));
       },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],

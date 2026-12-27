@@ -58,6 +58,8 @@ export interface AutomationDisplaySettings {
   maxPerCategory: number;
 }
 
+export type AutomationConversionStatus = "UNCONVERTED" | "CONVERTED";
+
 export type AutomationProspectStatus =
   | "PENDING"
   | "ELIGIBLE"

@@ -117,6 +117,31 @@ const importSelectedSchema = z.object({
   prospectIds: z.array(z.string().trim().min(1)).min(1).max(50),
 });
 
+const poolExportFiltersSchema = z.object({
+  search: z.string().trim().max(200).optional(),
+  category: z.string().trim().max(120).optional(),
+  location: z.string().trim().max(120).optional(),
+  provider: z.string().trim().max(60).optional(),
+  searchEngine: z.string().trim().max(60).optional(),
+  verificationStatus: z.string().trim().max(40).optional(),
+  dateFrom: z.string().trim().max(40).optional(),
+  dateTo: z.string().trim().max(40).optional(),
+  poolDateFrom: z.string().trim().max(40).optional(),
+  poolDateTo: z.string().trim().max(40).optional(),
+});
+
+const poolExportSchema = z.object({
+  scope: z.enum(["all", "filtered", "selected"]).default("all"),
+  selectedIds: z.array(z.string().trim().min(1)).max(2000).optional(),
+  filters: poolExportFiltersSchema.optional(),
+});
+
+const poolPrintSchema = z.object({
+  scope: z.enum(["filtered", "selected"]).default("filtered"),
+  selectedIds: z.array(z.string().trim().min(1)).max(2000).optional(),
+  filters: poolExportFiltersSchema.optional(),
+});
+
 function safeError(err: unknown): string {
   return redactSecret(
     err instanceof Error ? err.message : "An unexpected automation error occurred.",
@@ -315,7 +340,7 @@ export class LeadAutomationController {
       const result = await leadImportService.importSelectedProspects(parsed.data.prospectIds);
       return res.status(200).json({
         success: true,
-        message: `Imported ${result.imported} of ${result.attempted} selected prospect(s) into Unassigned Leads.`,
+        message: `Added ${result.imported} of ${result.attempted} eligible contact(s) to the Automation Leads pool. Zero CRM enquiries created.`,
         data: result,
       });
     } catch (err) {
@@ -551,6 +576,158 @@ export class LeadAutomationController {
           summary,
         },
       });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: safeError(err) });
+    }
+  }
+
+  /**
+   * Lists eligible automation contacts from the separate AutomationProspect calling pool.
+   * Admin-only (enforced by router middleware). NEVER queries CRM Enquiry documents.
+   */
+  async listCallingPool(req: Request, res: Response) {
+    try {
+      const rawSort =
+        typeof req.query.sortMode === "string"
+          ? req.query.sortMode.trim().toUpperCase()
+          : undefined;
+      const sortMode =
+        rawSort && ["MIXED", "LATEST", "OLDEST", "CATEGORY", "LOCATION"].includes(rawSort)
+          ? (rawSort as "MIXED" | "LATEST" | "OLDEST" | "CATEGORY" | "LOCATION")
+          : undefined;
+
+      const result = await leadAutomationService.listCallingPool({
+        search: typeof req.query.search === "string" ? req.query.search : undefined,
+        category: typeof req.query.category === "string" ? req.query.category : undefined,
+        location: typeof req.query.location === "string" ? req.query.location : undefined,
+        provider: typeof req.query.provider === "string" ? req.query.provider : undefined,
+        searchEngine:
+          typeof req.query.searchEngine === "string" ? req.query.searchEngine : undefined,
+        verificationStatus:
+          typeof req.query.verificationStatus === "string"
+            ? req.query.verificationStatus
+            : undefined,
+        conversionStatus:
+          typeof req.query.conversionStatus === "string"
+            ? req.query.conversionStatus
+            : undefined,
+        dateFrom: typeof req.query.dateFrom === "string" ? req.query.dateFrom : undefined,
+        dateTo: typeof req.query.dateTo === "string" ? req.query.dateTo : undefined,
+        poolDateFrom:
+          typeof req.query.poolDateFrom === "string" ? req.query.poolDateFrom : undefined,
+        poolDateTo:
+          typeof req.query.poolDateTo === "string" ? req.query.poolDateTo : undefined,
+        sortMode,
+        mixSeed: typeof req.query.mixSeed === "string" ? req.query.mixSeed : undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 20,
+      });
+      return res.status(200).json({ success: true, data: result });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: safeError(err) });
+    }
+  }
+
+  /**
+   * Returns independent calling-pool counts (unconverted, converted, total).
+   * Admin-only. Never mixed into CRM Unassigned Leads counts.
+   */
+  async getCallingPoolCount(_req: Request, res: Response) {
+    try {
+      const counts = await leadAutomationService.getCallingPoolCount();
+      return res.status(200).json({ success: true, data: counts });
+    } catch (err) {
+      return res.status(500).json({ success: false, message: safeError(err) });
+    }
+  }
+
+  /**
+   * Admin-only Excel (.xlsx) export of eligible automation contacts for offline calling.
+   * Never creates CRM enquiries, never assigns leads, never consumes SerpApi credits.
+   */
+  async exportCallingPoolExcel(req: Request, res: Response) {
+    try {
+      const rawPayload =
+        req.method === "GET"
+          ? {
+              scope:
+                typeof req.query.scope === "string" ? req.query.scope : "filtered",
+              filters: {
+                search: typeof req.query.search === "string" ? req.query.search : undefined,
+                category:
+                  typeof req.query.category === "string" ? req.query.category : undefined,
+                location:
+                  typeof req.query.location === "string" ? req.query.location : undefined,
+                provider:
+                  typeof req.query.provider === "string" ? req.query.provider : undefined,
+                searchEngine:
+                  typeof req.query.searchEngine === "string"
+                    ? req.query.searchEngine
+                    : undefined,
+                verificationStatus:
+                  typeof req.query.verificationStatus === "string"
+                    ? req.query.verificationStatus
+                    : undefined,
+                dateFrom:
+                  typeof req.query.dateFrom === "string" ? req.query.dateFrom : undefined,
+                dateTo: typeof req.query.dateTo === "string" ? req.query.dateTo : undefined,
+                poolDateFrom:
+                  typeof req.query.poolDateFrom === "string"
+                    ? req.query.poolDateFrom
+                    : undefined,
+                poolDateTo:
+                  typeof req.query.poolDateTo === "string"
+                    ? req.query.poolDateTo
+                    : undefined,
+              },
+            }
+          : req.body || {};
+
+      const parsed = poolExportSchema.safeParse(rawPayload);
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid calling pool export request.",
+          errors: parsed.error.flatten(),
+        });
+      }
+
+      const { buffer, exportedCount, filename } =
+        await leadAutomationService.exportCallingPoolExcel(parsed.data);
+
+      res.setHeader(
+        "Content-Type",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+      );
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("X-Export-Count", String(exportedCount));
+      res.setHeader("X-Export-Filename", filename);
+      res.setHeader(
+        "Access-Control-Expose-Headers",
+        "Content-Disposition, X-Export-Count, X-Export-Filename",
+      );
+      return res.status(200).send(buffer);
+    } catch (err) {
+      return res.status(500).json({ success: false, message: safeError(err) });
+    }
+  }
+
+  /**
+   * Admin-only sanitized printable calling sheet payload (A4 print view).
+   * Excludes DNC, converted, rejected, and invalid phone contacts.
+   */
+  async getCallingPoolPrintData(req: Request, res: Response) {
+    try {
+      const parsed = poolPrintSchema.safeParse(req.body || {});
+      if (!parsed.success) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid print request payload.",
+          errors: parsed.error.flatten(),
+        });
+      }
+      const data = await leadAutomationService.getCallingPoolPrintData(parsed.data);
+      return res.status(200).json({ success: true, data });
     } catch (err) {
       return res.status(500).json({ success: false, message: safeError(err) });
     }

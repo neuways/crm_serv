@@ -49,20 +49,54 @@ export const extractRefererOrigin = (referer?: string): string | undefined => {
 };
 
 /**
- * Validates request origin against allowed origins for CSRF protection.
+ * Normalizes a configured or incoming HTTP/HTTPS origin using URL parsing.
+ * Rejects wildcard "*", literal "null", non-http(s) schemes, and malformed values.
+ */
+export const normalizeOrigin = (raw?: string): string | null => {
+  if (!raw || typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "*" || trimmed.toLowerCase() === "null") {
+    return null;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+};
+
+/**
+ * Returns normalized exact origins explicitly allowed by CLIENT_ORIGIN.
+ */
+export const getConfiguredOrigins = (): string[] => {
+  const rawList = env.CLIENT_ORIGIN
+    ? env.CLIENT_ORIGIN.split(",")
+    : ["http://localhost:5173"];
+  const normalized = new Set<string>();
+  for (const entry of rawList) {
+    const origin = normalizeOrigin(entry);
+    if (origin) normalized.add(origin);
+  }
+  return Array.from(normalized);
+};
+
+/**
+ * Validates request origin against allowed origins for CSRF and CORS protection.
  */
 export const isAllowedOrigin = (origin?: string): boolean => {
   if (!origin) return true;
-  const configuredOrigins = env.CLIENT_ORIGIN
-    ? env.CLIENT_ORIGIN.split(",")
-        .map((o) => o.trim())
-        .filter(Boolean)
-    : ["http://localhost:5173"];
+  const normalized = normalizeOrigin(origin);
+  if (!normalized) return false;
 
-  if (configuredOrigins.includes(origin)) return true;
+  const configuredOrigins = getConfiguredOrigins();
+  if (configuredOrigins.includes(normalized)) return true;
 
   if (env.NODE_ENV === "development") {
-    return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(origin);
+    return /^https?:\/\/(localhost|127\.0\.0\.1)(:\d+)?$/.test(normalized);
   }
 
   return false;

@@ -59,3 +59,20 @@ leadAutomationRouter.patch("/prospects/:id/verification", (req, res) =>
   leadAutomationController.verifyProspect(req, res),
 );
 leadAutomationRouter.get("/runs", (req, res) => leadAutomationController.listRuns(req, res));
+
+// Separate Automation Calling Pool endpoints (strictly ADMIN only — zero CRM enquiries created)
+leadAutomationRouter.get("/pool", (req, res) =>
+  leadAutomationController.listCallingPool(req, res),
+);
+leadAutomationRouter.get("/pool/count", (req, res) =>
+  leadAutomationController.getCallingPoolCount(req, res),
+);
+leadAutomationRouter.get("/pool/export", (req, res) =>
+  leadAutomationController.exportCallingPoolExcel(req, res),
+);
+leadAutomationRouter.post("/pool/export", (req, res) =>
+  leadAutomationController.exportCallingPoolExcel(req, res),
+);
+leadAutomationRouter.post("/pool/print", (req, res) =>
+  leadAutomationController.getCallingPoolPrintData(req, res),
+);

@@ -1,35 +1,38 @@
-import mongoose, { Types } from 'mongoose';
+import mongoose, { Types } from "mongoose";
+import * as xlsx from "xlsx";
 import {
   Enquiry,
   FollowUpOutcome,
   normalizeLeadSource,
-} from '../models/enquiry.model.js';
+} from "../models/enquiry.model.js";
 import {
   ActivityType,
   EnquiryActivity,
-} from '../models/enquiry-activity.model.js';
-import { FollowUpTask } from '../models/follow-up-task.model.js';
-import { User, UserRole } from '../models/user.model.js';
-import { AuthUser } from '../types/auth.types.js';
+} from "../models/enquiry-activity.model.js";
+import { FollowUpTask } from "../models/follow-up-task.model.js";
+import { User, UserRole } from "../models/user.model.js";
+import { AuthUser } from "../types/auth.types.js";
 import {
   AUTOMATION_ORIGIN_OR_CLAUSES,
+  UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH,
   enquiryService,
   isAutomationEnquiryDoc,
-} from './enquiry.service.js';
+  isUnconfirmedAutomationEnquiryDoc,
+} from "./enquiry.service.js";
 import {
   DirectoryUserNode,
   loadEmployeeDirectoryMap,
   recordAssignmentHistoryIdempotent,
   resolveAssignmentAttribution,
   resolveSupervisorChainForUser,
-} from './hierarchy-auth.service.js';
-import { notificationService } from './notification.service.js';
+} from "./hierarchy-auth.service.js";
+import { notificationService } from "./notification.service.js";
 import {
   getIstDateKey,
   getIstRangeBounds,
   isValidIstDateKey,
   IST_TIMEZONE,
-} from '../utils/istDate.js';
+} from "../utils/istDate.js";
 import {
   classifyFollowUpBucket,
   getDefaultInitialFollowUpTime,
@@ -39,56 +42,61 @@ import {
   resolveMatrixCategoryForProgress,
   shiftCalendarDateKey,
   zonedDateTimeToUtcDate,
-} from '../utils/followUpSchedule.js';
-import { propertyMappingService } from './property-mapping.service.js';
-import { PropertyMapping } from '../models/property-mapping.model.js';
-import { withOptionalTransaction } from '../config/db.js';
-import { normalizeEmail, normalizeMobile } from '../utils/normalization.js';
+} from "../utils/followUpSchedule.js";
+import { propertyMappingService } from "./property-mapping.service.js";
+import { PropertyMapping } from "../models/property-mapping.model.js";
+import { withOptionalTransaction } from "../config/db.js";
+import { normalizeEmail, normalizeMobile } from "../utils/normalization.js";
 
-export const MASKED_MOBILE = '**********';
-export const MASKED_EMAIL = '****';
+export const MASKED_MOBILE = "**********";
+export const MASKED_EMAIL = "****";
 
-export const SALES_HIERARCHY_ROLES = ['MANAGER', 'TEAM_LEADER', 'SALES'] as const;
+export const SALES_HIERARCHY_ROLES = [
+  "MANAGER",
+  "TEAM_LEADER",
+  "SALES",
+] as const;
 export type SalesHierarchyRole = (typeof SALES_HIERARCHY_ROLES)[number];
 
 export const MM_OUTCOME_COLUMNS = [
-  { key: 'NO_ANSWER', label: 'No Answer' },
-  { key: 'SWITCHED_OFF', label: 'Switched Off / Not Reachable' },
-  { key: 'CALL_BACK_REQUESTED', label: 'Call Back Requested' },
-  { key: 'CONNECTED', label: 'Connected & Discussed' },
-  { key: 'DETAILS_SHARED', label: 'Details Shared' },
-  { key: 'MEETING_SCHEDULED', label: 'Meeting Planned' },
-  { key: 'SITE_VISIT_PLANNED', label: 'Site Visit Planned' },
-  { key: 'MEETING_DONE', label: 'Meeting Done' },
-  { key: 'SITE_VISIT_COMPLETED', label: 'Site Visit Done' },
-  { key: 'NOT_INTERESTED', label: 'Not Interested' },
-  { key: 'JUNK', label: 'Junk' },
-  { key: 'DEAL_LOST', label: 'Deal Lost' },
-  { key: 'NEGOTIATION', label: 'Negotiation' },
-  { key: 'DEAL_DONE', label: 'Deal Done' },
-  { key: 'BOOKED_OUTER_SIDE', label: 'Booked in Outer Side' },
+  { key: "NO_ANSWER", label: "No Answer" },
+  { key: "SWITCHED_OFF", label: "Switched Off / Not Reachable" },
+  { key: "CALL_BACK_REQUESTED", label: "Call Back Requested" },
+  { key: "CONNECTED", label: "Connected & Discussed" },
+  { key: "DETAILS_SHARED", label: "Details Shared" },
+  { key: "MEETING_SCHEDULED", label: "Meeting Planned" },
+  { key: "SITE_VISIT_PLANNED", label: "Site Visit Planned" },
+  { key: "MEETING_DONE", label: "Meeting Done" },
+  { key: "SITE_VISIT_COMPLETED", label: "Site Visit Done" },
+  { key: "NOT_INTERESTED", label: "Not Interested" },
+  { key: "JUNK", label: "Junk" },
+  { key: "DEAL_LOST", label: "Deal Lost" },
+  { key: "NEGOTIATION", label: "Negotiation" },
+  { key: "DEAL_DONE", label: "Deal Done" },
+  { key: "BOOKED_OUTER_SIDE", label: "Booked in Outer Side" },
 ] as const;
 
-export type MmOutcomeKey = (typeof MM_OUTCOME_COLUMNS)[number]['key'];
+export type MmOutcomeKey = (typeof MM_OUTCOME_COLUMNS)[number]["key"];
 const MM_OUTCOME_SET = new Set<string>(MM_OUTCOME_COLUMNS.map((c) => c.key));
 
 export const MM_DASHBOARD_STAGE_ROWS = [
-  { key: 'NEW_NO_INTERACTION', label: 'New / No Interaction' },
+  { key: "NEW_NO_INTERACTION", label: "New / No Interaction" },
   ...MM_OUTCOME_COLUMNS,
 ] as const;
 
-export type MmDashboardStageKey = (typeof MM_DASHBOARD_STAGE_ROWS)[number]['key'];
+export type MmDashboardStageKey =
+  (typeof MM_DASHBOARD_STAGE_ROWS)[number]["key"];
 export const MM_DASHBOARD_METRICS = [
-  'NEW_LEADS',
-  'TODAYS_LEADS',
-  'PENDING_LEADS',
-  'FUTURE_LEADS',
-  'QUALIFICATION',
+  "NEW_LEADS",
+  "TODAYS_LEADS",
+  "PENDING_LEADS",
+  "FUTURE_LEADS",
+  "QUALIFICATION",
 ] as const;
 export type MmDashboardMetric = (typeof MM_DASHBOARD_METRICS)[number];
-export type MmQualCategory = 'HOT' | 'WARM' | 'COLD' | 'COMPLETED';
+export type MmQualCategory = "HOT" | "WARM" | "COLD" | "COMPLETED";
 const MM_STAGE_LABEL_MAP = new Map<string, string>(
-  MM_DASHBOARD_STAGE_ROWS.map((r) => [r.key, r.label])
+  MM_DASHBOARD_STAGE_ROWS.map((r) => [r.key, r.label]),
 );
 
 export interface MmDashboardNewLeadRow {
@@ -103,7 +111,7 @@ export interface MmDashboardNewLeadRow {
   teamLeaderName: string | null;
   managerName: string | null;
   source: string;
-  assignmentStatus: 'ASSIGNED' | 'UNASSIGNED';
+  assignmentStatus: "ASSIGNED" | "UNASSIGNED";
   canAssign: boolean;
   pool: MmLeadPool | null;
   currentStage: string;
@@ -120,7 +128,7 @@ export interface MmEmployeeBreakdownRow {
   srNo: number;
   employeeId: string;
   employeeName: string;
-  employeeRole: SalesHierarchyRole | 'UNASSIGNED';
+  employeeRole: SalesHierarchyRole | "UNASSIGNED";
   reportingManager: string | null;
   reportingTeamLeader: string | null;
   matchingCount: number;
@@ -203,7 +211,7 @@ export interface MmDashboardLeadRow {
   mobile: string;
   email: string;
   assignedEmployee: string;
-  employeeRole: SalesHierarchyRole | 'UNASSIGNED';
+  employeeRole: SalesHierarchyRole | "UNASSIGNED";
   performedByName: string | null;
   interactionOutcome: MmDashboardStageKey;
   interactionOutcomeLabel: string;
@@ -215,23 +223,24 @@ export interface MmDashboardLeadRow {
 }
 
 export const MM_SUMMARY_METRICS = [
-  'TOTAL_ASSIGNED',
-  'PENDING_FOLLOW_UPS',
-  'TODAYS_FOLLOW_UPS',
-  'FUTURE_FOLLOW_UPS',
-  'COMPLETED_FOLLOW_UPS',
+  "TOTAL_ASSIGNED",
+  "NEW_LEADS",
+  "PENDING_FOLLOW_UPS",
+  "TODAYS_FOLLOW_UPS",
+  "FUTURE_FOLLOW_UPS",
+  "COMPLETED_FOLLOW_UPS",
 ] as const;
 
 export type MmSummaryMetric = (typeof MM_SUMMARY_METRICS)[number];
 export type MmDrilldownMetric = MmSummaryMetric | MmOutcomeKey;
-export type MmLeadPool = 'MANUAL' | 'BULK_UPLOADED';
-export type MmDatePreset = 'today' | 'yesterday' | 'week' | 'month' | 'custom';
+export type MmLeadPool = "MANUAL" | "BULK_UPLOADED";
+export type MmDatePreset = "today" | "yesterday" | "week" | "month" | "custom";
 
 export class MarketingManagerHttpError extends Error {
   statusCode: number;
   constructor(statusCode: number, message: string) {
     super(message);
-    this.name = 'MarketingManagerHttpError';
+    this.name = "MarketingManagerHttpError";
     this.statusCode = statusCode;
   }
 }
@@ -242,6 +251,7 @@ export interface MmPeriodBounds {
   startDateKey: string;
   endDateKey: string;
   todayKey: string;
+  referenceNow: Date;
   rangeStart: Date;
   rangeEndExclusive: Date;
 }
@@ -257,6 +267,7 @@ export interface MmHierarchyOption {
 
 export interface MmMetricsCounts {
   totalAssignedLeads: number;
+  newLeads: number;
   pendingFollowUps: number;
   todaysFollowUps: number;
   futureFollowUps: number;
@@ -271,7 +282,7 @@ export interface MmEmployeeRow extends MmMetricsCounts {
   role: SalesHierarchyRole;
   managerId: string | null;
   teamLeaderId: string | null;
-  rowType: 'EMPLOYEE' | 'TEAM_TOTAL';
+  rowType: "EMPLOYEE" | "TEAM_TOTAL";
   depth: number;
   parentId: string | null;
   hasChildren: boolean;
@@ -321,39 +332,42 @@ export interface MmUnassignedLeadRow {
   leadSource: string;
   pool: MmLeadPool;
   createdDate: string | null;
-  assignmentStatus: 'UNASSIGNED';
+  assignmentStatus: "UNASSIGNED";
 }
 
 const EXCLUDED_ACTIVITY_TYPES = new Set<string>([
-  'ASSIGNMENT_CHANGED',
-  'WORK_REPORT_SUBMITTED',
-  'DUPLICATE_MATCH_DETECTED',
-  'DUPLICATE_ATTEMPT',
+  "ASSIGNMENT_CHANGED",
+  "WORK_REPORT_SUBMITTED",
+  "DUPLICATE_MATCH_DETECTED",
+  "DUPLICATE_ATTEMPT",
 ]);
 
 const COMPLETED_INTERACTION_TYPES = new Set<string>([
-  'CALL_ATTEMPT',
-  'REMARK_ADDED',
-  'REMARK',
-  'WORKFLOW_STAGE_CHANGED',
-  'MEETING_PLANNED',
-  'MEETING_COMPLETED',
-  'MEETING_CANCELLED',
-  'SITE_VISIT_PLANNED',
-  'SITE_VISIT_COMPLETED',
-  'SITE_VISIT_CANCELLED',
-  'DEAL_COMPLETED',
-  'LEAD_REJECTED',
-  'DEAL_LOST',
-  'DO_NOT_CONTACT_ENABLED',
-  'DO_NOT_CONTACT_REVOKED',
-  'TASK_STATUS_CHANGED',
-  'STATUS_CHANGED',
-  'STATUS_CHANGE',
+  "CALL_ATTEMPT",
+  "REMARK_ADDED",
+  "REMARK",
+  "WORKFLOW_STAGE_CHANGED",
+  "MEETING_PLANNED",
+  "MEETING_COMPLETED",
+  "MEETING_CANCELLED",
+  "SITE_VISIT_PLANNED",
+  "SITE_VISIT_COMPLETED",
+  "SITE_VISIT_CANCELLED",
+  "DEAL_COMPLETED",
+  "LEAD_REJECTED",
+  "DEAL_LOST",
+  "DO_NOT_CONTACT_ENABLED",
+  "DO_NOT_CONTACT_REVOKED",
+  "TASK_STATUS_CHANGED",
+  "STATUS_CHANGED",
+  "STATUS_CHANGE",
 ]);
 
 const IDEMPOTENCY_TTL_MS = 10 * 60 * 1000;
-const completedIdempotencyResults = new Map<string, { expiresAt: number; result: any }>();
+const completedIdempotencyResults = new Map<
+  string,
+  { expiresAt: number; result: any }
+>();
 
 const pruneIdempotencyCache = () => {
   const now = Date.now();
@@ -366,7 +380,7 @@ const pruneIdempotencyCache = () => {
 
 const toIdStr = (raw: unknown): string | null => {
   if (!raw) return null;
-  if (typeof raw === 'string') {
+  if (typeof raw === "string") {
     const trimmed = raw.trim();
     return trimmed || null;
   }
@@ -374,18 +388,25 @@ const toIdStr = (raw: unknown): string | null => {
   const obj = raw as { _id?: unknown; id?: unknown; toString?: () => string };
   if (obj._id) return toIdStr(obj._id);
   if (obj.id) return toIdStr(obj.id);
-  if (typeof obj.toString === 'function') {
+  if (typeof obj.toString === "function") {
     const str = obj.toString();
-    return str && str !== '[object Object]' ? str : null;
+    return str && str !== "[object Object]" ? str : null;
   }
   return null;
 };
 
-const formatLeadCode = (doc: { _id?: unknown; id?: unknown; enquiryId?: unknown }): string => {
-  const explicit = typeof doc.enquiryId === 'string' && doc.enquiryId.trim() ? doc.enquiryId.trim() : null;
+const formatLeadCode = (doc: {
+  _id?: unknown;
+  id?: unknown;
+  enquiryId?: unknown;
+}): string => {
+  const explicit =
+    typeof doc.enquiryId === "string" && doc.enquiryId.trim()
+      ? doc.enquiryId.trim()
+      : null;
   if (explicit) return explicit;
-  const id = toIdStr(doc._id ?? doc.id) || '';
-  return id ? `NW-${id.slice(-6).toUpperCase()}` : 'NW-UNKNOWN';
+  const id = toIdStr(doc._id ?? doc.id) || "";
+  return id ? `NW-${id.slice(-6).toUpperCase()}` : "NW-UNKNOWN";
 };
 
 export const createEmptyOutcomeCounts = (): Record<MmOutcomeKey, number> => ({
@@ -408,6 +429,7 @@ export const createEmptyOutcomeCounts = (): Record<MmOutcomeKey, number> => ({
 
 export const createEmptyMetricsCounts = (): MmMetricsCounts => ({
   totalAssignedLeads: 0,
+  newLeads: 0,
   pendingFollowUps: 0,
   todaysFollowUps: 0,
   futureFollowUps: 0,
@@ -416,11 +438,80 @@ export const createEmptyMetricsCounts = (): MmMetricsCounts => ({
 });
 
 /**
+ * Matches the CRM's canonical untouched New Leads definition while excluding
+ * unconfirmed automation contacts, closed/rejected/deal-done leads, and DNC.
+ */
+function isRawPoolContact(doc: any): boolean {
+  return (
+    isUnconfirmedAutomationEnquiryDoc(doc) ||
+    (doc?.unassignedReason === "AUTOMATION_POOL" &&
+      !doc.automationMetadata?.convertedAt)
+  );
+}
+
+export function isUntouchedNewLeadForMm(doc: any): boolean {
+  if (!doc || typeof doc !== "object") return false;
+  if (isRawPoolContact(doc)) return false;
+  if (doc.status && doc.status !== "ACTIVE") return false;
+  if (doc.isActive === false) return false;
+  if (doc.isDoNotContact === true) return false;
+  if (doc.dealDone?.isConfirmed === true) return false;
+  if (doc.rejection?.reason) return false;
+  const stageUpper = String(doc.currentStage || "FOLLOW_UP")
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, " ");
+  if (
+    stageUpper !== "FOLLOW_UP" &&
+    stageUpper !== "FOLLOW-UP" &&
+    stageUpper !== "FOLLOW UP" &&
+    stageUpper !== "01. FOLLOW-UP" &&
+    stageUpper !== "01. FOLLOW_UP" &&
+    stageUpper !== "01. FOLLOW UP"
+  ) {
+    return false;
+  }
+  if (doc.lastFollowUpOutcome || doc.lastFollowUpAt) return false;
+  if (doc.qualification?.isQualified === true) return false;
+  if (typeof doc.journeyProgress === "number" && doc.journeyProgress > 0)
+    return false;
+  if (
+    doc.meetingPlan?.meetingDate ||
+    doc.meetingPlan?.isCompleted === true ||
+    doc.meetingPlan?.status
+  ) {
+    return false;
+  }
+  if (
+    doc.siteVisitPlan?.siteVisitDate ||
+    doc.siteVisitPlan?.isCompleted === true ||
+    doc.siteVisitPlan?.status
+  ) {
+    return false;
+  }
+  if (
+    doc.negotiation?.updatedAt ||
+    doc.negotiation?.quotedPrice !== undefined ||
+    doc.negotiation?.customerOfferedPrice !== undefined ||
+    doc.negotiation?.finalNegotiatedAmount !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function sanitizeExcelCellText(value: unknown): string {
+  const str = String(value ?? "").trim();
+  if (!str) return "";
+  return /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+}
+
+/**
  * Strips phone numbers and email addresses from free-text diagnostic/validation strings
  * so Marketing Manager responses never leak confidential contact values.
  */
 export function sanitizeContactText(raw: unknown): string {
-  if (typeof raw !== 'string') return '';
+  if (typeof raw !== "string") return "";
   return raw
     .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, MASKED_EMAIL)
     .replace(/(?:\+?91[\s-]?)?[6-9]\d{4}[\s-]?\d{5}/g, MASKED_MOBILE)
@@ -437,32 +528,34 @@ export function sanitizeContactText(raw: unknown): string {
  */
 export function sanitizeBulkImportPayload(
   payload: any,
-  options?: { allowUploaderOwnPreImportPreview?: boolean }
+  options?: { allowUploaderOwnPreImportPreview?: boolean },
 ): any {
-  if (!payload || typeof payload !== 'object') return payload;
+  if (!payload || typeof payload !== "object") return payload;
   const allowOwnPreview =
     options?.allowUploaderOwnPreImportPreview === true &&
-    (payload.status === undefined || payload.status === 'PENDING_CONFIRMATION');
+    (payload.status === undefined || payload.status === "PENDING_CONFIRMATION");
   const totalRows = Number(payload.totalRows ?? 0);
   const importedCount = Number(payload.importedCount ?? payload.validRows ?? 0);
-  const duplicateCount = Number(payload.duplicateCount ?? payload.duplicateRows ?? 0);
+  const duplicateCount = Number(
+    payload.duplicateCount ?? payload.duplicateRows ?? 0,
+  );
   const invalidCount = Number(payload.invalidCount ?? payload.invalidRows ?? 0);
   const failedCount = Number(payload.failedCount ?? 0);
 
   const sanitizeOwnPreviewRows = (
-    rows: unknown
+    rows: unknown,
   ): Array<Record<string, string | number | boolean | null>> => {
     if (!allowOwnPreview || !Array.isArray(rows)) return [];
     return rows.slice(0, 5).map((row: any) => {
-      if (!row || typeof row !== 'object' || Array.isArray(row)) return {};
+      if (!row || typeof row !== "object" || Array.isArray(row)) return {};
       const cleanRow: Record<string, string | number | boolean | null> = {};
       for (const [key, value] of Object.entries(row)) {
-        if (key === '_originalRowNumber') continue;
+        if (key === "_originalRowNumber") continue;
         if (
           value === null ||
-          typeof value === 'string' ||
-          typeof value === 'number' ||
-          typeof value === 'boolean'
+          typeof value === "string" ||
+          typeof value === "number" ||
+          typeof value === "boolean"
         ) {
           cleanRow[key] = value;
         } else if (value !== undefined) {
@@ -473,7 +566,9 @@ export function sanitizeBulkImportPayload(
     });
   };
 
-  const sanitizeRowErrors = (errors: unknown): Array<{
+  const sanitizeRowErrors = (
+    errors: unknown,
+  ): Array<{
     rowNumber: number;
     category: string;
     field: string | null;
@@ -482,13 +577,16 @@ export function sanitizeBulkImportPayload(
     if (!Array.isArray(errors)) return [];
     return errors.map((e: any) => ({
       rowNumber: Number(e?.rowNumber ?? 0),
-      category: String(e?.category || 'INVALID'),
-      field: typeof e?.field === 'string' && e.field.trim() ? e.field.trim() : null,
-      reason: sanitizeContactText(e?.reason || 'Validation failed'),
+      category: String(e?.category || "INVALID"),
+      field:
+        typeof e?.field === "string" && e.field.trim() ? e.field.trim() : null,
+      reason: sanitizeContactText(e?.reason || "Validation failed"),
     }));
   };
 
-  const sanitizeSampleRows = (rows: unknown): Array<{
+  const sanitizeSampleRows = (
+    rows: unknown,
+  ): Array<{
     rowNumber: number;
     name: string;
     customerName: string;
@@ -501,19 +599,20 @@ export function sanitizeBulkImportPayload(
     if (!Array.isArray(rows)) return [];
     return rows.map((r: any, idx: number) => {
       const safeName =
-        typeof r?.name === 'string' && r.name.trim()
+        typeof r?.name === "string" && r.name.trim()
           ? r.name.trim()
-          : typeof r?.customerName === 'string' && r.customerName.trim()
+          : typeof r?.customerName === "string" && r.customerName.trim()
             ? r.customerName.trim()
-            : 'Record';
+            : "Record";
       const rawMobile =
-        typeof r?.mobile === 'string'
+        typeof r?.mobile === "string"
           ? r.mobile.trim()
-          : typeof r?.mobile === 'number'
+          : typeof r?.mobile === "number"
             ? String(r.mobile)
-            : '';
-      const rawEmail = typeof r?.email === 'string' ? r.email.trim() : '';
-      const rawProject = typeof r?.projectName === 'string' ? r.projectName.trim() : '';
+            : "";
+      const rawEmail = typeof r?.email === "string" ? r.email.trim() : "";
+      const rawProject =
+        typeof r?.projectName === "string" ? r.projectName.trim() : "";
       return {
         rowNumber: Number(r?.rowNumber ?? idx + 2),
         name: safeName,
@@ -521,9 +620,13 @@ export function sanitizeBulkImportPayload(
         mobile: allowOwnPreview ? rawMobile : MASKED_MOBILE,
         email: allowOwnPreview ? rawEmail : MASKED_EMAIL,
         ...(rawProject
-          ? { projectName: allowOwnPreview ? rawProject : sanitizeContactText(rawProject) }
+          ? {
+              projectName: allowOwnPreview
+                ? rawProject
+                : sanitizeContactText(rawProject),
+            }
           : {}),
-        status: String(r?.status || 'VALID'),
+        status: String(r?.status || "VALID"),
         ...(r?.reason ? { reason: sanitizeContactText(r.reason) } : {}),
       };
     });
@@ -547,21 +650,35 @@ export function sanitizeBulkImportPayload(
     assignedCount: 0,
     previewRows: sanitizeOwnPreviewRows(payload.previewRows),
     assignmentSummary: {
-      assignedTarget: 'Bulk Uploaded Unassigned Leads Pool',
+      assignedTarget: "Bulk Uploaded Unassigned Leads Pool",
       willAssignCount: 0,
       willBeUnassignedCount: importedCount,
     },
-    missingPropertyRows: payload.missingPropertyRows !== undefined ? Number(payload.missingPropertyRows) : undefined,
-    detectedHeaders: Array.isArray(payload.detectedHeaders) ? payload.detectedHeaders : undefined,
-    suggestedMapping: payload.suggestedMapping && typeof payload.suggestedMapping === 'object'
-      ? payload.suggestedMapping
+    missingPropertyRows:
+      payload.missingPropertyRows !== undefined
+        ? Number(payload.missingPropertyRows)
+        : undefined,
+    detectedHeaders: Array.isArray(payload.detectedHeaders)
+      ? payload.detectedHeaders
       : undefined,
-    currentBatch: payload.currentBatch !== undefined ? Number(payload.currentBatch) : undefined,
-    totalBatches: payload.totalBatches !== undefined ? Number(payload.totalBatches) : undefined,
+    suggestedMapping:
+      payload.suggestedMapping && typeof payload.suggestedMapping === "object"
+        ? payload.suggestedMapping
+        : undefined,
+    currentBatch:
+      payload.currentBatch !== undefined
+        ? Number(payload.currentBatch)
+        : undefined,
+    totalBatches:
+      payload.totalBatches !== undefined
+        ? Number(payload.totalBatches)
+        : undefined,
     startedAt: payload.startedAt || null,
     completedAt: payload.completedAt || null,
     createdAt: payload.createdAt || null,
-    errorMessage: payload.errorMessage ? sanitizeContactText(payload.errorMessage) : null,
+    errorMessage: payload.errorMessage
+      ? sanitizeContactText(payload.errorMessage)
+      : null,
     rowErrors: sanitizeRowErrors(payload.rowErrors),
     sampleValidatedRows: Array.isArray(payload.sampleValidatedRows)
       ? sanitizeSampleRows(payload.sampleValidatedRows)
@@ -577,56 +694,136 @@ export function resolveMmPeriodBounds(params: {
 }): MmPeriodBounds {
   const now = params.referenceNow ?? new Date();
   const todayKey = getIstDateKey(now);
-  const rawPreset = typeof params.period === 'string' ? params.period.trim().toLowerCase() : 'month';
+  const rawPreset =
+    typeof params.period === "string"
+      ? params.period.trim().toLowerCase()
+      : "month";
 
-  let preset: MmDatePreset = 'month';
+  let preset: MmDatePreset = "month";
   let startDateKey = todayKey;
   let endDateKey = todayKey;
 
-  if (rawPreset === 'today') {
-    preset = 'today';
+  if (rawPreset === "today") {
+    preset = "today";
     startDateKey = todayKey;
     endDateKey = todayKey;
-  } else if (rawPreset === 'yesterday') {
-    preset = 'yesterday';
+  } else if (rawPreset === "yesterday") {
+    preset = "yesterday";
     const y = shiftCalendarDateKey(todayKey, -1);
     startDateKey = y;
     endDateKey = y;
-  } else if (rawPreset === 'week' || rawPreset === 'this_week') {
-    preset = 'week';
-    const [yy, mm, dd] = todayKey.split('-').map((n) => parseInt(n, 10));
+  } else if (rawPreset === "week" || rawPreset === "this_week") {
+    preset = "week";
+    const [yy, mm, dd] = todayKey.split("-").map((n) => parseInt(n, 10));
     const utcDay = new Date(Date.UTC(yy, mm - 1, dd)).getUTCDay(); // 0=Sun..6=Sat
     const daysSinceMonday = (utcDay + 6) % 7;
     startDateKey = shiftCalendarDateKey(todayKey, -daysSinceMonday);
     endDateKey = todayKey;
-  } else if (rawPreset === 'custom') {
-    preset = 'custom';
-    const s = typeof params.startDate === 'string' ? params.startDate.trim() : '';
-    const e = typeof params.endDate === 'string' ? params.endDate.trim() : '';
+  } else if (rawPreset === "custom") {
+    preset = "custom";
+    const s =
+      typeof params.startDate === "string" ? params.startDate.trim() : "";
+    const e = typeof params.endDate === "string" ? params.endDate.trim() : "";
     if (!isValidIstDateKey(s) || !isValidIstDateKey(e)) {
-      throw new MarketingManagerHttpError(400, 'Custom date range requires valid YYYY-MM-DD startDate and endDate.');
+      throw new MarketingManagerHttpError(
+        400,
+        "Custom date range requires valid YYYY-MM-DD startDate and endDate.",
+      );
     }
     if (s > e) {
-      throw new MarketingManagerHttpError(400, 'Start date cannot be later than end date.');
+      throw new MarketingManagerHttpError(
+        400,
+        "Start date cannot be later than end date.",
+      );
     }
     startDateKey = s;
     endDateKey = e;
   } else {
-    preset = 'month';
+    preset = "month";
     startDateKey = `${todayKey.slice(0, 7)}-01`;
     endDateKey = todayKey;
   }
 
-  const { startUtc, endExclusiveUtc } = getIstRangeBounds(startDateKey, endDateKey);
+  const { startUtc, endExclusiveUtc } = getIstRangeBounds(
+    startDateKey,
+    endDateKey,
+  );
   return {
     preset,
     timeZone: IST_TIMEZONE,
     startDateKey,
     endDateKey,
     todayKey,
+    referenceNow: now,
     rangeStart: startUtc,
     rangeEndExclusive: endExclusiveUtc,
   };
+}
+
+const MM_OUTCOME_ALIAS_MAP: Record<string, MmOutcomeKey> = {
+  NO_ANSWER: "NO_ANSWER",
+  "NO ANSWER": "NO_ANSWER",
+  "NO ANSWER / BUSY": "NO_ANSWER",
+  NO_ANSWER_BUSY: "NO_ANSWER",
+  SWITCHED_OFF: "SWITCHED_OFF",
+  "SWITCHED OFF": "SWITCHED_OFF",
+  "SWITCHED OFF / NOT REACHABLE": "SWITCHED_OFF",
+  "NOT REACHABLE": "SWITCHED_OFF",
+  CALL_BACK_REQUESTED: "CALL_BACK_REQUESTED",
+  "CALL BACK REQUESTED": "CALL_BACK_REQUESTED",
+  "CALL BACK": "CALL_BACK_REQUESTED",
+  CALLBACK: "CALL_BACK_REQUESTED",
+  CONNECTED: "CONNECTED",
+  "CONNECTED & DISCUSSED": "CONNECTED",
+  "CONNECTED AND DISCUSSED": "CONNECTED",
+  DETAILS_SHARED: "DETAILS_SHARED",
+  "DETAILS SHARED": "DETAILS_SHARED",
+  "DETAIL SHARED": "DETAILS_SHARED",
+  MEETING_SCHEDULED: "MEETING_SCHEDULED",
+  MEETING_PLAN: "MEETING_SCHEDULED",
+  "MEETING PLAN": "MEETING_SCHEDULED",
+  "MEETING PLANNED": "MEETING_SCHEDULED",
+  "MEETING AGREED": "MEETING_SCHEDULED",
+  "02. MEETING PLAN": "MEETING_SCHEDULED",
+  "02. MEETING_PLAN": "MEETING_SCHEDULED",
+  SITE_VISIT_PLANNED: "SITE_VISIT_PLANNED",
+  SITE_VISIT_PLAN: "SITE_VISIT_PLANNED",
+  "SITE VISIT PLAN": "SITE_VISIT_PLANNED",
+  "SITE VISIT PLANNED": "SITE_VISIT_PLANNED",
+  "VISIT PLANNED": "SITE_VISIT_PLANNED",
+  "03. SITE VISIT PLAN": "SITE_VISIT_PLANNED",
+  "03. SITE_VISIT_PLAN": "SITE_VISIT_PLANNED",
+  MEETING_DONE: "MEETING_DONE",
+  "MEETING DONE": "MEETING_DONE",
+  "MEETING COMPLETED": "MEETING_DONE",
+  SITE_VISIT_COMPLETED: "SITE_VISIT_COMPLETED",
+  SITE_VISIT_DONE: "SITE_VISIT_COMPLETED",
+  "SITE VISIT DONE": "SITE_VISIT_COMPLETED",
+  "SITE VISIT COMPLETED": "SITE_VISIT_COMPLETED",
+  NOT_INTERESTED: "NOT_INTERESTED",
+  "NOT INTERESTED": "NOT_INTERESTED",
+  "NOT INTERESTED / LOST": "NOT_INTERESTED",
+  JUNK: "JUNK",
+  "JUNK LEAD": "JUNK",
+  DEAL_LOST: "DEAL_LOST",
+  "DEAL LOST": "DEAL_LOST",
+  NEGOTIATION: "NEGOTIATION",
+  "IN NEGOTIATION": "NEGOTIATION",
+  DEAL_DONE: "DEAL_DONE",
+  "DEAL DONE": "DEAL_DONE",
+  "04. DEAL DONE": "DEAL_DONE",
+  "04. DEAL_DONE": "DEAL_DONE",
+  BOOKED_OUTER_SIDE: "BOOKED_OUTER_SIDE",
+  "BOOKED IN OUTER SIDE": "BOOKED_OUTER_SIDE",
+  "OUTER SIDE": "BOOKED_OUTER_SIDE",
+};
+
+function normalizeMmOutcomeToken(raw: unknown): MmOutcomeKey | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.trim().toUpperCase().replace(/\s+/g, " ");
+  if (!cleaned) return null;
+  if (MM_OUTCOME_SET.has(cleaned)) return cleaned as MmOutcomeKey;
+  return MM_OUTCOME_ALIAS_MAP[cleaned] || null;
 }
 
 /**
@@ -634,38 +831,41 @@ export function resolveMmPeriodBounds(params: {
  * returning null for non-outcome or system-generated events.
  */
 export function resolveActivityCanonicalOutcome(act: any): MmOutcomeKey | null {
-  if (!act || act.isSystem === true || act.actorRole === 'SYSTEM') return null;
-  if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ''))) return null;
+  if (!act || act.isSystem === true || act.actorRole === "SYSTEM") return null;
+  if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ""))) return null;
 
-  const rawOutcome = typeof act.outcome === 'string' ? act.outcome.trim().toUpperCase() : '';
-  if (MM_OUTCOME_SET.has(rawOutcome)) {
-    return rawOutcome as MmOutcomeKey;
-  }
-
-  const metaOutcome =
-    typeof act.metadata?.outcome === 'string' ? act.metadata.outcome.trim().toUpperCase() : '';
-  if (MM_OUTCOME_SET.has(metaOutcome)) {
-    return metaOutcome as MmOutcomeKey;
+  const candidates = [
+    act.outcome,
+    act.metadata?.outcome,
+    act.metadata?.interactionOutcome,
+    act.metadata?.followUpOutcome,
+    act.metadata?.newOutcome,
+  ];
+  for (const cand of candidates) {
+    const mapped = normalizeMmOutcomeToken(cand);
+    if (mapped) return mapped;
   }
 
   switch (act.type) {
-    case 'MEETING_PLANNED':
-      return 'MEETING_SCHEDULED';
-    case 'MEETING_COMPLETED':
-      return 'MEETING_DONE';
-    case 'SITE_VISIT_PLANNED':
-      return 'SITE_VISIT_PLANNED';
-    case 'SITE_VISIT_COMPLETED':
-      return 'SITE_VISIT_COMPLETED';
-    case 'DEAL_COMPLETED':
-      return 'DEAL_DONE';
-    case 'DEAL_LOST':
-      return 'DEAL_LOST';
-    case 'LEAD_REJECTED': {
-      const ct = String(act.metadata?.closureType || '').trim().toUpperCase();
-      if (ct === 'DEAL_LOST') return 'DEAL_LOST';
-      if (ct === 'JUNK') return 'JUNK';
-      if (ct === 'BOOKED_OUTER_SIDE') return 'BOOKED_OUTER_SIDE';
+    case "MEETING_PLANNED":
+      return "MEETING_SCHEDULED";
+    case "MEETING_COMPLETED":
+      return "MEETING_DONE";
+    case "SITE_VISIT_PLANNED":
+      return "SITE_VISIT_PLANNED";
+    case "SITE_VISIT_COMPLETED":
+      return "SITE_VISIT_COMPLETED";
+    case "DEAL_COMPLETED":
+      return "DEAL_DONE";
+    case "DEAL_LOST":
+      return "DEAL_LOST";
+    case "LEAD_REJECTED": {
+      const ct = String(act.metadata?.closureType || "")
+        .trim()
+        .toUpperCase();
+      if (ct === "DEAL_LOST") return "DEAL_LOST";
+      if (ct === "JUNK") return "JUNK";
+      if (ct === "BOOKED_OUTER_SIDE") return "BOOKED_OUTER_SIDE";
       return null;
     }
     default:
@@ -674,45 +874,59 @@ export function resolveActivityCanonicalOutcome(act: any): MmOutcomeKey | null {
 }
 
 export function isEligibleManualUnassignedDoc(doc: any): boolean {
-  if (!doc || typeof doc !== 'object') return false;
-  if (doc.assignedTo !== null && doc.assignedTo !== undefined && String(doc.assignedTo) !== '') return false;
-  if (doc.status !== 'ACTIVE') return false;
+  if (!doc || typeof doc !== "object") return false;
+  if (
+    doc.assignedTo !== null &&
+    doc.assignedTo !== undefined &&
+    String(doc.assignedTo) !== ""
+  )
+    return false;
+  if (doc.status !== "ACTIVE") return false;
   if (doc.isActive === false) return false;
   if (doc.isDoNotContact === true) return false;
-  if (doc.leadOrigin !== 'MANUAL') return false;
+  if (doc.leadOrigin !== "MANUAL") return false;
   if (isAutomationEnquiryDoc(doc)) return false;
-  if (typeof doc.importId === 'string' && doc.importId.trim().length > 0) return false;
+  if (typeof doc.importId === "string" && doc.importId.trim().length > 0)
+    return false;
   return true;
 }
 
 export function isEligibleBulkUnassignedDoc(doc: any): boolean {
-  if (!doc || typeof doc !== 'object') return false;
-  if (doc.assignedTo !== null && doc.assignedTo !== undefined && String(doc.assignedTo) !== '') return false;
-  if (doc.status !== 'ACTIVE') return false;
+  if (!doc || typeof doc !== "object") return false;
+  if (
+    doc.assignedTo !== null &&
+    doc.assignedTo !== undefined &&
+    String(doc.assignedTo) !== ""
+  )
+    return false;
+  if (doc.status !== "ACTIVE") return false;
   if (doc.isActive === false) return false;
   if (doc.isDoNotContact === true) return false;
-  if (doc.leadOrigin !== 'MANUAL') return false;
+  if (doc.leadOrigin !== "MANUAL") return false;
   if (isAutomationEnquiryDoc(doc)) return false;
-  if (typeof doc.importId !== 'string' || doc.importId.trim().length === 0) return false;
+  if (typeof doc.importId !== "string" || doc.importId.trim().length === 0)
+    return false;
   return true;
 }
 
-export function buildEligiblePoolMongoFilter(pool: MmLeadPool): Record<string, any> {
+export function buildEligiblePoolMongoFilter(
+  pool: MmLeadPool,
+): Record<string, any> {
   const base: Record<string, any> = {
     assignedTo: null,
-    status: 'ACTIVE',
+    status: "ACTIVE",
     isActive: { $ne: false },
     isDoNotContact: { $ne: true },
-    leadOrigin: 'MANUAL',
+    leadOrigin: "MANUAL",
     $nor: AUTOMATION_ORIGIN_OR_CLAUSES,
   };
-  if (pool === 'BULK_UPLOADED') {
-    base.importId = { $type: 'string', $ne: '' };
+  if (pool === "BULK_UPLOADED") {
+    base.importId = { $type: "string", $ne: "" };
   } else {
     base.$or = [
       { importId: { $exists: false } },
       { importId: null },
-      { importId: '' },
+      { importId: "" },
     ];
   }
   return base;
@@ -725,17 +939,124 @@ function isInDateRange(raw: unknown, bounds: MmPeriodBounds): boolean {
   return dt >= bounds.rangeStart && dt < bounds.rangeEndExclusive;
 }
 
-function getTaskIstDateKey(task: { followUpDate?: Date | string | null }): string | null {
+function getTaskIstDateKey(task: {
+  followUpDate?: Date | string | null;
+}): string | null {
   if (!task?.followUpDate) return null;
-  const dt = task.followUpDate instanceof Date ? task.followUpDate : new Date(String(task.followUpDate));
+  const dt =
+    task.followUpDate instanceof Date
+      ? task.followUpDate
+      : new Date(String(task.followUpDate));
   if (isNaN(dt.getTime())) return null;
   return getIstDateKey(dt);
 }
 
 function assertMarketingManager(actor?: AuthUser): asserts actor is AuthUser {
-  if (!actor || actor.role !== 'MARKETING_MANAGER') {
-    throw new MarketingManagerHttpError(403, 'Access denied: Marketing Manager role required.');
+  if (!actor || actor.role !== "MARKETING_MANAGER") {
+    throw new MarketingManagerHttpError(
+      403,
+      "Access denied: Marketing Manager role required.",
+    );
   }
+}
+
+const isTaskParentIneligible = (parentLead: any): boolean => {
+  if (!parentLead) return true;
+  if (isRawPoolContact(parentLead)) return true;
+  if (
+    (parentLead.status && parentLead.status !== "ACTIVE") ||
+    parentLead.isActive === false
+  )
+    return true;
+  if (parentLead.isDoNotContact === true) return true;
+  if (
+    parentLead.dealDone?.isConfirmed === true ||
+    /^(?:04\.\s*)?DEAL[ _]DONE$/i.test(
+      String(parentLead.currentStage || "").trim(),
+    )
+  )
+    return true;
+  if (parentLead.rejection?.reason) return true;
+  return false;
+};
+
+function selectFollowUps(
+  tasks: any[],
+  leadById: Map<string, any>,
+  empIdSet: Set<string>,
+  now: Date,
+) {
+  // Group active tasks by unique eligible enquiryId and classify ONE authoritative
+  // actionable bucket per lead (priority: PENDING overdue -> TODAY remaining -> FUTURE).
+  // Guarantees: Pending/Today/Future unique leads are mutually exclusive and ALWAYS <= totalAssignedLeads.
+  const referenceNow = now;
+  const seenTaskIds = new Set<string>();
+  const bestTaskByLead = new Map<
+    string,
+    {
+      ownerId: string;
+      bucket: "PENDING" | "TODAY" | "FUTURE";
+      sortTs: number;
+      task: any;
+    }
+  >();
+  const bucketRank: Record<"PENDING" | "TODAY" | "FUTURE", number> = {
+    PENDING: 0,
+    TODAY: 1,
+    FUTURE: 2,
+  };
+
+  for (const task of tasks) {
+    const status = String(task.status || "");
+    if (
+      status !== "PENDING" &&
+      status !== "IN_PROGRESS" &&
+      status !== "RESCHEDULED"
+    )
+      continue;
+    const eid = toIdStr(task.enquiryId);
+    if (!eid) continue;
+    const parentLead = leadById.get(eid);
+    if (isTaskParentIneligible(parentLead)) continue;
+
+    const ownerId = toIdStr(parentLead.assignedTo);
+    if (!ownerId || !empIdSet.has(ownerId)) continue;
+    const taskId = toIdStr(task._id ?? task.id);
+    if (taskId) {
+      if (seenTaskIds.has(taskId)) continue;
+      seenTaskIds.add(taskId);
+    }
+
+    const bucket = classifyFollowUpBucket(
+      task.followUpDate,
+      task.followUpTime,
+      referenceNow,
+      IST_TIMEZONE,
+    );
+    if (!bucket) continue;
+
+    const scheduledUtc = zonedDateTimeToUtcDate(
+      task.followUpDate,
+      task.followUpTime,
+      IST_TIMEZONE,
+    );
+    const sortTs = scheduledUtc
+      ? scheduledUtc.getTime()
+      : task.followUpDate
+        ? new Date(task.followUpDate).getTime()
+        : Number.MAX_SAFE_INTEGER;
+
+    const prev = bestTaskByLead.get(eid);
+    if (
+      !prev ||
+      bucketRank[bucket] < bucketRank[prev.bucket] ||
+      (bucketRank[bucket] === bucketRank[prev.bucket] && sortTs < prev.sortTs)
+    ) {
+      bestTaskByLead.set(eid, { ownerId, bucket, sortTs, task });
+    }
+  }
+
+  return bestTaskByLead;
 }
 
 export class MarketingManagerService {
@@ -752,22 +1073,26 @@ export class MarketingManagerService {
     const rawSalesNodes = Array.from(dirMap.values()).filter(
       (u) =>
         u.isActive !== false &&
-        (u.role === 'MANAGER' || u.role === 'TEAM_LEADER' || u.role === 'SALES')
+        (u.role === "MANAGER" ||
+          u.role === "TEAM_LEADER" ||
+          u.role === "SALES"),
     );
 
     const nodes: MmHierarchyOption[] = rawSalesNodes
       .map((u) => {
         const chain = resolveSupervisorChainForUser(u.id, dirMap);
         const managerId =
-          u.role === 'MANAGER'
+          u.role === "MANAGER"
             ? null
-            : chain.manager && chain.manager.role === 'MANAGER' && chain.manager.isActive !== false
+            : chain.manager &&
+                chain.manager.role === "MANAGER" &&
+                chain.manager.isActive !== false
               ? chain.manager.id
               : null;
         const teamLeaderId =
-          u.role === 'SALES' &&
+          u.role === "SALES" &&
           chain.teamLeader &&
-          chain.teamLeader.role === 'TEAM_LEADER' &&
+          chain.teamLeader.role === "TEAM_LEADER" &&
           chain.teamLeader.isActive !== false
             ? chain.teamLeader.id
             : null;
@@ -799,33 +1124,34 @@ export class MarketingManagerService {
     assertMarketingManager(actor);
     const { nodes } = await this.loadSalesOrgHierarchy();
     return {
-      managers: nodes.filter((n) => n.role === 'MANAGER'),
-      teamLeaders: nodes.filter((n) => n.role === 'TEAM_LEADER'),
-      salesAgents: nodes.filter((n) => n.role === 'SALES'),
+      managers: nodes.filter((n) => n.role === "MANAGER"),
+      teamLeaders: nodes.filter((n) => n.role === "TEAM_LEADER"),
+      salesAgents: nodes.filter((n) => n.role === "SALES"),
     };
   }
 
   private filterScopedEmployees(
     nodes: MmHierarchyOption[],
-    filters: { managerId?: string; teamLeaderId?: string; salesAgentId?: string; search?: string }
+    filters: {
+      managerId?: string;
+      teamLeaderId?: string;
+      salesAgentId?: string;
+      search?: string;
+    },
   ): MmHierarchyOption[] {
     let scoped = nodes;
 
-    if (filters.managerId && filters.managerId !== 'ALL') {
+    if (filters.managerId && filters.managerId !== "ALL") {
       const mId = filters.managerId.trim();
-      scoped = scoped.filter(
-        (n) => n.id === mId || n.managerId === mId
-      );
+      scoped = scoped.filter((n) => n.id === mId || n.managerId === mId);
     }
 
-    if (filters.teamLeaderId && filters.teamLeaderId !== 'ALL') {
+    if (filters.teamLeaderId && filters.teamLeaderId !== "ALL") {
       const tlId = filters.teamLeaderId.trim();
-      scoped = scoped.filter(
-        (n) => n.id === tlId || n.teamLeaderId === tlId
-      );
+      scoped = scoped.filter((n) => n.id === tlId || n.teamLeaderId === tlId);
     }
 
-    if (filters.salesAgentId && filters.salesAgentId !== 'ALL') {
+    if (filters.salesAgentId && filters.salesAgentId !== "ALL") {
       const saId = filters.salesAgentId.trim();
       scoped = scoped.filter((n) => n.id === saId);
     }
@@ -847,6 +1173,7 @@ export class MarketingManagerService {
     bounds: MmPeriodBounds;
   }): Promise<{
     assignedLeadsByEmp: Map<string, any[]>;
+    newLeadsByEmp: Map<string, any[]>;
     pendingTasksByEmp: Map<string, any[]>;
     todaysTasksByEmp: Map<string, any[]>;
     futureTasksByEmp: Map<string, any[]>;
@@ -855,6 +1182,7 @@ export class MarketingManagerService {
     countsByEmp: Map<string, MmMetricsCounts>;
   }> {
     const assignedLeadsByEmp = new Map<string, any[]>();
+    const newLeadsByEmp = new Map<string, any[]>();
     const pendingTasksByEmp = new Map<string, any[]>();
     const todaysTasksByEmp = new Map<string, any[]>();
     const futureTasksByEmp = new Map<string, any[]>();
@@ -864,6 +1192,7 @@ export class MarketingManagerService {
 
     for (const empId of params.employeeIds) {
       assignedLeadsByEmp.set(empId, []);
+      newLeadsByEmp.set(empId, []);
       pendingTasksByEmp.set(empId, []);
       todaysTasksByEmp.set(empId, []);
       futureTasksByEmp.set(empId, []);
@@ -882,6 +1211,7 @@ export class MarketingManagerService {
     if (objIds.length === 0) {
       return {
         assignedLeadsByEmp,
+        newLeadsByEmp,
         pendingTasksByEmp,
         todaysTasksByEmp,
         futureTasksByEmp,
@@ -891,71 +1221,138 @@ export class MarketingManagerService {
       };
     }
 
-    const findLean = async (model: any, filter: Record<string, any>, select?: string) => {
+    const findLean = async (
+      model: any,
+      filter: Record<string, any>,
+      select?: string,
+    ) => {
       let q: any = model.find(filter);
-      if (select && typeof q?.select === 'function') q = q.select(select);
-      if (typeof q?.lean === 'function') q = q.lean();
+      if (select && typeof q?.select === "function") q = q.select(select);
+      if (typeof q?.lean === "function") q = q.lean();
       return (await q) || [];
     };
 
-    const [leads, tasks, activities] = await Promise.all([
+    const isNativeEnq =
+      Boolean((Enquiry as any).db?.readyState === 1) &&
+      (Enquiry as any).find === (mongoose.Model as any).find;
+
+    const leadFilter: Record<string, any> = isNativeEnq
+      ? {
+          assignedTo: { $in: objIds },
+          $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH],
+        }
+      : { assignedTo: { $in: objIds } };
+
+    const [leads, activities] = await Promise.all([
       findLean(
         Enquiry,
-        { assignedTo: { $in: objIds } },
-        '_id enquiryId name assignedTo assignedAt currentStage status nextFollowUpDate nextFollowUpTime lastFollowUpOutcome dealDone rejection createdAt updatedAt'
-      ),
-      findLean(
-        FollowUpTask,
-        {
-          assignedTo: { $in: objIds },
-          status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
-        },
-        '_id enquiryId assignedTo status followUpDate followUpTime purpose'
+        leadFilter,
+        "_id enquiryId name assignedTo assignedAt currentStage status isActive isDoNotContact nextFollowUpDate nextFollowUpTime lastFollowUpOutcome lastFollowUpAt journeyProgress qualification meetingPlan siteVisitPlan negotiation dealDone rejection leadOrigin automationMetadata source unassignedReason createdAt updatedAt",
       ),
       findLean(
         EnquiryActivity,
         {
-          performedBy: { $in: objIds },
+          $or: [
+            { performedBy: { $in: objIds } },
+            { createdById: { $in: objIds } },
+          ],
           isSystem: { $ne: true },
-          actorRole: { $ne: 'SYSTEM' },
+          actorRole: { $ne: "SYSTEM" },
           createdAt: {
             $gte: params.bounds.rangeStart,
             $lt: params.bounds.rangeEndExclusive,
           },
         },
-        '_id enquiryId performedBy actorRole isSystem type outcome metadata createdAt'
+        "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
       ),
     ]);
 
+    const leadById = new Map<string, any>();
+    const excludedAutoLeadIds = new Set<string>();
+    const seenAssignedLeadIds = new Set<string>();
+    const eligibleActiveLeadObjIds: Types.ObjectId[] = [];
     for (const lead of leads) {
+      const lid = toIdStr(lead._id ?? lead.id);
+      if (isRawPoolContact(lead)) {
+        if (lid) excludedAutoLeadIds.add(lid);
+        continue;
+      }
+      if (lid) {
+        leadById.set(lid, lead);
+        if (seenAssignedLeadIds.has(lid)) continue;
+        seenAssignedLeadIds.add(lid);
+      }
       const ownerId = toIdStr(lead.assignedTo);
       if (!ownerId || !empIdSet.has(ownerId)) continue;
       assignedLeadsByEmp.get(ownerId)!.push(lead);
       countsByEmp.get(ownerId)!.totalAssignedLeads += 1;
-    }
 
-    const seenTaskIds = new Set<string>();
-    for (const task of tasks) {
-      const ownerId = toIdStr(task.assignedTo);
-      if (!ownerId || !empIdSet.has(ownerId)) continue;
-      const status = String(task.status || '');
-      if (status !== 'PENDING' && status !== 'IN_PROGRESS' && status !== 'RESCHEDULED') continue;
-      const taskId = toIdStr(task._id ?? task.id);
-      if (taskId) {
-        if (seenTaskIds.has(taskId)) continue;
-        seenTaskIds.add(taskId);
+      if (
+        isUntouchedNewLeadForMm(lead) &&
+        isInDateRange(lead.createdAt, params.bounds)
+      ) {
+        newLeadsByEmp.get(ownerId)!.push(lead);
+        countsByEmp.get(ownerId)!.newLeads += 1;
       }
 
-      pendingTasksByEmp.get(ownerId)!.push(task);
-      countsByEmp.get(ownerId)!.pendingFollowUps += 1;
+      if (!isTaskParentIneligible(lead) && lid && Types.ObjectId.isValid(lid)) {
+        eligibleActiveLeadObjIds.push(new Types.ObjectId(lid));
+      }
+    }
 
-      const istKey = getTaskIstDateKey(task);
-      if (istKey && istKey === params.bounds.todayKey) {
-        todaysTasksByEmp.get(ownerId)!.push(task);
-        countsByEmp.get(ownerId)!.todaysFollowUps += 1;
-      } else if (istKey && istKey > params.bounds.todayKey) {
-        futureTasksByEmp.get(ownerId)!.push(task);
-        countsByEmp.get(ownerId)!.futureFollowUps += 1;
+    // Load active follow-up tasks strictly by currently owned eligible leads so
+    // stale task.assignedTo after reassignment NEVER diverges between matrix and drill-down.
+    const tasks =
+      eligibleActiveLeadObjIds.length > 0
+        ? await findLean(
+            FollowUpTask,
+            {
+              enquiryId: { $in: eligibleActiveLeadObjIds },
+              status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+            },
+            "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+          )
+        : [];
+
+    // Check historical performers' leads outside current ownership in one batch.
+    const missing = new Set<string>();
+    for (const act of activities) {
+      const id = toIdStr(act.enquiryId);
+      if (
+        id &&
+        Types.ObjectId.isValid(id) &&
+        !leadById.has(id) &&
+        !excludedAutoLeadIds.has(id)
+      )
+        missing.add(id);
+    }
+    if (missing.size) {
+      const extras = await findLean(
+        Enquiry,
+        { _id: { $in: Array.from(missing, (id) => new Types.ObjectId(id)) } },
+        "_id assignedTo leadOrigin automationMetadata source unassignedReason",
+      );
+      for (const lead of extras) {
+        const id = toIdStr(lead._id);
+        if (id && isRawPoolContact(lead)) excludedAutoLeadIds.add(id);
+      }
+    }
+    const bestTaskByLead = selectFollowUps(
+      tasks,
+      leadById,
+      empIdSet,
+      params.bounds.referenceNow,
+    );
+    for (const entry of bestTaskByLead.values()) {
+      if (entry.bucket === "PENDING") {
+        pendingTasksByEmp.get(entry.ownerId)!.push(entry.task);
+        countsByEmp.get(entry.ownerId)!.pendingFollowUps += 1;
+      } else if (entry.bucket === "TODAY") {
+        todaysTasksByEmp.get(entry.ownerId)!.push(entry.task);
+        countsByEmp.get(entry.ownerId)!.todaysFollowUps += 1;
+      } else {
+        futureTasksByEmp.get(entry.ownerId)!.push(entry.task);
+        countsByEmp.get(entry.ownerId)!.futureFollowUps += 1;
       }
     }
 
@@ -965,13 +1362,14 @@ export class MarketingManagerService {
     const seenTaskOutcomeKeys = new Set<string>();
 
     for (const act of activities) {
-      const actorId = toIdStr(act.performedBy);
+      const actorId = toIdStr(act.performedBy ?? act.createdById);
       if (!actorId || !empIdSet.has(actorId)) continue;
-      if (act.isSystem === true || act.actorRole === 'SYSTEM') continue;
-      const actType = String(act.type || '');
+      if (act.isSystem === true || act.actorRole === "SYSTEM") continue;
+      const actType = String(act.type || "");
       if (EXCLUDED_ACTIVITY_TYPES.has(actType)) continue;
       if (!isInDateRange(act.createdAt, params.bounds)) continue;
-      if (!act.enquiryId) continue;
+      const actEnqId = toIdStr(act.enquiryId);
+      if (!actEnqId || excludedAutoLeadIds.has(actEnqId)) continue;
 
       const actId = toIdStr(act._id ?? act.id);
       if (actId) {
@@ -981,7 +1379,8 @@ export class MarketingManagerService {
 
       const metaTaskId = toIdStr(act.metadata?.taskId);
       const outcome = resolveActivityCanonicalOutcome(act);
-      const isInteraction = COMPLETED_INTERACTION_TYPES.has(actType) || Boolean(outcome);
+      const isInteraction =
+        COMPLETED_INTERACTION_TYPES.has(actType) || Boolean(outcome);
 
       if (isInteraction) {
         const compKey = metaTaskId ? `${actorId}::${metaTaskId}` : null;
@@ -993,7 +1392,9 @@ export class MarketingManagerService {
       }
 
       if (outcome) {
-        const outKey = metaTaskId ? `${actorId}::${outcome}::${metaTaskId}` : null;
+        const outKey = metaTaskId
+          ? `${actorId}::${outcome}::${metaTaskId}`
+          : null;
         if (!outKey || !seenTaskOutcomeKeys.has(outKey)) {
           if (outKey) seenTaskOutcomeKeys.add(outKey);
           outcomeActivitiesByEmp.get(actorId)!.get(outcome)!.push(act);
@@ -1004,6 +1405,7 @@ export class MarketingManagerService {
 
     return {
       assignedLeadsByEmp,
+      newLeadsByEmp,
       pendingTasksByEmp,
       todaysTasksByEmp,
       futureTasksByEmp,
@@ -1017,10 +1419,10 @@ export class MarketingManagerService {
     manualUnassignedLeads: number;
     bulkUploadedUnassignedLeads: number;
   }> {
-    const manualFilter = buildEligiblePoolMongoFilter('MANUAL');
-    const bulkFilter = buildEligiblePoolMongoFilter('BULK_UPLOADED');
+    const manualFilter = buildEligiblePoolMongoFilter("MANUAL");
+    const bulkFilter = buildEligiblePoolMongoFilter("BULK_UPLOADED");
 
-    if (typeof Enquiry.countDocuments === 'function') {
+    if (typeof Enquiry.countDocuments === "function") {
       const [manualCount, bulkCount] = await Promise.all([
         Enquiry.countDocuments(manualFilter),
         Enquiry.countDocuments(bulkFilter),
@@ -1031,7 +1433,10 @@ export class MarketingManagerService {
       };
     }
 
-    const allUnassigned = await Enquiry.find({ assignedTo: null, status: 'ACTIVE' }).lean();
+    const allUnassigned = await Enquiry.find({
+      assignedTo: null,
+      status: "ACTIVE",
+    }).lean();
     let manual = 0;
     let bulk = 0;
     for (const doc of allUnassigned || []) {
@@ -1054,15 +1459,18 @@ export class MarketingManagerService {
     assertMarketingManager(actor);
     try {
       let q: any = PropertyMapping.find({ isActive: { $ne: false } });
-      if (typeof q?.select === 'function') q = q.select('_id propertyName');
-      if (typeof q?.sort === 'function') q = q.sort({ propertyName: 1 });
-      if (typeof q?.lean === 'function') q = q.lean();
+      if (typeof q?.select === "function") q = q.select("_id propertyName");
+      if (typeof q?.sort === "function") q = q.sort({ propertyName: 1 });
+      if (typeof q?.lean === "function") q = q.lean();
       const docs = (await q) || [];
       return {
         properties: docs
-          .filter((d: any) => typeof d?.propertyName === 'string' && d.propertyName.trim())
+          .filter(
+            (d: any) =>
+              typeof d?.propertyName === "string" && d.propertyName.trim(),
+          )
           .map((d: any) => ({
-            id: toIdStr(d._id ?? d.id) || '',
+            id: toIdStr(d._id ?? d.id) || "",
             propertyName: d.propertyName.trim(),
           })),
       };
@@ -1076,302 +1484,36 @@ export class MarketingManagerService {
    * Untouched new leads ALWAYS map to NEW_NO_INTERACTION (never NO_ANSWER).
    */
   private resolveLeadStageKey(lead: any): MmDashboardStageKey {
-    if (!lead || typeof lead !== 'object') return 'NEW_NO_INTERACTION';
-    if (lead.dealDone?.isConfirmed) return 'DEAL_DONE';
-    const rawOut = typeof lead.lastFollowUpOutcome === 'string'
-      ? lead.lastFollowUpOutcome.trim().toUpperCase()
-      : '';
+    if (!lead || typeof lead !== "object") return "NEW_NO_INTERACTION";
+    if (lead.dealDone?.isConfirmed) return "DEAL_DONE";
+    const rawOut =
+      typeof lead.lastFollowUpOutcome === "string"
+        ? lead.lastFollowUpOutcome.trim().toUpperCase()
+        : "";
     if (MM_OUTCOME_SET.has(rawOut)) return rawOut as MmOutcomeKey;
-    if (lead.status === 'CLOSED') {
-      const ct = String(lead.rejection?.closureType || '').trim().toUpperCase();
-      if (ct === 'DEAL_LOST') return 'DEAL_LOST';
-      if (ct === 'JUNK') return 'JUNK';
-      if (ct === 'BOOKED_OUTER_SIDE') return 'BOOKED_OUTER_SIDE';
-      if (String(lead.rejection?.reason || '').toLowerCase().includes('not interested')) {
-        return 'NOT_INTERESTED';
+    if (lead.status === "CLOSED") {
+      const ct = String(lead.rejection?.closureType || "")
+        .trim()
+        .toUpperCase();
+      if (ct === "DEAL_LOST") return "DEAL_LOST";
+      if (ct === "JUNK") return "JUNK";
+      if (ct === "BOOKED_OUTER_SIDE") return "BOOKED_OUTER_SIDE";
+      if (
+        String(lead.rejection?.reason || "")
+          .toLowerCase()
+          .includes("not interested")
+      ) {
+        return "NOT_INTERESTED";
       }
     }
-    if (lead.siteVisitPlan?.isCompleted) return 'SITE_VISIT_COMPLETED';
-    if (lead.meetingPlan?.isCompleted) return 'MEETING_DONE';
-    if (lead.currentStage === 'SITE_VISIT_PLAN') return 'SITE_VISIT_PLANNED';
-    if (lead.currentStage === 'MEETING_PLAN') return 'MEETING_SCHEDULED';
-    if (lead.currentStage === 'DEAL_DONE') return 'DEAL_DONE';
-    return 'NEW_NO_INTERACTION';
+    if (lead.siteVisitPlan?.isCompleted) return "SITE_VISIT_COMPLETED";
+    if (lead.meetingPlan?.isCompleted) return "MEETING_DONE";
+    if (lead.currentStage === "SITE_VISIT_PLAN") return "SITE_VISIT_PLANNED";
+    if (lead.currentStage === "MEETING_PLAN") return "MEETING_SCHEDULED";
+    if (lead.currentStage === "DEAL_DONE") return "DEAL_DONE";
+    return "NEW_NO_INTERACTION";
   }
 
-  private isTerminalLead(lead: any): boolean {
-    if (!lead || typeof lead !== 'object') return false;
-    return lead.status === 'CLOSED' || Boolean(lead.dealDone?.isConfirmed);
-  }
-
-  /**
-   * Single shared database-backed loader & stage classifier used by BOTH
-   * GET /dashboard/overview and GET /dashboard/leads so clicked count === drill-down total.
-   */
-  private async loadAndClassifyDashboardMatrix(params: {
-    actor: AuthUser;
-    period?: string;
-    dateFrom?: string;
-    dateTo?: string;
-    managerId?: string;
-    teamLeaderId?: string;
-    assignedTo?: string;
-    referenceNow?: Date;
-  }): Promise<{
-    bounds: MmPeriodBounds;
-    buckets: Record<
-      Exclude<MmDashboardMetric, 'QUALIFICATION'>,
-      Map<
-        MmDashboardStageKey,
-        Array<{
-          enquiryId: string;
-          leadDoc?: any;
-          outcome: MmDashboardStageKey;
-          followUpDateTime: string | null;
-        }>
-      >
-    >;
-  }> {
-    const now = params.referenceNow ?? new Date();
-    const bounds = resolveMmPeriodBounds({
-      period: params.period,
-      startDate: params.dateFrom,
-      endDate: params.dateTo,
-      referenceNow: now,
-    });
-    const todayIstKey = getIstDateKey(now);
-    const todayBounds = getIstRangeBounds(todayIstKey, todayIstKey);
-
-    const { nodes } = await this.loadSalesOrgHierarchy();
-    const scoped = this.filterScopedEmployees(nodes, {
-      managerId: params.managerId,
-      teamLeaderId: params.teamLeaderId,
-      salesAgentId: params.assignedTo,
-    });
-    const empIds = scoped.map((n) => n.id);
-    const empIdSet = new Set(empIds);
-    const objIds = empIds
-      .filter((id) => Types.ObjectId.isValid(id))
-      .map((id) => new Types.ObjectId(id));
-
-    const makeStageMap = () => {
-      const m = new Map<
-        MmDashboardStageKey,
-        Array<{
-          enquiryId: string;
-          leadDoc?: any;
-          outcome: MmDashboardStageKey;
-          followUpDateTime: string | null;
-        }>
-      >();
-      for (const r of MM_DASHBOARD_STAGE_ROWS) m.set(r.key, []);
-      return m;
-    };
-
-    const buckets = {
-      NEW_LEADS: makeStageMap(),
-      TODAYS_LEADS: makeStageMap(),
-      PENDING_LEADS: makeStageMap(),
-      FUTURE_LEADS: makeStageMap(),
-    };
-
-    if (objIds.length === 0) {
-      return { bounds, buckets };
-    }
-
-    const findLean = async (model: any, filter: Record<string, any>, select?: string) => {
-      let q: any = model.find(filter);
-      if (select && typeof q?.select === 'function') q = q.select(select);
-      if (typeof q?.lean === 'function') q = q.lean();
-      return (await q) || [];
-    };
-
-    const leadSelect =
-      '_id enquiryId name assignedTo assignedAt currentStage status lastFollowUpOutcome dealDone rejection meetingPlan siteVisitPlan nextFollowUpDate nextFollowUpTime createdAt updatedAt';
-
-    const [scopedLeads, todayConfirmedDeals, activeTasks, todayActivities] = await Promise.all([
-      findLean(Enquiry, { assignedTo: { $in: objIds } }, leadSelect),
-      findLean(
-        Enquiry,
-        {
-          assignedTo: { $in: objIds },
-          'dealDone.isConfirmed': true,
-          'dealDone.confirmedAt': {
-            $gte: todayBounds.startUtc,
-            $lt: todayBounds.endExclusiveUtc,
-          },
-        },
-        leadSelect
-      ),
-      findLean(
-        FollowUpTask,
-        {
-          assignedTo: { $in: objIds },
-          status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
-        },
-        '_id enquiryId assignedTo status followUpDate followUpTime purpose'
-      ),
-      findLean(
-        EnquiryActivity,
-        {
-          performedBy: { $in: objIds },
-          isSystem: { $ne: true },
-          actorRole: { $ne: 'SYSTEM' },
-          createdAt: {
-            $gte: todayBounds.startUtc,
-            $lt: todayBounds.endExclusiveUtc,
-          },
-        },
-        '_id enquiryId performedBy actorRole isSystem type outcome metadata createdAt'
-      ),
-    ]);
-
-    const leadById = new Map<string, any>();
-    for (const l of scopedLeads || []) {
-      const lid = toIdStr(l._id ?? l.id);
-      if (lid) leadById.set(lid, l);
-    }
-
-    // 1. NEW_LEADS: unique leads owned by scoped employees created inside selected IST reporting period
-    const seenNewLeadIds = new Set<string>();
-    for (const l of scopedLeads || []) {
-      const ownerId = toIdStr(l.assignedTo);
-      if (!ownerId || !empIdSet.has(ownerId)) continue;
-      if (!isInDateRange(l.createdAt, bounds)) continue;
-      const lid = toIdStr(l._id ?? l.id);
-      if (!lid || seenNewLeadIds.has(lid)) continue;
-      seenNewLeadIds.add(lid);
-      const stage = this.resolveLeadStageKey(l);
-      buckets.NEW_LEADS.get(stage)!.push({
-        enquiryId: lid,
-        leadDoc: l,
-        outcome: stage,
-        followUpDateTime: l.nextFollowUpDate
-          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ''}`
-          : null,
-      });
-    }
-
-    // 2. TODAYS_LEADS: genuine interactions & confirmed deals recorded TODAY in Asia/Kolkata
-    const seenTodayActIds = new Set<string>();
-    const seenTodayTaskKeys = new Set<string>();
-    const dealDoneEnquiryIdsToday = new Set<string>();
-
-    for (const act of todayActivities || []) {
-      const actorId = toIdStr(act.performedBy);
-      if (!actorId || !empIdSet.has(actorId)) continue;
-      if (act.isSystem === true || act.actorRole === 'SYSTEM') continue;
-      if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ''))) continue;
-      const dt = act.createdAt ? new Date(act.createdAt) : null;
-      if (!dt || isNaN(dt.getTime()) || dt < todayBounds.startUtc || dt >= todayBounds.endExclusiveUtc) continue;
-      const eid = toIdStr(act.enquiryId);
-      if (!eid) continue;
-      const outcome = resolveActivityCanonicalOutcome(act);
-      if (!outcome) continue;
-
-      const aid = toIdStr(act._id ?? act.id);
-      if (aid) {
-        if (seenTodayActIds.has(aid)) continue;
-        seenTodayActIds.add(aid);
-      }
-      const metaTaskId = toIdStr(act.metadata?.taskId);
-      const taskKey = metaTaskId ? `${actorId}::${outcome}::${metaTaskId}` : null;
-      if (taskKey) {
-        if (seenTodayTaskKeys.has(taskKey)) continue;
-        seenTodayTaskKeys.add(taskKey);
-      }
-      if (outcome === 'DEAL_DONE') dealDoneEnquiryIdsToday.add(eid);
-
-      buckets.TODAYS_LEADS.get(outcome)!.push({
-        enquiryId: eid,
-        leadDoc: leadById.get(eid),
-        outcome,
-        followUpDateTime: dt.toISOString(),
-      });
-    }
-
-    // Include confirmed deals recorded today IST without duplicating existing DEAL_DONE activity
-    for (const d of todayConfirmedDeals || []) {
-      const eid = toIdStr(d._id ?? d.id);
-      const ownerId = toIdStr(d.assignedTo);
-      if (!eid || !ownerId || !empIdSet.has(ownerId)) continue;
-      if (!d.dealDone?.isConfirmed) continue;
-      const cAt = d.dealDone.confirmedAt ? new Date(d.dealDone.confirmedAt) : null;
-      if (!cAt || isNaN(cAt.getTime()) || cAt < todayBounds.startUtc || cAt >= todayBounds.endExclusiveUtc) continue;
-      if (dealDoneEnquiryIdsToday.has(eid)) continue;
-      dealDoneEnquiryIdsToday.add(eid);
-      buckets.TODAYS_LEADS.get('DEAL_DONE')!.push({
-        enquiryId: eid,
-        leadDoc: d,
-        outcome: 'DEAL_DONE',
-        followUpDateTime: cAt.toISOString(),
-      });
-    }
-
-    // 3 & 4. PENDING_LEADS & FUTURE_LEADS via canonical classifyFollowUpBucket (IST)
-    // Exclude tasks belonging to terminal closed / deal-done leads so we never fabricate active follow-ups.
-    const seenTaskIds = new Set<string>();
-    const missingTaskLeadIds = new Set<string>();
-    const validActiveTasks: any[] = [];
-    for (const t of activeTasks || []) {
-      const ownerId = toIdStr(t.assignedTo);
-      if (!ownerId || !empIdSet.has(ownerId)) continue;
-      const status = String(t.status || '');
-      if (status !== 'PENDING' && status !== 'IN_PROGRESS' && status !== 'RESCHEDULED') continue;
-      const tid = toIdStr(t._id ?? t.id);
-      if (tid) {
-        if (seenTaskIds.has(tid)) continue;
-        seenTaskIds.add(tid);
-      }
-      const eid = toIdStr(t.enquiryId);
-      if (!eid) continue;
-      if (!leadById.has(eid) && Types.ObjectId.isValid(eid)) {
-        missingTaskLeadIds.add(eid);
-      }
-      validActiveTasks.push(t);
-    }
-
-    if (missingTaskLeadIds.size > 0) {
-      const extras = await findLean(
-        Enquiry,
-        { _id: { $in: Array.from(missingTaskLeadIds).map((id) => new Types.ObjectId(id)) } },
-        leadSelect
-      );
-      for (const e of extras || []) {
-        const lid = toIdStr(e._id ?? e.id);
-        if (lid) leadById.set(lid, e);
-      }
-    }
-
-    for (const t of validActiveTasks) {
-      const eid = toIdStr(t.enquiryId);
-      if (!eid) continue;
-      const parentLead = leadById.get(eid);
-      if (parentLead && this.isTerminalLead(parentLead)) continue;
-
-      const bucket = classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, IST_TIMEZONE);
-      if (bucket !== 'PENDING' && bucket !== 'FUTURE') continue;
-
-      const stage = this.resolveLeadStageKey(parentLead);
-      const fuLabel = t.followUpDate
-        ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ''}`
-        : null;
-      const target = bucket === 'PENDING' ? buckets.PENDING_LEADS : buckets.FUTURE_LEADS;
-      target.get(stage)!.push({
-        enquiryId: eid,
-        leadDoc: parentLead,
-        outcome: stage,
-        followUpDateTime: fuLabel,
-      });
-    }
-
-    return { bounds, buckets };
-  }
-
-  /**
-   * GET /api/v1/marketing-manager/dashboard/overview
-   * Returns 16 stage rows + totals across New Leads, Today's Leads, Pending Leads, and Future Leads.
-   */
   async getDashboardOverviewMatrix(
     actor: AuthUser,
     query: {
@@ -1384,25 +1526,39 @@ export class MarketingManagerService {
       teamLeaderId?: string;
       assignedTo?: string;
       salesAgentId?: string;
-    }
+    },
   ): Promise<MmDashboardOverviewResponse> {
     assertMarketingManager(actor);
-    const { bounds, buckets } = await this.loadAndClassifyDashboardMatrix({
-      actor,
-      period: query.period,
-      dateFrom: query.dateFrom || query.startDate,
-      dateTo: query.dateTo || query.endDate,
-      managerId: query.managerId,
-      teamLeaderId: query.teamLeaderId,
-      assignedTo: query.assignedTo || query.salesAgentId,
-    });
+    const { bounds, newLeadItems, todayItems, pendingItems, futureItems } =
+      await this.loadDashboardUnifiedItems({
+        actor,
+        period: query.period,
+        dateFrom: query.dateFrom || query.startDate,
+        dateTo: query.dateTo || query.endDate,
+        managerId: query.managerId,
+        teamLeaderId: query.teamLeaderId,
+        assignedTo: query.assignedTo || query.salesAgentId,
+      });
 
-    const totals = { newLeads: 0, todaysLeads: 0, pendingLeads: 0, futureLeads: 0 };
+    const totals = {
+      newLeads: 0,
+      todaysLeads: 0,
+      pendingLeads: 0,
+      futureLeads: 0,
+    };
     const rows: MmDashboardMatrixRow[] = MM_DASHBOARD_STAGE_ROWS.map((r) => {
-      const newLeads = buckets.NEW_LEADS.get(r.key)!.length;
-      const todaysLeads = buckets.TODAYS_LEADS.get(r.key)!.length;
-      const pendingLeads = buckets.PENDING_LEADS.get(r.key)!.length;
-      const futureLeads = buckets.FUTURE_LEADS.get(r.key)!.length;
+      const newLeads = newLeadItems.filter(
+        (item) => item.outcome === r.key,
+      ).length;
+      const todaysLeads = todayItems.filter(
+        (item) => item.outcome === r.key,
+      ).length;
+      const pendingLeads = pendingItems.filter(
+        (item) => item.outcome === r.key,
+      ).length;
+      const futureLeads = futureItems.filter(
+        (item) => item.outcome === r.key,
+      ).length;
       totals.newLeads += newLeads;
       totals.todaysLeads += todaysLeads;
       totals.pendingLeads += pendingLeads;
@@ -1426,10 +1582,14 @@ export class MarketingManagerService {
         todayKey: bounds.todayKey,
       },
       semantics: {
-        newLeads: 'Unique leads created within the selected IST period, grouped by current outcome.',
-        todaysLeads: "Genuine interactions & confirmed deals recorded today (IST) — independent of historical date range.",
-        pendingLeads: 'Active overdue follow-up tasks per CRM IST scheduling rules (excluding terminal leads).',
-        futureLeads: 'Active upcoming follow-up tasks scheduled after today (IST) (excluding terminal leads).',
+        newLeads:
+          "Untouched CRM leads created in the selected IST period, including eligible unassigned leads when unfiltered.",
+        todaysLeads:
+          "Genuine interactions & confirmed deals recorded today (IST) — independent of historical date range.",
+        pendingLeads:
+          "Unique leads with overdue follow-ups per CRM IST scheduling rules (excluding terminal leads).",
+        futureLeads:
+          "Unique leads with upcoming follow-ups scheduled after today (IST) (excluding terminal leads).",
       },
       rows,
       totals,
@@ -1444,22 +1604,30 @@ export class MarketingManagerService {
     category: MmQualCategory;
     percentage: number;
   } | null {
-    if (!lead || typeof lead !== 'object') return null;
-    if (lead.dealDone?.isConfirmed || lead.currentStage === 'DEAL_DONE' || lead.lastFollowUpOutcome === 'DEAL_DONE') {
-      return { category: 'COMPLETED', percentage: 100 };
+    if (!lead || typeof lead !== "object") return null;
+    if (
+      lead.dealDone?.isConfirmed ||
+      lead.currentStage === "DEAL_DONE" ||
+      lead.lastFollowUpOutcome === "DEAL_DONE"
+    ) {
+      return { category: "COMPLETED", percentage: 100 };
     }
-    if (lead.status === 'CLOSED') return null;
+    if (lead.status === "CLOSED") return null;
 
     let pct: number | null = null;
     try {
       const snap = resolveLeadJourneySnapshot(lead);
-      if (snap && typeof snap.journeyProgress === 'number') {
+      if (snap && typeof snap.journeyProgress === "number") {
         pct = snap.journeyProgress;
       }
     } catch {
       // Fallback to explicit fields below
     }
-    if (pct === null && typeof lead.journeyProgress === 'number' && Number.isFinite(lead.journeyProgress)) {
+    if (
+      pct === null &&
+      typeof lead.journeyProgress === "number" &&
+      Number.isFinite(lead.journeyProgress)
+    ) {
       pct = lead.journeyProgress;
     }
     if (pct === null && lead.lastFollowUpOutcome) {
@@ -1476,16 +1644,16 @@ export class MarketingManagerService {
 
   private formatWorkflowStageLabel(stage: string): string {
     switch (stage) {
-      case 'DEAL_DONE':
-        return 'Deal Done';
-      case 'SITE_VISIT_PLAN':
-        return 'Site Visit Planned';
-      case 'MEETING_PLAN':
-        return 'Meeting Planned';
-      case 'FOLLOW_UP':
-        return 'Follow-up';
+      case "DEAL_DONE":
+        return "Deal Done";
+      case "SITE_VISIT_PLAN":
+        return "Site Visit Planned";
+      case "MEETING_PLAN":
+        return "Meeting Planned";
+      case "FOLLOW_UP":
+        return "Follow-up";
       default:
-        return stage || 'Follow-up';
+        return stage || "Follow-up";
     }
   }
 
@@ -1563,9 +1731,9 @@ export class MarketingManagerService {
 
     const { nodes, nodeById } = await this.loadSalesOrgHierarchy();
     const hasHierarchyFilter = Boolean(
-      (params.managerId && params.managerId !== 'ALL') ||
-      (params.teamLeaderId && params.teamLeaderId !== 'ALL') ||
-      (params.assignedTo && params.assignedTo !== 'ALL')
+      (params.managerId && params.managerId !== "ALL") ||
+      (params.teamLeaderId && params.teamLeaderId !== "ALL") ||
+      (params.assignedTo && params.assignedTo !== "ALL"),
     );
     const scoped = this.filterScopedEmployees(nodes, {
       managerId: params.managerId,
@@ -1578,88 +1746,94 @@ export class MarketingManagerService {
       .filter((id) => Types.ObjectId.isValid(id))
       .map((id) => new Types.ObjectId(id));
 
-    const findLean = async (model: any, filter: Record<string, any>, select?: string) => {
+    const findLean = async (
+      model: any,
+      filter: Record<string, any>,
+      select?: string,
+    ) => {
       let q: any = model.find(filter);
-      if (select && typeof q?.select === 'function') q = q.select(select);
-      if (typeof q?.lean === 'function') q = q.lean();
+      if (select && typeof q?.select === "function") q = q.select(select);
+      if (typeof q?.lean === "function") q = q.lean();
       return (await q) || [];
     };
 
     const leadSelect =
-      '_id enquiryId name assignedTo assignedAt currentStage status source importId leadOrigin isActive isDoNotContact automationMetadata unassignedReason lastFollowUpOutcome journeyProgress journeyMilestones dealDone rejection meetingPlan siteVisitPlan nextFollowUpDate nextFollowUpTime createdAt updatedAt';
+      "_id enquiryId name assignedTo assignedAt currentStage status source importId leadOrigin isActive isDoNotContact automationMetadata unassignedReason lastFollowUpOutcome lastFollowUpAt qualification journeyProgress journeyMilestones dealDone rejection meetingPlan siteVisitPlan nextFollowUpDate nextFollowUpTime createdAt updatedAt";
 
     const assignedFilter: Record<string, any> = hasHierarchyFilter
-      ? { assignedTo: { $in: objIds }, $nor: AUTOMATION_ORIGIN_OR_CLAUSES }
+      ? {
+          assignedTo: { $in: objIds },
+          $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH],
+        }
       : {
           $or: [
             { assignedTo: { $in: objIds } },
-            buildEligiblePoolMongoFilter('MANUAL'),
-            buildEligiblePoolMongoFilter('BULK_UPLOADED'),
+            buildEligiblePoolMongoFilter("MANUAL"),
+            buildEligiblePoolMongoFilter("BULK_UPLOADED"),
           ],
-          $nor: AUTOMATION_ORIGIN_OR_CLAUSES,
+          $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH],
         };
 
-    const [scopedLeads, todayConfirmedDeals, activeTasks, todayActivities] = await Promise.all([
-      objIds.length === 0 && hasHierarchyFilter
-        ? Promise.resolve([])
-        : findLean(Enquiry, assignedFilter, leadSelect),
-      objIds.length === 0
-        ? Promise.resolve([])
-        : findLean(
-            Enquiry,
-            {
-              assignedTo: { $in: objIds },
-              'dealDone.isConfirmed': true,
-              'dealDone.confirmedAt': {
-                $gte: todayBounds.startUtc,
-                $lt: todayBounds.endExclusiveUtc,
+    const [scopedLeads, todayConfirmedDeals, todayActivities] =
+      await Promise.all([
+        objIds.length === 0 && hasHierarchyFilter
+          ? Promise.resolve([])
+          : findLean(Enquiry, assignedFilter, leadSelect),
+        objIds.length === 0
+          ? Promise.resolve([])
+          : findLean(
+              Enquiry,
+              {
+                assignedTo: { $in: objIds },
+                "dealDone.isConfirmed": true,
+                "dealDone.confirmedAt": {
+                  $gte: todayBounds.startUtc,
+                  $lt: todayBounds.endExclusiveUtc,
+                },
               },
-            },
-            leadSelect
-          ),
-      objIds.length === 0
-        ? Promise.resolve([])
-        : findLean(
-            FollowUpTask,
-            {
-              assignedTo: { $in: objIds },
-              status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
-            },
-            '_id enquiryId assignedTo status followUpDate followUpTime purpose'
-          ),
-      objIds.length === 0
-        ? Promise.resolve([])
-        : findLean(
-            EnquiryActivity,
-            {
-              performedBy: { $in: objIds },
-              isSystem: { $ne: true },
-              actorRole: { $ne: 'SYSTEM' },
-              createdAt: {
-                $gte: todayBounds.startUtc,
-                $lt: todayBounds.endExclusiveUtc,
+              leadSelect,
+            ),
+        objIds.length === 0
+          ? Promise.resolve([])
+          : findLean(
+              EnquiryActivity,
+              {
+                $or: [
+                  { performedBy: { $in: objIds } },
+                  { createdById: { $in: objIds } },
+                ],
+                isSystem: { $ne: true },
+                actorRole: { $ne: "SYSTEM" },
+                createdAt: {
+                  $gte: todayBounds.startUtc,
+                  $lt: todayBounds.endExclusiveUtc,
+                },
               },
-            },
-            '_id enquiryId performedBy actorRole isSystem type outcome metadata createdAt'
-          ),
-    ]);
+              "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
+            ),
+      ]);
 
     const leadById = new Map<string, any>();
     for (const l of scopedLeads || []) {
       const lid = toIdStr(l._id ?? l.id);
-      if (lid && !isAutomationEnquiryDoc(l)) leadById.set(lid, l);
+      if (lid && !isRawPoolContact(l)) leadById.set(lid, l);
     }
 
     // 1. NEW LEADS (unique non-automation leads inside selected IST range)
     const newLeadItems: any[] = [];
     const seenNewIds = new Set<string>();
     for (const l of leadById.values()) {
-      if (!isInDateRange(l.createdAt, bounds)) continue;
+      if (!isInDateRange(l.createdAt, bounds) || !isUntouchedNewLeadForMm(l))
+        continue;
       const ownerId = toIdStr(l.assignedTo);
       if (ownerId && !empIdSet.has(ownerId)) continue;
       if (!ownerId) {
         if (hasHierarchyFilter) continue;
-        if (!isEligibleManualUnassignedDoc(l) && !isEligibleBulkUnassignedDoc(l)) continue;
+        if (
+          !isEligibleManualUnassignedDoc(l) &&
+          !isEligibleBulkUnassignedDoc(l)
+        )
+          continue;
       }
       const lid = toIdStr(l._id ?? l.id)!;
       if (seenNewIds.has(lid)) continue;
@@ -1671,7 +1845,7 @@ export class MarketingManagerService {
         performedById: null,
         outcome: this.resolveLeadStageKey(l),
         followUpDateTime: l.nextFollowUpDate
-          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ''}`
+          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
           : null,
       });
     }
@@ -1683,12 +1857,18 @@ export class MarketingManagerService {
     const dealDoneTodayIds = new Set<string>();
 
     for (const act of todayActivities || []) {
-      const actorId = toIdStr(act.performedBy);
+      const actorId = toIdStr(act.performedBy ?? act.createdById);
       if (!actorId || !empIdSet.has(actorId)) continue;
-      if (act.isSystem === true || act.actorRole === 'SYSTEM') continue;
-      if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ''))) continue;
+      if (act.isSystem === true || act.actorRole === "SYSTEM") continue;
+      if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ""))) continue;
       const dt = act.createdAt ? new Date(act.createdAt) : null;
-      if (!dt || isNaN(dt.getTime()) || dt < todayBounds.startUtc || dt >= todayBounds.endExclusiveUtc) continue;
+      if (
+        !dt ||
+        isNaN(dt.getTime()) ||
+        dt < todayBounds.startUtc ||
+        dt >= todayBounds.endExclusiveUtc
+      )
+        continue;
       const eid = toIdStr(act.enquiryId);
       if (!eid) continue;
       const outcome = resolveActivityCanonicalOutcome(act);
@@ -1700,12 +1880,14 @@ export class MarketingManagerService {
         seenTodayActIds.add(aid);
       }
       const metaTaskId = toIdStr(act.metadata?.taskId);
-      const taskKey = metaTaskId ? `${actorId}::${outcome}::${metaTaskId}` : null;
+      const taskKey = metaTaskId
+        ? `${actorId}::${outcome}::${metaTaskId}`
+        : null;
       if (taskKey) {
         if (seenTodayTaskKeys.has(taskKey)) continue;
         seenTodayTaskKeys.add(taskKey);
       }
-      if (outcome === 'DEAL_DONE') dealDoneTodayIds.add(eid);
+      if (outcome === "DEAL_DONE") dealDoneTodayIds.add(eid);
 
       const parent = leadById.get(eid);
       todayItems.push({
@@ -1719,13 +1901,21 @@ export class MarketingManagerService {
     }
 
     for (const d of todayConfirmedDeals || []) {
-      if (isAutomationEnquiryDoc(d)) continue;
+      if (isRawPoolContact(d)) continue;
       const eid = toIdStr(d._id ?? d.id);
       const ownerId = toIdStr(d.assignedTo);
       if (!eid || !ownerId || !empIdSet.has(ownerId)) continue;
       if (!d.dealDone?.isConfirmed) continue;
-      const cAt = d.dealDone.confirmedAt ? new Date(d.dealDone.confirmedAt) : null;
-      if (!cAt || isNaN(cAt.getTime()) || cAt < todayBounds.startUtc || cAt >= todayBounds.endExclusiveUtc) continue;
+      const cAt = d.dealDone.confirmedAt
+        ? new Date(d.dealDone.confirmedAt)
+        : null;
+      if (
+        !cAt ||
+        isNaN(cAt.getTime()) ||
+        cAt < todayBounds.startUtc ||
+        cAt >= todayBounds.endExclusiveUtc
+      )
+        continue;
       if (dealDoneTodayIds.has(eid)) continue;
       dealDoneTodayIds.add(eid);
       if (!leadById.has(eid)) leadById.set(eid, d);
@@ -1734,7 +1924,7 @@ export class MarketingManagerService {
         leadDoc: d,
         ownerId,
         performedById: ownerId,
-        outcome: 'DEAL_DONE',
+        outcome: "DEAL_DONE",
         followUpDateTime: cAt.toISOString(),
       });
     }
@@ -1742,25 +1932,25 @@ export class MarketingManagerService {
     // 3 & 4. PENDING & FUTURE LEADS via canonical classifyFollowUpBucket (IST)
     const pendingItems: any[] = [];
     const futureItems: any[] = [];
-    const seenTaskIds = new Set<string>();
+    const ids = Array.from(leadById.keys())
+      .filter(
+        (id) =>
+          Types.ObjectId.isValid(id) &&
+          !isTaskParentIneligible(leadById.get(id)) &&
+          empIdSet.has(toIdStr(leadById.get(id).assignedTo) || ""),
+      )
+      .map((id) => new Types.ObjectId(id));
+    const tasks = ids.length
+      ? await findLean(
+          FollowUpTask,
+          {
+            enquiryId: { $in: ids },
+            status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+          },
+          "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+        )
+      : [];
     const missingIds = new Set<string>();
-    const validTasks: any[] = [];
-
-    for (const t of activeTasks || []) {
-      const ownerId = toIdStr(t.assignedTo);
-      if (!ownerId || !empIdSet.has(ownerId)) continue;
-      const status = String(t.status || '');
-      if (status !== 'PENDING' && status !== 'IN_PROGRESS' && status !== 'RESCHEDULED') continue;
-      const tid = toIdStr(t._id ?? t.id);
-      if (tid) {
-        if (seenTaskIds.has(tid)) continue;
-        seenTaskIds.add(tid);
-      }
-      const eid = toIdStr(t.enquiryId);
-      if (!eid) continue;
-      if (!leadById.has(eid) && Types.ObjectId.isValid(eid)) missingIds.add(eid);
-      validTasks.push(t);
-    }
 
     // Also include missing enquiries referenced by todayItems
     for (const it of todayItems) {
@@ -1772,36 +1962,37 @@ export class MarketingManagerService {
     if (missingIds.size > 0) {
       const extras = await findLean(
         Enquiry,
-        { _id: { $in: Array.from(missingIds).map((id) => new Types.ObjectId(id)) } },
-        leadSelect
+        {
+          _id: {
+            $in: Array.from(missingIds).map((id) => new Types.ObjectId(id)),
+          },
+        },
+        leadSelect,
       );
       for (const e of extras || []) {
         const lid = toIdStr(e._id ?? e.id);
-        if (lid && !isAutomationEnquiryDoc(e)) leadById.set(lid, e);
+        if (lid && !isRawPoolContact(e)) leadById.set(lid, e);
       }
     }
 
-    for (const t of validTasks) {
-      const eid = toIdStr(t.enquiryId);
-      if (!eid) continue;
+    for (const [
+      eid,
+      { task: t, bucket, ownerId: currentOwnerId },
+    ] of selectFollowUps(tasks, leadById, empIdSet, now)) {
+      if (bucket === "TODAY") continue;
       const parent = leadById.get(eid);
-      if (parent && this.isTerminalLead(parent)) continue;
-      const bucket = classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, IST_TIMEZONE);
-      if (bucket !== 'PENDING' && bucket !== 'FUTURE') continue;
-      const ownerId = toIdStr(t.assignedTo);
       const fuLabel = t.followUpDate
-        ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ''}`
+        ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ""}`
         : null;
       const row = {
         enquiryId: eid,
-        leadDoc: parent || null,
-        ownerId: ownerId || null,
+        leadDoc: parent,
+        ownerId: currentOwnerId,
         performedById: null,
         outcome: this.resolveLeadStageKey(parent),
         followUpDateTime: fuLabel,
       };
-      if (bucket === 'PENDING') pendingItems.push(row);
-      else futureItems.push(row);
+      (bucket === "PENDING" ? pendingItems : futureItems).push(row);
     }
 
     // 5. QUALIFICATION MATRIX ITEMS (scoped non-automation assigned leads using canonical helpers)
@@ -1820,7 +2011,7 @@ export class MarketingManagerService {
         qualCategory: qual.category,
         qualPct: qual.percentage,
         followUpDateTime: l.nextFollowUpDate
-          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ''}`
+          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
           : null,
       });
     }
@@ -1832,7 +2023,9 @@ export class MarketingManagerService {
       hasHierarchyFilter,
       newLeadItems,
       pendingItems,
-      todayItems,
+      todayItems: todayItems
+        .filter((item) => leadById.has(item.enquiryId))
+        .map((item) => ({ ...item, leadDoc: leadById.get(item.enquiryId) })),
       futureItems,
       qualificationItems,
     };
@@ -1854,7 +2047,7 @@ export class MarketingManagerService {
       teamLeaderId?: string;
       assignedTo?: string;
       salesAgentId?: string;
-    }
+    },
   ): Promise<MmDashboardSectionsResponse> {
     assertMarketingManager(actor);
     const data = await this.loadDashboardUnifiedItems({
@@ -1901,16 +2094,16 @@ export class MarketingManagerService {
     let totalCompletedDeals = 0;
 
     for (const q of data.qualificationItems) {
-      if (q.qualCategory === 'HOT') {
+      if (q.qualCategory === "HOT") {
         totalHot += 1;
         matrix.HOT[q.qualPct] = (matrix.HOT[q.qualPct] || 0) + 1;
-      } else if (q.qualCategory === 'WARM') {
+      } else if (q.qualCategory === "WARM") {
         totalWarm += 1;
         matrix.WARM[q.qualPct] = (matrix.WARM[q.qualPct] || 0) + 1;
-      } else if (q.qualCategory === 'COLD') {
+      } else if (q.qualCategory === "COLD") {
         totalCold += 1;
         matrix.COLD[q.qualPct] = (matrix.COLD[q.qualPct] || 0) + 1;
-      } else if (q.qualCategory === 'COMPLETED') {
+      } else if (q.qualCategory === "COMPLETED") {
         totalCompletedDeals += 1;
         matrix.COMPLETED[100] = (matrix.COMPLETED[100] || 0) + 1;
       }
@@ -1962,7 +2155,7 @@ export class MarketingManagerService {
       status?: string;
       page?: number;
       limit?: number;
-    }
+    },
   ): Promise<{
     total: number;
     page: number;
@@ -1982,33 +2175,47 @@ export class MarketingManagerService {
     });
 
     let items = [...data.newLeadItems].sort((a, b) => {
-      const tA = a.leadDoc?.createdAt ? new Date(a.leadDoc.createdAt).getTime() : 0;
-      const tB = b.leadDoc?.createdAt ? new Date(b.leadDoc.createdAt).getTime() : 0;
+      const tA = a.leadDoc?.createdAt
+        ? new Date(a.leadDoc.createdAt).getTime()
+        : 0;
+      const tB = b.leadDoc?.createdAt
+        ? new Date(b.leadDoc.createdAt).getTime()
+        : 0;
       if (tA !== tB) return tB - tA;
       return String(b.enquiryId).localeCompare(String(a.enquiryId));
     });
 
-    if (query.outcome && query.outcome !== 'ALL') {
+    if (query.outcome && query.outcome !== "ALL") {
       const outUpper = query.outcome.trim().toUpperCase();
       items = items.filter((it) => it.outcome === outUpper);
     }
-    if (query.status && query.status !== 'ALL') {
+    if (query.status && query.status !== "ALL") {
       const stUpper = query.status.trim().toUpperCase();
-      items = items.filter((it) => String(it.leadDoc?.status || 'ACTIVE').toUpperCase() === stUpper);
+      items = items.filter(
+        (it) =>
+          String(it.leadDoc?.status || "ACTIVE").toUpperCase() === stUpper,
+      );
     }
     if (query.search && query.search.trim()) {
       const q = query.search.trim().toLowerCase();
       items = items.filter(
         (it) =>
-          String(it.leadDoc?.name || '').toLowerCase().includes(q) ||
-          formatLeadCode(it.leadDoc || { _id: it.enquiryId }).toLowerCase().includes(q)
+          String(it.leadDoc?.name || "")
+            .toLowerCase()
+            .includes(q) ||
+          formatLeadCode(it.leadDoc || { _id: it.enquiryId })
+            .toLowerCase()
+            .includes(q),
       );
     }
 
     const allowedLimits = new Set([10, 25, 50]);
     const parsedLimit = Number(query.limit || 10);
     const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
-    const page = Math.max(1, Number.parseInt(String(query.page || '1'), 10) || 1);
+    const page = Math.max(
+      1,
+      Number.parseInt(String(query.page || "1"), 10) || 1,
+    );
     const total = items.length;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(page, totalPages);
@@ -2018,38 +2225,58 @@ export class MarketingManagerService {
     const rows: MmDashboardNewLeadRow[] = slice.map((it, idx) => {
       const d = it.leadDoc || {};
       const node = it.ownerId ? data.nodeById.get(it.ownerId) : null;
-      const tlNode = node?.teamLeaderId ? data.nodeById.get(node.teamLeaderId) : null;
-      const mgrNode = node?.managerId ? data.nodeById.get(node.managerId) : null;
-      const isBulk = typeof d.importId === 'string' && d.importId.trim().length > 0;
+      const tlNode = node?.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
+      const mgrNode = node?.managerId
+        ? data.nodeById.get(node.managerId)
+        : null;
+      const isBulk =
+        typeof d.importId === "string" && d.importId.trim().length > 0;
       const isUnassigned = !it.ownerId;
       const canAssign =
-        isUnassigned && (isEligibleManualUnassignedDoc(d) || isEligibleBulkUnassignedDoc(d));
-      const lastOut = typeof d.lastFollowUpOutcome === 'string' && d.lastFollowUpOutcome.trim()
-        ? d.lastFollowUpOutcome.trim().toUpperCase()
-        : null;
+        isUnassigned &&
+        (isEligibleManualUnassignedDoc(d) || isEligibleBulkUnassignedDoc(d));
+      const lastOut =
+        typeof d.lastFollowUpOutcome === "string" &&
+        d.lastFollowUpOutcome.trim()
+          ? d.lastFollowUpOutcome.trim().toUpperCase()
+          : null;
 
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
         leadId: formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }),
-        customerName: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : 'Customer',
+        customerName:
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : "Customer",
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
         assignedToName: node?.name || null,
         assignedToRole: node?.role || null,
         teamLeaderName: tlNode?.name || null,
         managerName: mgrNode?.name || null,
-        source: typeof d.source === 'string' && d.source.trim() ? d.source.trim() : 'Direct',
-        assignmentStatus: isUnassigned ? 'UNASSIGNED' : 'ASSIGNED',
+        source:
+          typeof d.source === "string" && d.source.trim()
+            ? d.source.trim()
+            : "Direct",
+        assignmentStatus: isUnassigned ? "UNASSIGNED" : "ASSIGNED",
         canAssign,
-        pool: isUnassigned ? (isBulk ? 'BULK_UPLOADED' : 'MANUAL') : null,
-        currentStage: String(d.currentStage || 'FOLLOW_UP'),
-        currentStageLabel: this.formatWorkflowStageLabel(String(d.currentStage || 'FOLLOW_UP')),
-        status: String(d.status || 'ACTIVE'),
+        pool: isUnassigned ? (isBulk ? "BULK_UPLOADED" : "MANUAL") : null,
+        currentStage: String(d.currentStage || "FOLLOW_UP"),
+        currentStageLabel: this.formatWorkflowStageLabel(
+          String(d.currentStage || "FOLLOW_UP"),
+        ),
+        status: String(d.status || "ACTIVE"),
         lastFollowUpOutcome: lastOut,
-        lastFollowUpOutcomeLabel: lastOut ? MM_STAGE_LABEL_MAP.get(lastOut) || lastOut : null,
+        lastFollowUpOutcomeLabel: lastOut
+          ? MM_STAGE_LABEL_MAP.get(lastOut) || lastOut
+          : null,
         nextFollowUpDateTime: it.followUpDateTime,
-        assignedDate: d.assignedAt ? new Date(d.assignedAt).toISOString() : null,
+        assignedDate: d.assignedAt
+          ? new Date(d.assignedAt).toISOString()
+          : null,
         createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : null,
       };
     });
@@ -2058,90 +2285,120 @@ export class MarketingManagerService {
   }
 
   private filterUnifiedMetricItems(
-    data: Awaited<ReturnType<MarketingManagerService['loadDashboardUnifiedItems']>>,
+    data: Awaited<
+      ReturnType<MarketingManagerService["loadDashboardUnifiedItems"]>
+    >,
     query: {
       metric?: string;
       outcome?: string;
       qualCategory?: string;
       qualPct?: string | number;
       employeeId?: string;
-    }
+    },
   ): {
     metric: MmDashboardMetric;
     metricLabel: string;
     filterLabel: string;
     items: any[];
   } {
-    const rawMetric = String(query.metric || '').trim().toUpperCase();
+    const rawMetric = String(query.metric || "")
+      .trim()
+      .toUpperCase();
     if (!(MM_DASHBOARD_METRICS as readonly string[]).includes(rawMetric)) {
-      throw new MarketingManagerHttpError(400, 'Invalid metric parameter.');
+      throw new MarketingManagerHttpError(400, "Invalid metric parameter.");
     }
     const metric = rawMetric as MmDashboardMetric;
     const metricLabels: Record<MmDashboardMetric, string> = {
-      NEW_LEADS: 'New Leads',
+      NEW_LEADS: "New Leads",
       TODAYS_LEADS: "Today's Leads",
-      PENDING_LEADS: 'Pending Leads',
-      FUTURE_LEADS: 'Future Leads',
-      QUALIFICATION: 'Lead Qualification',
+      PENDING_LEADS: "Pending Leads",
+      FUTURE_LEADS: "Future Leads",
+      QUALIFICATION: "Lead Qualification",
     };
 
     let items: any[] = [];
-    let filterLabel = 'All Stages';
+    let filterLabel = "All Stages";
 
-    if (metric === 'QUALIFICATION') {
-      const cat = String(query.qualCategory || 'ALL').trim().toUpperCase();
+    if (metric === "QUALIFICATION") {
+      const cat = String(query.qualCategory || "ALL")
+        .trim()
+        .toUpperCase();
       items = data.qualificationItems;
-      if (cat && cat !== 'ALL') {
-        if (!['HOT', 'WARM', 'COLD', 'COMPLETED'].includes(cat)) {
-          throw new MarketingManagerHttpError(400, 'Invalid qualification category.');
+      if (cat && cat !== "ALL") {
+        if (!["HOT", "WARM", "COLD", "COMPLETED"].includes(cat)) {
+          throw new MarketingManagerHttpError(
+            400,
+            "Invalid qualification category.",
+          );
         }
         items = items.filter((it) => it.qualCategory === cat);
         const catNames: Record<string, string> = {
-          HOT: 'Hot Leads',
-          WARM: 'Warm Leads',
-          COLD: 'Cold Leads',
-          COMPLETED: 'Completed Deals',
+          HOT: "Hot Leads",
+          WARM: "Warm Leads",
+          COLD: "Cold Leads",
+          COMPLETED: "Completed Deals",
         };
         filterLabel = catNames[cat] || cat;
       }
-      if (query.qualPct !== undefined && query.qualPct !== '' && query.qualPct !== 'ALL') {
+      if (
+        query.qualPct !== undefined &&
+        query.qualPct !== "" &&
+        query.qualPct !== "ALL"
+      ) {
         const pct = Number(query.qualPct);
         if (!Number.isFinite(pct)) {
-          throw new MarketingManagerHttpError(400, 'Invalid qualification percentage.');
+          throw new MarketingManagerHttpError(
+            400,
+            "Invalid qualification percentage.",
+          );
         }
         items = items.filter((it) => it.qualPct === pct);
         filterLabel = `${filterLabel} (${pct}%)`;
       }
     } else {
       items =
-        metric === 'NEW_LEADS'
+        metric === "NEW_LEADS"
           ? data.newLeadItems
-          : metric === 'TODAYS_LEADS'
+          : metric === "TODAYS_LEADS"
             ? data.todayItems
-            : metric === 'PENDING_LEADS'
+            : metric === "PENDING_LEADS"
               ? data.pendingItems
               : data.futureItems;
 
-      const rawOutcome = String(query.outcome || 'ALL').trim().toUpperCase();
-      if (rawOutcome && rawOutcome !== 'ALL') {
-        if (rawOutcome !== 'NEW_NO_INTERACTION' && !MM_OUTCOME_SET.has(rawOutcome)) {
-          throw new MarketingManagerHttpError(400, 'Invalid outcome parameter.');
+      const rawOutcome = String(query.outcome || "ALL")
+        .trim()
+        .toUpperCase();
+      if (rawOutcome && rawOutcome !== "ALL") {
+        if (
+          rawOutcome !== "NEW_NO_INTERACTION" &&
+          !MM_OUTCOME_SET.has(rawOutcome)
+        ) {
+          throw new MarketingManagerHttpError(
+            400,
+            "Invalid outcome parameter.",
+          );
         }
         items = items.filter((it) => it.outcome === rawOutcome);
         filterLabel = MM_STAGE_LABEL_MAP.get(rawOutcome) || rawOutcome;
       }
     }
 
-    if (query.employeeId && query.employeeId.trim() && query.employeeId !== 'ALL') {
+    if (
+      query.employeeId &&
+      query.employeeId.trim() &&
+      query.employeeId !== "ALL"
+    ) {
       const targetEmp = query.employeeId.trim();
-      if (targetEmp === 'UNASSIGNED') {
+      if (targetEmp === "UNASSIGNED") {
         items = items.filter((it) => {
-          const groupKey = metric === 'TODAYS_LEADS' ? it.performedById : it.ownerId;
+          const groupKey =
+            metric === "TODAYS_LEADS" ? it.performedById : it.ownerId;
           return !groupKey;
         });
       } else {
         items = items.filter((it) => {
-          const groupKey = metric === 'TODAYS_LEADS' ? it.performedById : it.ownerId;
+          const groupKey =
+            metric === "TODAYS_LEADS" ? it.performedById : it.ownerId;
           return groupKey === targetEmp;
         });
       }
@@ -2170,7 +2427,7 @@ export class MarketingManagerService {
       teamLeaderId?: string;
       assignedTo?: string;
       salesAgentId?: string;
-    }
+    },
   ): Promise<{
     metric: MmDashboardMetric;
     metricLabel: string;
@@ -2199,23 +2456,27 @@ export class MarketingManagerService {
     const counts = new Map<string, number>();
     for (const it of filtered.items) {
       const groupKey =
-        filtered.metric === 'TODAYS_LEADS'
-          ? it.performedById || 'UNASSIGNED'
-          : it.ownerId || 'UNASSIGNED';
+        filtered.metric === "TODAYS_LEADS"
+          ? it.performedById || "UNASSIGNED"
+          : it.ownerId || "UNASSIGNED";
       counts.set(groupKey, (counts.get(groupKey) || 0) + 1);
     }
 
     const rows: MmEmployeeBreakdownRow[] = [];
     for (const [key, count] of counts.entries()) {
-      if (key === 'UNASSIGNED') continue;
+      if (key === "UNASSIGNED") continue;
       const node = data.nodeById.get(key);
-      const mgrNode = node?.managerId ? data.nodeById.get(node.managerId) : null;
-      const tlNode = node?.teamLeaderId ? data.nodeById.get(node.teamLeaderId) : null;
+      const mgrNode = node?.managerId
+        ? data.nodeById.get(node.managerId)
+        : null;
+      const tlNode = node?.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
       rows.push({
         srNo: 0,
         employeeId: key,
-        employeeName: node?.name || 'Sales Employee',
-        employeeRole: node?.role || 'SALES',
+        employeeName: node?.name || "Sales Employee",
+        employeeRole: node?.role || "SALES",
         reportingManager: mgrNode?.name || null,
         reportingTeamLeader: tlNode?.name || null,
         matchingCount: count,
@@ -2223,17 +2484,21 @@ export class MarketingManagerService {
       });
     }
 
-    rows.sort((a, b) => b.matchingCount - a.matchingCount || a.employeeName.localeCompare(b.employeeName));
+    rows.sort(
+      (a, b) =>
+        b.matchingCount - a.matchingCount ||
+        a.employeeName.localeCompare(b.employeeName),
+    );
 
-    if (counts.has('UNASSIGNED')) {
+    if (counts.has("UNASSIGNED")) {
       rows.push({
         srNo: 0,
-        employeeId: 'UNASSIGNED',
-        employeeName: 'Unassigned Pool',
-        employeeRole: 'UNASSIGNED',
+        employeeId: "UNASSIGNED",
+        employeeName: "Unassigned Pool",
+        employeeRole: "UNASSIGNED",
         reportingManager: null,
         reportingTeamLeader: null,
-        matchingCount: counts.get('UNASSIGNED') || 0,
+        matchingCount: counts.get("UNASSIGNED") || 0,
         isUnassigned: true,
       });
     }
@@ -2275,7 +2540,7 @@ export class MarketingManagerService {
       salesAgentId?: string;
       page?: number;
       limit?: number;
-    }
+    },
   ): Promise<{
     metric: MmDashboardMetric;
     metricLabel: string;
@@ -2310,7 +2575,10 @@ export class MarketingManagerService {
     const allowedLimits = new Set([10, 25, 50]);
     const parsedLimit = Number(query.limit || 10);
     const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
-    const page = Math.max(1, Number.parseInt(String(query.page || '1'), 10) || 1);
+    const page = Math.max(
+      1,
+      Number.parseInt(String(query.page || "1"), 10) || 1,
+    );
     const total = filtered.items.length;
     const totalPages = Math.max(1, Math.ceil(total / limit));
     const safePage = Math.min(page, totalPages);
@@ -2324,30 +2592,36 @@ export class MarketingManagerService {
         it.performedById && it.performedById !== it.ownerId
           ? data.nodeById.get(it.performedById)
           : null;
-      const curStage = String(d.currentStage || 'FOLLOW_UP');
+      const curStage = String(d.currentStage || "FOLLOW_UP");
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
         leadId: formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }),
-        customerName: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : 'Customer',
+        customerName:
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : "Customer",
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
-        assignedEmployee: ownerNode?.name || 'Unassigned',
-        employeeRole: ownerNode?.role || 'UNASSIGNED',
+        assignedEmployee: ownerNode?.name || "Unassigned",
+        employeeRole: ownerNode?.role || "UNASSIGNED",
         performedByName: actorNode?.name || null,
         interactionOutcome: it.outcome,
-        interactionOutcomeLabel: MM_STAGE_LABEL_MAP.get(it.outcome) || it.outcome,
+        interactionOutcomeLabel:
+          MM_STAGE_LABEL_MAP.get(it.outcome) || it.outcome,
         currentStage: curStage,
         currentStageLabel: this.formatWorkflowStageLabel(curStage),
-        leadStatus: String(d.status || 'ACTIVE'),
-        assignedDate: d.assignedAt ? new Date(d.assignedAt).toISOString() : null,
+        leadStatus: String(d.status || "ACTIVE"),
+        assignedDate: d.assignedAt
+          ? new Date(d.assignedAt).toISOString()
+          : null,
         followUpDateTime: it.followUpDateTime || null,
       };
     });
 
     const empName =
-      query.employeeId === 'UNASSIGNED'
-        ? 'Unassigned Pool'
+      query.employeeId === "UNASSIGNED"
+        ? "Unassigned Pool"
         : query.employeeId
           ? data.nodeById.get(query.employeeId)?.name || null
           : null;
@@ -2355,7 +2629,9 @@ export class MarketingManagerService {
     return {
       metric: filtered.metric,
       metricLabel: filtered.metricLabel,
-      outcome: String(query.outcome || query.qualCategory || 'ALL').toUpperCase(),
+      outcome: String(
+        query.outcome || query.qualCategory || "ALL",
+      ).toUpperCase(),
       outcomeLabel: filtered.filterLabel,
       employeeName: empName,
       total,
@@ -2378,7 +2654,7 @@ export class MarketingManagerService {
       managerId?: string;
       teamLeaderId?: string;
       salesAgentId?: string;
-    }
+    },
   ): Promise<MmDashboardSummary> {
     assertMarketingManager(actor);
     const bounds = resolveMmPeriodBounds(query);
@@ -2412,17 +2688,25 @@ export class MarketingManagerService {
       for (const lead of empLeads) {
         if (
           lead.dealDone?.isConfirmed &&
-          isInDateRange(lead.dealDone.confirmedAt || lead.updatedAt || lead.createdAt, bounds)
+          isInDateRange(
+            lead.dealDone.confirmedAt || lead.updatedAt || lead.createdAt,
+            bounds,
+          )
         ) {
           totalDealDone += 1;
         }
-        if (lead.status === 'CLOSED') {
-          const closedAt = lead.rejection?.rejectedAt || lead.updatedAt || lead.createdAt;
+        if (lead.status === "CLOSED") {
+          const closedAt =
+            lead.rejection?.rejectedAt || lead.updatedAt || lead.createdAt;
           if (!isInDateRange(closedAt, bounds)) continue;
-          const ct = String(lead.rejection?.closureType || '').toUpperCase();
-          if (ct === 'DEAL_LOST' || lead.lastFollowUpOutcome === 'DEAL_LOST') {
+          const ct = String(lead.rejection?.closureType || "").toUpperCase();
+          if (ct === "DEAL_LOST" || lead.lastFollowUpOutcome === "DEAL_LOST") {
             totalDealLost += 1;
-          } else if (ct === 'REJECTED' || ct === 'JUNK' || ct === 'NOT_INTERESTED') {
+          } else if (
+            ct === "REJECTED" ||
+            ct === "JUNK" ||
+            ct === "NOT_INTERESTED"
+          ) {
             totalRejectedLeads += 1;
           }
         }
@@ -2431,7 +2715,8 @@ export class MarketingManagerService {
 
     return {
       totalAssignedLeads,
-      availableUnassignedLeads: pools.manualUnassignedLeads + pools.bulkUploadedUnassignedLeads,
+      availableUnassignedLeads:
+        pools.manualUnassignedLeads + pools.bulkUploadedUnassignedLeads,
       manualUnassignedLeads: pools.manualUnassignedLeads,
       bulkUploadedUnassignedLeads: pools.bulkUploadedUnassignedLeads,
       totalPendingFollowUps,
@@ -2454,6 +2739,7 @@ export class MarketingManagerService {
     const total = createEmptyMetricsCounts();
     for (const c of list) {
       total.totalAssignedLeads += c.totalAssignedLeads;
+      total.newLeads += c.newLeads;
       total.pendingFollowUps += c.pendingFollowUps;
       total.todaysFollowUps += c.todaysFollowUps;
       total.futureFollowUps += c.futureFollowUps;
@@ -2479,7 +2765,7 @@ export class MarketingManagerService {
       teamLeaderId?: string;
       salesAgentId?: string;
       search?: string;
-    }
+    },
   ): Promise<{
     period: {
       preset: MmDatePreset;
@@ -2506,9 +2792,15 @@ export class MarketingManagerService {
     const rows: MmEmployeeRow[] = [];
     let srNo = 0;
 
-    const pushEmployee = (n: MmHierarchyOption, depth: number, parentId: string | null, hasChildren: boolean) => {
+    const pushEmployee = (
+      n: MmHierarchyOption,
+      depth: number,
+      parentId: string | null,
+      hasChildren: boolean,
+    ) => {
       srNo += 1;
-      const counts = perfData.countsByEmp.get(n.id) || createEmptyMetricsCounts();
+      const counts =
+        perfData.countsByEmp.get(n.id) || createEmptyMetricsCounts();
       rows.push({
         srNo,
         employeeId: n.id,
@@ -2516,7 +2808,7 @@ export class MarketingManagerService {
         role: n.role,
         managerId: n.managerId,
         teamLeaderId: n.teamLeaderId,
-        rowType: 'EMPLOYEE',
+        rowType: "EMPLOYEE",
         depth,
         parentId,
         hasChildren,
@@ -2524,17 +2816,22 @@ export class MarketingManagerService {
       });
     };
 
-    const managers = scoped.filter((n) => n.role === 'MANAGER');
-    const teamLeaders = scoped.filter((n) => n.role === 'TEAM_LEADER');
-    const salesAgents = scoped.filter((n) => n.role === 'SALES');
+    const managers = scoped.filter((n) => n.role === "MANAGER");
+    const teamLeaders = scoped.filter((n) => n.role === "TEAM_LEADER");
+    const salesAgents = scoped.filter((n) => n.role === "SALES");
 
     const emittedIds = new Set<string>();
 
     for (const mgr of managers) {
       const mgrTls = teamLeaders.filter((tl) => tl.managerId === mgr.id);
-      const directSales = salesAgents.filter((sa) => sa.managerId === mgr.id && !sa.teamLeaderId);
-      const nestedSales = salesAgents.filter((sa) => sa.managerId === mgr.id && Boolean(sa.teamLeaderId));
-      const hasChildren = mgrTls.length > 0 || directSales.length > 0 || nestedSales.length > 0;
+      const directSales = salesAgents.filter(
+        (sa) => sa.managerId === mgr.id && !sa.teamLeaderId,
+      );
+      const nestedSales = salesAgents.filter(
+        (sa) => sa.managerId === mgr.id && Boolean(sa.teamLeaderId),
+      );
+      const hasChildren =
+        mgrTls.length > 0 || directSales.length > 0 || nestedSales.length > 0;
 
       pushEmployee(mgr, 0, null, hasChildren);
       emittedIds.add(mgr.id);
@@ -2556,17 +2853,18 @@ export class MarketingManagerService {
         if (tlSales.length > 0) {
           const tlTotal = this.sumCounts(
             [tl.id, ...tlSales.map((s) => s.id)].map(
-              (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts()
-            )
+              (id) =>
+                perfData.countsByEmp.get(id) || createEmptyMetricsCounts(),
+            ),
           );
           rows.push({
             srNo: 0,
             employeeId: `${tl.id}::TEAM_TOTAL`,
             name: `${tl.name} — Team Total`,
-            role: 'TEAM_LEADER',
+            role: "TEAM_LEADER",
             managerId: tl.managerId,
             teamLeaderId: tl.id,
-            rowType: 'TEAM_TOTAL',
+            rowType: "TEAM_TOTAL",
             depth: 1,
             parentId: tl.id,
             hasChildren: false,
@@ -2584,17 +2882,17 @@ export class MarketingManagerService {
       if (hasChildren) {
         const mgrTotal = this.sumCounts(
           Array.from(new Set(mgrTeamMemberIds)).map(
-            (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts()
-          )
+            (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts(),
+          ),
         );
         rows.push({
           srNo: 0,
           employeeId: `${mgr.id}::TEAM_TOTAL`,
           name: `${mgr.name} — Team Total`,
-          role: 'MANAGER',
+          role: "MANAGER",
           managerId: null,
           teamLeaderId: null,
-          rowType: 'TEAM_TOTAL',
+          rowType: "TEAM_TOTAL",
           depth: 0,
           parentId: mgr.id,
           hasChildren: false,
@@ -2606,7 +2904,9 @@ export class MarketingManagerService {
     // Remaining TLs whose manager isn't in current scoped view
     for (const tl of teamLeaders) {
       if (emittedIds.has(tl.id)) continue;
-      const tlSales = salesAgents.filter((sa) => sa.teamLeaderId === tl.id && !emittedIds.has(sa.id));
+      const tlSales = salesAgents.filter(
+        (sa) => sa.teamLeaderId === tl.id && !emittedIds.has(sa.id),
+      );
       pushEmployee(tl, 0, null, tlSales.length > 0);
       emittedIds.add(tl.id);
       for (const sa of tlSales) {
@@ -2616,17 +2916,17 @@ export class MarketingManagerService {
       if (tlSales.length > 0) {
         const tlTotal = this.sumCounts(
           [tl.id, ...tlSales.map((s) => s.id)].map(
-            (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts()
-          )
+            (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts(),
+          ),
         );
         rows.push({
           srNo: 0,
           employeeId: `${tl.id}::TEAM_TOTAL`,
           name: `${tl.name} — Team Total`,
-          role: 'TEAM_LEADER',
+          role: "TEAM_LEADER",
           managerId: tl.managerId,
           teamLeaderId: tl.id,
-          rowType: 'TEAM_TOTAL',
+          rowType: "TEAM_TOTAL",
           depth: 0,
           parentId: tl.id,
           hasChildren: false,
@@ -2644,7 +2944,9 @@ export class MarketingManagerService {
 
     // Organization grand total counts ONLY individual EMPLOYEE rows once (never double-counting Team Totals)
     const grandTotal = this.sumCounts(
-      Array.from(scopedIds).map((id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts())
+      Array.from(scopedIds).map(
+        (id) => perfData.countsByEmp.get(id) || createEmptyMetricsCounts(),
+      ),
     );
 
     return {
@@ -2672,9 +2974,13 @@ export class MarketingManagerService {
       period?: string;
       startDate?: string;
       endDate?: string;
+      managerId?: string;
+      teamLeaderId?: string;
+      salesAgentId?: string;
+      search?: string;
       page?: number;
       limit?: number;
-    }
+    },
   ): Promise<{
     employee: { id: string; name: string; role: SalesHierarchyRole };
     metric: MmDrilldownMetric;
@@ -2693,35 +2999,88 @@ export class MarketingManagerService {
     rows: MmStageDrilldownRow[];
   }> {
     assertMarketingManager(actor);
-    const empId = String(query.employeeId || '').trim();
-    if (!empId || !Types.ObjectId.isValid(empId)) {
-      throw new MarketingManagerHttpError(400, 'Valid employeeId is required.');
+    const rawEmpId = String(query.employeeId || "").trim();
+    const isOrgScope = rawEmpId === "ALL" || rawEmpId === "ORG_TOTAL";
+    const isTeamScope = rawEmpId.endsWith("::TEAM_TOTAL");
+    const teamRootId = isTeamScope ? rawEmpId.replace(/::TEAM_TOTAL$/, "") : "";
+    if (
+      !isOrgScope &&
+      !isTeamScope &&
+      (!rawEmpId || !Types.ObjectId.isValid(rawEmpId))
+    ) {
+      throw new MarketingManagerHttpError(400, "Valid employeeId is required.");
     }
 
-    const rawMetric = String(query.metric || '').trim().toUpperCase();
-    const isSummary = (MM_SUMMARY_METRICS as readonly string[]).includes(rawMetric);
+    const rawMetric = String(query.metric || "")
+      .trim()
+      .toUpperCase();
+    const isSummary = (MM_SUMMARY_METRICS as readonly string[]).includes(
+      rawMetric,
+    );
     const isOutcome = MM_OUTCOME_SET.has(rawMetric);
     if (!isSummary && !isOutcome) {
-      throw new MarketingManagerHttpError(400, 'Invalid metric specified.');
+      throw new MarketingManagerHttpError(400, "Invalid metric specified.");
     }
     const metric = rawMetric as MmDrilldownMetric;
 
-    const { nodeById } = await this.loadSalesOrgHierarchy();
-    const emp = nodeById.get(empId);
-    if (!emp) {
-      throw new MarketingManagerHttpError(404, 'Sales employee not found.');
+    const { nodes, nodeById } = await this.loadSalesOrgHierarchy();
+    let targetEmployeeIds: string[] = [];
+    let empMeta: { id: string; name: string; role: SalesHierarchyRole };
+
+    if (isOrgScope) {
+      const scoped = this.filterScopedEmployees(nodes, {
+        managerId: query.managerId,
+        teamLeaderId: query.teamLeaderId,
+        salesAgentId: query.salesAgentId,
+        search: query.search,
+      });
+      targetEmployeeIds = scoped.map((n) => n.id);
+      empMeta = { id: "ALL", name: "Organization Total", role: "MANAGER" };
+    } else if (isTeamScope) {
+      const rootNode = nodeById.get(teamRootId);
+      if (!rootNode) {
+        throw new MarketingManagerHttpError(
+          404,
+          "Team leader or manager not found.",
+        );
+      }
+      const scoped = this.filterScopedEmployees(nodes, {
+        managerId: rootNode.role === "MANAGER" ? rootNode.id : query.managerId,
+        teamLeaderId:
+          rootNode.role === "TEAM_LEADER" ? rootNode.id : query.teamLeaderId,
+        salesAgentId: query.salesAgentId,
+        search: query.search,
+      });
+      targetEmployeeIds = Array.from(
+        new Set([rootNode.id, ...scoped.map((n) => n.id)]),
+      );
+      empMeta = {
+        id: rawEmpId,
+        name: `${rootNode.name} — Team Total`,
+        role: rootNode.role,
+      };
+    } else {
+      const emp = nodeById.get(rawEmpId);
+      if (!emp) {
+        throw new MarketingManagerHttpError(404, "Sales employee not found.");
+      }
+      targetEmployeeIds = [rawEmpId];
+      empMeta = { id: emp.id, name: emp.name, role: emp.role };
     }
 
     const bounds = resolveMmPeriodBounds(query);
     const perfData = await this.loadAndClassifyPerformanceData({
-      employeeIds: [empId],
+      employeeIds: targetEmployeeIds,
       bounds,
     });
 
     const allowedLimits = new Set([10, 25, 50]);
     const parsedLimit = Number(query.limit || 10);
     const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
-    const page = Math.max(1, Number.parseInt(String(query.page || '1'), 10) || 1);
+    const page = Math.max(
+      1,
+      Number.parseInt(String(query.page || "1"), 10) || 1,
+    );
 
     let items: Array<{
       enquiryId: string;
@@ -2731,44 +3090,74 @@ export class MarketingManagerService {
       interactionAt?: string | null;
     }> = [];
 
-    if (metric === 'TOTAL_ASSIGNED') {
-      const leads = perfData.assignedLeadsByEmp.get(empId) || [];
-      items = leads.map((l) => ({
-        enquiryId: toIdStr(l._id ?? l.id) || '',
-        leadDoc: l,
-        followUpDateTime: l.nextFollowUpDate ? new Date(l.nextFollowUpDate).toISOString() : null,
-      }));
-    } else if (
-      metric === 'PENDING_FOLLOW_UPS' ||
-      metric === 'TODAYS_FOLLOW_UPS' ||
-      metric === 'FUTURE_FOLLOW_UPS'
-    ) {
-      const tasks =
-        metric === 'PENDING_FOLLOW_UPS'
-          ? perfData.pendingTasksByEmp.get(empId) || []
-          : metric === 'TODAYS_FOLLOW_UPS'
-            ? perfData.todaysTasksByEmp.get(empId) || []
-            : perfData.futureTasksByEmp.get(empId) || [];
-      items = tasks.map((t) => ({
-        enquiryId: toIdStr(t.enquiryId) || '',
-        followUpDateTime: t.followUpDate
-          ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ''}`
-          : null,
-      }));
-    } else if (metric === 'COMPLETED_FOLLOW_UPS') {
-      const acts = perfData.completedActivitiesByEmp.get(empId) || [];
-      items = acts.map((a) => ({
-        enquiryId: toIdStr(a.enquiryId) || '',
-        interactionOutcome: resolveActivityCanonicalOutcome(a),
-        interactionAt: a.createdAt ? new Date(a.createdAt).toISOString() : null,
-      }));
-    } else {
-      const acts = perfData.outcomeActivitiesByEmp.get(empId)?.get(metric as MmOutcomeKey) || [];
-      items = acts.map((a) => ({
-        enquiryId: toIdStr(a.enquiryId) || '',
-        interactionOutcome: metric,
-        interactionAt: a.createdAt ? new Date(a.createdAt).toISOString() : null,
-      }));
+    for (const eidTarget of targetEmployeeIds) {
+      if (metric === "TOTAL_ASSIGNED") {
+        const leads = perfData.assignedLeadsByEmp.get(eidTarget) || [];
+        items.push(
+          ...leads.map((l) => ({
+            enquiryId: toIdStr(l._id ?? l.id) || "",
+            leadDoc: l,
+            followUpDateTime: l.nextFollowUpDate
+              ? new Date(l.nextFollowUpDate).toISOString()
+              : null,
+          })),
+        );
+      } else if (metric === "NEW_LEADS") {
+        const leads = perfData.newLeadsByEmp.get(eidTarget) || [];
+        items.push(
+          ...leads.map((l) => ({
+            enquiryId: toIdStr(l._id ?? l.id) || "",
+            leadDoc: l,
+            followUpDateTime: l.nextFollowUpDate
+              ? new Date(l.nextFollowUpDate).toISOString()
+              : null,
+          })),
+        );
+      } else if (
+        metric === "PENDING_FOLLOW_UPS" ||
+        metric === "TODAYS_FOLLOW_UPS" ||
+        metric === "FUTURE_FOLLOW_UPS"
+      ) {
+        const tasks =
+          metric === "PENDING_FOLLOW_UPS"
+            ? perfData.pendingTasksByEmp.get(eidTarget) || []
+            : metric === "TODAYS_FOLLOW_UPS"
+              ? perfData.todaysTasksByEmp.get(eidTarget) || []
+              : perfData.futureTasksByEmp.get(eidTarget) || [];
+        items.push(
+          ...tasks.map((t) => ({
+            enquiryId: toIdStr(t.enquiryId) || "",
+            followUpDateTime: t.followUpDate
+              ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ""}`
+              : null,
+          })),
+        );
+      } else if (metric === "COMPLETED_FOLLOW_UPS") {
+        const acts = perfData.completedActivitiesByEmp.get(eidTarget) || [];
+        items.push(
+          ...acts.map((a) => ({
+            enquiryId: toIdStr(a.enquiryId) || "",
+            interactionOutcome: resolveActivityCanonicalOutcome(a),
+            interactionAt: a.createdAt
+              ? new Date(a.createdAt).toISOString()
+              : null,
+          })),
+        );
+      } else {
+        const acts =
+          perfData.outcomeActivitiesByEmp
+            .get(eidTarget)
+            ?.get(metric as MmOutcomeKey) || [];
+        items.push(
+          ...acts.map((a) => ({
+            enquiryId: toIdStr(a.enquiryId) || "",
+            interactionOutcome: metric,
+            interactionAt: a.createdAt
+              ? new Date(a.createdAt).toISOString()
+              : null,
+          })),
+        );
+      }
     }
 
     const total = items.length;
@@ -2781,18 +3170,27 @@ export class MarketingManagerService {
     const missingEnquiryIds = Array.from(
       new Set(
         pageItems
-          .filter((it) => !it.leadDoc && it.enquiryId && Types.ObjectId.isValid(it.enquiryId))
-          .map((it) => it.enquiryId)
-      )
+          .filter(
+            (it) =>
+              !it.leadDoc &&
+              it.enquiryId &&
+              Types.ObjectId.isValid(it.enquiryId),
+          )
+          .map((it) => it.enquiryId),
+      ),
     );
 
     const leadMap = new Map<string, any>();
     if (missingEnquiryIds.length > 0) {
-      let q: any = Enquiry.find({ _id: { $in: missingEnquiryIds.map((id) => new Types.ObjectId(id)) } });
-      if (typeof q?.select === 'function') {
-        q = q.select('_id enquiryId name currentStage status assignedAt nextFollowUpDate nextFollowUpTime');
+      let q: any = Enquiry.find({
+        _id: { $in: missingEnquiryIds.map((id) => new Types.ObjectId(id)) },
+      });
+      if (typeof q?.select === "function") {
+        q = q.select(
+          "_id enquiryId name currentStage status assignedAt nextFollowUpDate nextFollowUpTime",
+        );
       }
-      if (typeof q?.lean === 'function') q = q.lean();
+      if (typeof q?.lean === "function") q = q.lean();
       const docs = (await q) || [];
       for (const d of docs) {
         const key = toIdStr(d._id ?? d.id);
@@ -2803,18 +3201,23 @@ export class MarketingManagerService {
     const rows: MmStageDrilldownRow[] = pageItems.map((it, idx) => {
       const d = it.leadDoc || leadMap.get(it.enquiryId) || {};
       const defaultFollowUp = d.nextFollowUpDate
-        ? `${getIstDateKey(new Date(d.nextFollowUpDate))}${d.nextFollowUpTime ? ` ${d.nextFollowUpTime}` : ''}`
+        ? `${getIstDateKey(new Date(d.nextFollowUpDate))}${d.nextFollowUpTime ? ` ${d.nextFollowUpTime}` : ""}`
         : null;
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
         leadId: formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }),
-        customerName: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : 'Customer',
+        customerName:
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : "Customer",
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
-        currentStage: String(d.currentStage || 'FOLLOW_UP'),
-        leadStatus: String(d.status || 'ACTIVE'),
-        assignedDate: d.assignedAt ? new Date(d.assignedAt).toISOString() : null,
+        currentStage: String(d.currentStage || "FOLLOW_UP"),
+        leadStatus: String(d.status || "ACTIVE"),
+        assignedDate: d.assignedAt
+          ? new Date(d.assignedAt).toISOString()
+          : null,
         followUpDateTime: it.followUpDateTime ?? defaultFollowUp,
         interactionOutcome: it.interactionOutcome ?? null,
         interactionAt: it.interactionAt ?? null,
@@ -2822,18 +3225,21 @@ export class MarketingManagerService {
     });
 
     const summaryLabels: Record<MmSummaryMetric, string> = {
-      TOTAL_ASSIGNED: 'Total Assigned Leads',
-      PENDING_FOLLOW_UPS: 'Pending Follow-ups',
+      TOTAL_ASSIGNED: "Total Assigned Leads",
+      NEW_LEADS: "New Leads",
+      PENDING_FOLLOW_UPS: "Pending Follow-ups",
       TODAYS_FOLLOW_UPS: "Today's Follow-ups",
-      FUTURE_FOLLOW_UPS: 'Future Follow-ups',
-      COMPLETED_FOLLOW_UPS: 'Completed Follow-ups',
+      FUTURE_FOLLOW_UPS: "Future Follow-ups",
+      COMPLETED_FOLLOW_UPS: "Completed Follow-ups",
     };
     const outcomeDef = MM_OUTCOME_COLUMNS.find((c) => c.key === metric);
 
     return {
-      employee: { id: emp.id, name: emp.name, role: emp.role },
+      employee: empMeta,
       metric,
-      metricLabel: outcomeDef ? outcomeDef.label : summaryLabels[metric as MmSummaryMetric],
+      metricLabel: outcomeDef
+        ? outcomeDef.label
+        : summaryLabels[metric as MmSummaryMetric],
       isOutcomeDrilldown: isOutcome,
       period: {
         preset: bounds.preset,
@@ -2847,6 +3253,129 @@ export class MarketingManagerService {
       totalPages,
       rows,
     };
+  }
+
+  /**
+   * GET /api/v1/marketing-manager/team-performance/export
+   * Narrowly scoped aggregate-only Excel (.xlsx) export for Marketing Manager.
+   * ZERO customer mobile numbers, emails, lead records, remarks, or private employee PII.
+   */
+  async exportTeamPerformanceExcel(
+    actor: AuthUser,
+    query: {
+      period?: string;
+      startDate?: string;
+      endDate?: string;
+      managerId?: string;
+      teamLeaderId?: string;
+      salesAgentId?: string;
+      search?: string;
+    },
+  ): Promise<{ buffer: Buffer; filename: string; rowCount: number }> {
+    assertMarketingManager(actor);
+    const matrix = await this.getTeamPerformanceMatrix(actor, query);
+    const generatedAtIst = new Date().toLocaleString("en-IN", {
+      timeZone: IST_TIMEZONE,
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    });
+
+    const headers = [
+      "Sr. No.",
+      "Employee Name",
+      "Employee Role",
+      "Total Assigned Leads",
+      "New Leads",
+      "Pending Follow-ups",
+      "Today's Follow-ups",
+      "Future Follow-ups",
+      ...MM_OUTCOME_COLUMNS.map((c) => c.label),
+    ];
+
+    const filterParts: string[] = [];
+    if (query.managerId) filterParts.push(`Manager=${query.managerId}`);
+    if (query.teamLeaderId) filterParts.push(`TL=${query.teamLeaderId}`);
+    if (query.salesAgentId) filterParts.push(`Agent=${query.salesAgentId}`);
+    if (query.search?.trim()) filterParts.push(`Search=${query.search.trim()}`);
+
+    const sheetRows: Array<Array<string | number>> = [
+      [
+        "Neuways CRM — Marketing Manager Team Performance Summary (Aggregate Only)",
+      ],
+      [
+        `Period: ${matrix.period.preset.toUpperCase()} (${matrix.period.startDateKey} to ${matrix.period.endDateKey} IST)`,
+        "",
+        `Generated: ${generatedAtIst} IST`,
+        "",
+        `Filters: ${filterParts.length > 0 ? sanitizeExcelCellText(filterParts.join(", ")) : "All Active Sales Hierarchy"}`,
+      ],
+      [],
+      headers,
+    ];
+
+    const roleLabel = (role: SalesHierarchyRole, isTotal: boolean) =>
+      isTotal
+        ? "Team Total"
+        : role === "TEAM_LEADER"
+          ? "Team Leader"
+          : role === "SALES"
+            ? "Sales Agent"
+            : "Manager";
+
+    for (const r of matrix.rows) {
+      const indent = r.depth > 0 ? "  ".repeat(r.depth) : "";
+      sheetRows.push([
+        r.rowType === "TEAM_TOTAL" ? "" : r.srNo,
+        sanitizeExcelCellText(`${indent}${r.name}`),
+        roleLabel(r.role, r.rowType === "TEAM_TOTAL"),
+        r.totalAssignedLeads,
+        r.newLeads,
+        r.pendingFollowUps,
+        r.todaysFollowUps,
+        r.futureFollowUps,
+        ...MM_OUTCOME_COLUMNS.map((c) => r.outcomes[c.key] || 0),
+      ]);
+    }
+
+    sheetRows.push([
+      "",
+      "Organization Total",
+      "All Roles",
+      matrix.grandTotal.totalAssignedLeads,
+      matrix.grandTotal.newLeads,
+      matrix.grandTotal.pendingFollowUps,
+      matrix.grandTotal.todaysFollowUps,
+      matrix.grandTotal.futureFollowUps,
+      ...MM_OUTCOME_COLUMNS.map((c) => matrix.grandTotal.outcomes[c.key] || 0),
+    ]);
+
+    const ws = xlsx.utils.aoa_to_sheet(sheetRows);
+    ws["!cols"] = [
+      { wch: 8 },
+      { wch: 30 },
+      { wch: 15 },
+      { wch: 16 },
+      { wch: 12 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 15 },
+      ...MM_OUTCOME_COLUMNS.map(() => ({ wch: 15 })),
+    ];
+    // Freeze top 4 rows (title + metadata + blank + header row)
+    ws["!views"] = [{ state: "frozen", ySplit: 4, xSplit: 3 }];
+
+    const wb = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(wb, ws, "Team Performance");
+    const buffer = xlsx.write(wb, {
+      type: "buffer",
+      bookType: "xlsx",
+    }) as Buffer;
+    const filename = `neuways-team-performance-${matrix.period.startDateKey}-to-${matrix.period.endDateKey}.xlsx`;
+    return { buffer, filename, rowCount: matrix.rows.length };
   }
 
   /**
@@ -2868,11 +3397,11 @@ export class MarketingManagerService {
       description?: string;
       remark?: string;
       source?: string;
-      preferredContactMethod?: 'CALL' | 'WHATSAPP' | 'EMAIL';
+      preferredContactMethod?: "CALL" | "WHATSAPP" | "EMAIL";
       preferredContactTiming?: string;
-      assignmentMethod?: 'ROUND_ROBIN' | 'MANUAL';
+      assignmentMethod?: "ROUND_ROBIN" | "MANUAL";
       assignedToId?: string | null;
-    }
+    },
   ): Promise<{
     created: boolean;
     duplicate?: boolean;
@@ -2884,7 +3413,7 @@ export class MarketingManagerService {
       mobile: string;
       email: string;
       leadSource: string;
-      assignmentStatus: 'ASSIGNED' | 'UNASSIGNED';
+      assignmentStatus: "ASSIGNED" | "UNASSIGNED";
       isUnassigned: boolean;
       assigneeName: string | null;
       createdAt: string;
@@ -2892,37 +3421,54 @@ export class MarketingManagerService {
   }> {
     assertMarketingManager(actor);
 
-    const name = typeof input.name === 'string' ? input.name.trim() : '';
-    const mobile = typeof input.mobile === 'string' ? input.mobile.trim() : '';
+    const name = typeof input.name === "string" ? input.name.trim() : "";
+    const mobile = typeof input.mobile === "string" ? input.mobile.trim() : "";
     if (!name || name.length < 2) {
-      throw new MarketingManagerHttpError(400, 'Customer name is required (min 2 characters).');
+      throw new MarketingManagerHttpError(
+        400,
+        "Customer name is required (min 2 characters).",
+      );
     }
     if (!mobile) {
-      throw new MarketingManagerHttpError(400, 'Mobile number is required.');
+      throw new MarketingManagerHttpError(400, "Mobile number is required.");
     }
 
     const normalizedMobile = normalizeMobile(mobile);
     const normalizedEmail = normalizeEmail(input.email);
 
     // Reuse existing duplicate detection; NEVER return matched contact info, remarks, budgets, or owner PII
-    const matches = await enquiryService.findDuplicates(normalizedMobile, normalizedEmail);
+    const matches = await enquiryService.findDuplicates(
+      normalizedMobile,
+      normalizedEmail,
+    );
     if (Array.isArray(matches) && matches.length > 0) {
       const hasEmployee = matches.some((m: any) => Boolean(m._isEmployeeMatch));
       return {
         created: false,
         duplicate: true,
         message: hasEmployee
-          ? 'This contact matches an existing employee record and cannot be added as a lead.'
-          : 'A lead with matching contact details already exists in the CRM.',
+          ? "This contact matches an existing employee record and cannot be added as a lead."
+          : "A lead with matching contact details already exists in the CRM.",
       };
     }
 
     const safeBudgetMin =
-      typeof input.budgetMin === 'number' && Number.isFinite(input.budgetMin) ? input.budgetMin : undefined;
+      typeof input.budgetMin === "number" && Number.isFinite(input.budgetMin)
+        ? input.budgetMin
+        : undefined;
     const safeBudgetMax =
-      typeof input.budgetMax === 'number' && Number.isFinite(input.budgetMax) ? input.budgetMax : undefined;
-    if (safeBudgetMin !== undefined && safeBudgetMax !== undefined && safeBudgetMin > safeBudgetMax) {
-      throw new MarketingManagerHttpError(400, 'Minimum budget cannot exceed maximum budget.');
+      typeof input.budgetMax === "number" && Number.isFinite(input.budgetMax)
+        ? input.budgetMax
+        : undefined;
+    if (
+      safeBudgetMin !== undefined &&
+      safeBudgetMax !== undefined &&
+      safeBudgetMin > safeBudgetMax
+    ) {
+      throw new MarketingManagerHttpError(
+        400,
+        "Minimum budget cannot exceed maximum budget.",
+      );
     }
 
     // Resolve assignment strictly for NEW lead creation only (never reassignment)
@@ -2932,59 +3478,71 @@ export class MarketingManagerService {
       role: SalesHierarchyRole;
       managerId: string | null;
     } | null = null;
-    let resolvedMethod: 'ROUND_ROBIN' | 'MANUAL' = 'MANUAL';
-    let unassignedReason: string | null = 'Pending Marketing Manager distribution';
+    let resolvedMethod: "ROUND_ROBIN" | "MANUAL" = "MANUAL";
+    let unassignedReason: string | null =
+      "Pending Marketing Manager distribution";
 
-    if (input.assignmentMethod === 'ROUND_ROBIN') {
-      resolvedMethod = 'ROUND_ROBIN';
+    if (input.assignmentMethod === "ROUND_ROBIN") {
+      resolvedMethod = "ROUND_ROBIN";
       const rrResult = await propertyMappingService
         .getNextRoundRobinAgent(input.projectName?.trim() || null)
         .catch(() => ({ success: false, assignedAgent: undefined as any }));
       if (rrResult?.success && rrResult.assignedAgent?.id) {
         try {
-          resolvedRecipient = await this.validateAssignmentRecipient(rrResult.assignedAgent.id);
+          resolvedRecipient = await this.validateAssignmentRecipient(
+            rrResult.assignedAgent.id,
+          );
           unassignedReason = null;
         } catch {
           resolvedRecipient = null;
-          unassignedReason = 'No eligible active Sales Agent';
+          unassignedReason = "No eligible active Sales Agent";
         }
       } else {
-        unassignedReason = 'No eligible active Sales Agent';
+        unassignedReason = "No eligible active Sales Agent";
       }
-    } else if (input.assignmentMethod === 'MANUAL' && input.assignedToId) {
-      resolvedMethod = 'MANUAL';
-      resolvedRecipient = await this.validateAssignmentRecipient(String(input.assignedToId).trim());
+    } else if (input.assignmentMethod === "MANUAL" && input.assignedToId) {
+      resolvedMethod = "MANUAL";
+      resolvedRecipient = await this.validateAssignmentRecipient(
+        String(input.assignedToId).trim(),
+      );
       unassignedReason = null;
     } else if (input.assignedToId) {
-      resolvedMethod = 'MANUAL';
-      resolvedRecipient = await this.validateAssignmentRecipient(String(input.assignedToId).trim());
+      resolvedMethod = "MANUAL";
+      resolvedRecipient = await this.validateAssignmentRecipient(
+        String(input.assignedToId).trim(),
+      );
       unassignedReason = null;
     }
 
-    const isDnc = await enquiryService.isMobileDncRestricted(normalizedMobile).catch(() => false);
-    const safeSource = normalizeLeadSource(input.source) || 'Direct';
+    const isDnc = await enquiryService
+      .isMobileDncRestricted(normalizedMobile)
+      .catch(() => false);
+    const safeSource = normalizeLeadSource(input.source) || "Direct";
     const now = new Date();
-    const dirMap = resolvedRecipient ? await loadEmployeeDirectoryMap().catch(() => undefined) : undefined;
+    const dirMap = resolvedRecipient
+      ? await loadEmployeeDirectoryMap().catch(() => undefined)
+      : undefined;
     const attribution = resolvedRecipient
       ? resolveAssignmentAttribution({
-          actor: resolvedMethod === 'ROUND_ROBIN' ? null : actor,
+          actor: resolvedMethod === "ROUND_ROBIN" ? null : actor,
           assigneeId: resolvedRecipient.id,
           assigneeManagerId: resolvedRecipient.managerId,
           previousAssignedTo: null,
           method: resolvedMethod,
-          trigger: 'CREATE',
+          trigger: "CREATE",
           byId: dirMap,
         })
       : null;
 
     const initFollowUpDate = resolvedRecipient && !isDnc ? now : undefined;
-    const initFollowUpTime =
-      initFollowUpDate
-        ? input.preferredContactTiming?.trim() || getDefaultInitialFollowUpTime(initFollowUpDate)
-        : undefined;
+    const initFollowUpTime = initFollowUpDate
+      ? input.preferredContactTiming?.trim() ||
+        getDefaultInitialFollowUpTime(initFollowUpDate)
+      : undefined;
     const initFollowUpAt =
       initFollowUpDate && initFollowUpTime
-        ? zonedDateTimeToUtcDate(initFollowUpDate, initFollowUpTime) || initFollowUpDate
+        ? zonedDateTimeToUtcDate(initFollowUpDate, initFollowUpTime) ||
+          initFollowUpDate
         : undefined;
 
     const enquiry = new Enquiry({
@@ -3001,17 +3559,30 @@ export class MarketingManagerService {
       remark: input.remark?.trim() || undefined,
       description: input.description?.trim() || undefined,
       source: safeSource,
-      preferredContactMethod: input.preferredContactMethod || 'CALL',
+      preferredContactMethod: input.preferredContactMethod || "CALL",
       preferredContactTiming: input.preferredContactTiming?.trim() || undefined,
-      status: 'ACTIVE',
+      status: "ACTIVE",
       isActive: true,
       isDoNotContact: Boolean(isDnc),
-      currentStage: 'FOLLOW_UP',
-      assignedTo: resolvedRecipient ? new Types.ObjectId(resolvedRecipient.id) : null,
+      currentStage: "FOLLOW_UP",
+      assignedTo: resolvedRecipient
+        ? new Types.ObjectId(resolvedRecipient.id)
+        : null,
       isAssignmentLocked: Boolean(resolvedRecipient),
-      assignedBy: attribution && !attribution.isSystem ? new Types.ObjectId(actor.id) : null,
-      assignedByName: attribution ? (attribution.isSystem ? 'System' : actor.name) : undefined,
-      assignedByRole: attribution ? (attribution.isSystem ? 'SYSTEM' : 'MARKETING_MANAGER') : undefined,
+      assignedBy:
+        attribution && !attribution.isSystem
+          ? new Types.ObjectId(actor.id)
+          : null,
+      assignedByName: attribution
+        ? attribution.isSystem
+          ? "System"
+          : actor.name
+        : undefined,
+      assignedByRole: attribution
+        ? attribution.isSystem
+          ? "SYSTEM"
+          : "MARKETING_MANAGER"
+        : undefined,
       assignmentSource: attribution?.assignmentSource,
       assignmentType: attribution?.assignmentType,
       assignmentMethod: resolvedRecipient ? resolvedMethod : undefined,
@@ -3021,7 +3592,7 @@ export class MarketingManagerService {
       unassignedReason,
       createdById: new Types.ObjectId(actor.id),
       createdByName: actor.name,
-      leadOrigin: 'MANUAL',
+      leadOrigin: "MANUAL",
       ...(initFollowUpDate
         ? {
             nextFollowUpDate: initFollowUpDate,
@@ -3042,7 +3613,10 @@ export class MarketingManagerService {
         assignedToName: resolvedRecipient.name,
         assignedToRole: resolvedRecipient.role,
         attribution,
-        reason: resolvedMethod === 'ROUND_ROBIN' ? 'MARKETING_MANAGER_ROUND_ROBIN' : 'MARKETING_MANAGER_MANUAL_CREATE',
+        reason:
+          resolvedMethod === "ROUND_ROBIN"
+            ? "MARKETING_MANAGER_ROUND_ROBIN"
+            : "MARKETING_MANAGER_MANUAL_CREATE",
         assignedAt: now,
       });
 
@@ -3052,15 +3626,17 @@ export class MarketingManagerService {
             enquiryId: enquiry._id,
             assignedTo: new Types.ObjectId(resolvedRecipient.id),
             purpose:
-              input.preferredContactMethod === 'EMAIL'
-                ? 'EMAIL'
-                : input.preferredContactMethod === 'WHATSAPP'
-                  ? 'WHATSAPP'
-                  : 'CALL',
+              input.preferredContactMethod === "EMAIL"
+                ? "EMAIL"
+                : input.preferredContactMethod === "WHATSAPP"
+                  ? "WHATSAPP"
+                  : "CALL",
             followUpDate: initFollowUpDate || now,
-            followUpTime: initFollowUpTime || getDefaultInitialFollowUpTime(now),
-            notes: 'Initial pending follow-up task (Marketing Manager lead creation)',
-            status: 'PENDING',
+            followUpTime:
+              initFollowUpTime || getDefaultInitialFollowUpTime(now),
+            notes:
+              "Initial pending follow-up task (Marketing Manager lead creation)",
+            status: "PENDING",
             isInitialTask: true,
           });
           await task.save();
@@ -3072,8 +3648,8 @@ export class MarketingManagerService {
       await notificationService
         .createNotification({
           recipient: resolvedRecipient.id,
-          type: 'LEAD_ASSIGNED',
-          title: 'New Lead Assigned',
+          type: "LEAD_ASSIGNED",
+          title: "New Lead Assigned",
           message: `Lead ${formatLeadCode(enquiry)} (${enquiry.name}) has been assigned to you.`,
         })
         .catch(() => undefined);
@@ -3083,15 +3659,15 @@ export class MarketingManagerService {
       created: true,
       message: resolvedRecipient
         ? `Lead created and assigned to ${resolvedRecipient.name}.`
-        : 'Lead created successfully and added to the Manual Unassigned Leads pool.',
+        : "Lead created successfully and added to the Manual Unassigned Leads pool.",
       lead: {
-        id: toIdStr(enquiry._id) || '',
+        id: toIdStr(enquiry._id) || "",
         leadId: formatLeadCode(enquiry),
         customerName: enquiry.name,
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
         leadSource: safeSource,
-        assignmentStatus: resolvedRecipient ? 'ASSIGNED' : 'UNASSIGNED',
+        assignmentStatus: resolvedRecipient ? "ASSIGNED" : "UNASSIGNED",
         isUnassigned: !resolvedRecipient,
         assigneeName: resolvedRecipient ? resolvedRecipient.name : null,
         createdAt: (enquiry.createdAt || now).toISOString(),
@@ -3115,7 +3691,7 @@ export class MarketingManagerService {
       endDate?: string;
       page?: number;
       limit?: number;
-    }
+    },
   ): Promise<{
     pool: MmLeadPool;
     counts: {
@@ -3131,41 +3707,60 @@ export class MarketingManagerService {
   }> {
     assertMarketingManager(actor);
     const pool: MmLeadPool =
-      String(query.pool || 'MANUAL').trim().toUpperCase() === 'BULK_UPLOADED'
-        ? 'BULK_UPLOADED'
-        : 'MANUAL';
+      String(query.pool || "MANUAL")
+        .trim()
+        .toUpperCase() === "BULK_UPLOADED"
+        ? "BULK_UPLOADED"
+        : "MANUAL";
 
     const allowedLimits = new Set([10, 25, 50]);
     const parsedLimit = Number(query.limit || 10);
     const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
-    const page = Math.max(1, Number.parseInt(String(query.page || '1'), 10) || 1);
+    const page = Math.max(
+      1,
+      Number.parseInt(String(query.page || "1"), 10) || 1,
+    );
 
     const poolFilter = buildEligiblePoolMongoFilter(pool);
     const andClauses: Record<string, any>[] = [poolFilter];
 
     if (query.customerName && query.customerName.trim()) {
-      const escaped = query.customerName.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      andClauses.push({ name: { $regex: escaped, $options: 'i' } });
+      const escaped = query.customerName
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      andClauses.push({ name: { $regex: escaped, $options: "i" } });
     }
     if (query.leadSource && query.leadSource.trim()) {
-      const escaped = query.leadSource.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-      andClauses.push({ source: { $regex: escaped, $options: 'i' } });
+      const escaped = query.leadSource
+        .trim()
+        .replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      andClauses.push({ source: { $regex: escaped, $options: "i" } });
     }
-    if (query.startDate && isValidIstDateKey(query.startDate) && query.endDate && isValidIstDateKey(query.endDate)) {
+    if (
+      query.startDate &&
+      isValidIstDateKey(query.startDate) &&
+      query.endDate &&
+      isValidIstDateKey(query.endDate)
+    ) {
       const bounds = getIstRangeBounds(query.startDate, query.endDate);
-      andClauses.push({ createdAt: { $gte: bounds.startUtc, $lt: bounds.endExclusiveUtc } });
+      andClauses.push({
+        createdAt: { $gte: bounds.startUtc, $lt: bounds.endExclusiveUtc },
+      });
     }
 
-    const mongoQuery = andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
+    const mongoQuery =
+      andClauses.length === 1 ? andClauses[0] : { $and: andClauses };
 
     let q: any = Enquiry.find(mongoQuery);
-    if (typeof q?.select === 'function') {
-      q = q.select('_id enquiryId name source importId leadOrigin status isActive isDoNotContact assignedTo createdAt automationMetadata unassignedReason');
+    if (typeof q?.select === "function") {
+      q = q.select(
+        "_id enquiryId name source importId leadOrigin status isActive isDoNotContact assignedTo createdAt automationMetadata unassignedReason",
+      );
     }
-    if (typeof q?.sort === 'function') {
+    if (typeof q?.sort === "function") {
       q = q.sort({ createdAt: 1, _id: 1 });
     }
-    if (typeof q?.lean === 'function') q = q.lean();
+    if (typeof q?.lean === "function") q = q.lean();
 
     const [rawDocs, poolCounts] = await Promise.all([
       q,
@@ -3174,31 +3769,51 @@ export class MarketingManagerService {
 
     // Defensive post-filter guarantees mock/legacy safety (never leak automation or unverified origin)
     let eligible = (rawDocs || []).filter((doc: any) =>
-      pool === 'BULK_UPLOADED'
+      pool === "BULK_UPLOADED"
         ? isEligibleBulkUnassignedDoc(doc)
-        : isEligibleManualUnassignedDoc(doc)
+        : isEligibleManualUnassignedDoc(doc),
     );
 
     if (query.leadId && query.leadId.trim()) {
       const qLeadId = query.leadId.trim().toLowerCase();
-      eligible = eligible.filter((d: any) => formatLeadCode(d).toLowerCase().includes(qLeadId));
+      eligible = eligible.filter((d: any) =>
+        formatLeadCode(d).toLowerCase().includes(qLeadId),
+      );
     }
 
     if (query.customerName && query.customerName.trim()) {
       const qName = query.customerName.trim().toLowerCase();
-      eligible = eligible.filter((d: any) => String(d.name || '').toLowerCase().includes(qName));
+      eligible = eligible.filter((d: any) =>
+        String(d.name || "")
+          .toLowerCase()
+          .includes(qName),
+      );
     }
 
     if (query.leadSource && query.leadSource.trim()) {
       const qSrc = query.leadSource.trim().toLowerCase();
-      eligible = eligible.filter((d: any) => String(d.source || '').toLowerCase().includes(qSrc));
+      eligible = eligible.filter((d: any) =>
+        String(d.source || "")
+          .toLowerCase()
+          .includes(qSrc),
+      );
     }
 
-    if (query.startDate && isValidIstDateKey(query.startDate) && query.endDate && isValidIstDateKey(query.endDate)) {
+    if (
+      query.startDate &&
+      isValidIstDateKey(query.startDate) &&
+      query.endDate &&
+      isValidIstDateKey(query.endDate)
+    ) {
       const bounds = getIstRangeBounds(query.startDate, query.endDate);
       eligible = eligible.filter((d: any) => {
         const dt = d.createdAt ? new Date(d.createdAt) : null;
-        return Boolean(dt && !isNaN(dt.getTime()) && dt >= bounds.startUtc && dt < bounds.endExclusiveUtc);
+        return Boolean(
+          dt &&
+          !isNaN(dt.getTime()) &&
+          dt >= bounds.startUtc &&
+          dt < bounds.endExclusiveUtc,
+        );
       });
     }
 
@@ -3212,22 +3827,30 @@ export class MarketingManagerService {
       counts: {
         manual: poolCounts.manualUnassignedLeads,
         bulkUploaded: poolCounts.bulkUploadedUnassignedLeads,
-        totalAvailable: poolCounts.manualUnassignedLeads + poolCounts.bulkUploadedUnassignedLeads,
+        totalAvailable:
+          poolCounts.manualUnassignedLeads +
+          poolCounts.bulkUploadedUnassignedLeads,
       },
       total,
       page: safePage,
       limit,
       totalPages,
       rows: slice.map((d: any) => ({
-        id: toIdStr(d._id ?? d.id) || '',
+        id: toIdStr(d._id ?? d.id) || "",
         leadId: formatLeadCode(d),
-        customerName: typeof d.name === 'string' && d.name.trim() ? d.name.trim() : 'Customer',
+        customerName:
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : "Customer",
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
-        leadSource: typeof d.source === 'string' && d.source.trim() ? d.source.trim() : 'Direct',
+        leadSource:
+          typeof d.source === "string" && d.source.trim()
+            ? d.source.trim()
+            : "Direct",
         pool,
         createdDate: d.createdAt ? new Date(d.createdAt).toISOString() : null,
-        assignmentStatus: 'UNASSIGNED',
+        assignmentStatus: "UNASSIGNED",
       })),
     };
   }
@@ -3239,26 +3862,38 @@ export class MarketingManagerService {
     managerId: string | null;
   }> {
     if (!recipientId || !Types.ObjectId.isValid(recipientId)) {
-      throw new MarketingManagerHttpError(400, 'Invalid recipient employee ID.');
+      throw new MarketingManagerHttpError(
+        400,
+        "Invalid recipient employee ID.",
+      );
     }
 
-    const doc: any = await User.findById(recipientId).select('_id name role isActive managerId').lean();
+    const doc: any = await User.findById(recipientId)
+      .select("_id name role isActive managerId")
+      .lean();
     if (!doc) {
-      throw new MarketingManagerHttpError(404, 'Recipient employee not found.');
+      throw new MarketingManagerHttpError(404, "Recipient employee not found.");
     }
     if (doc.isActive === false) {
-      throw new MarketingManagerHttpError(400, 'Cannot assign leads to an inactive employee.');
+      throw new MarketingManagerHttpError(
+        400,
+        "Cannot assign leads to an inactive employee.",
+      );
     }
-    if (doc.role !== 'MANAGER' && doc.role !== 'TEAM_LEADER' && doc.role !== 'SALES') {
+    if (
+      doc.role !== "MANAGER" &&
+      doc.role !== "TEAM_LEADER" &&
+      doc.role !== "SALES"
+    ) {
       throw new MarketingManagerHttpError(
         403,
-        'Leads can only be assigned to active Managers, Team Leaders, or Sales Agents.'
+        "Leads can only be assigned to active Managers, Team Leaders, or Sales Agents.",
       );
     }
 
     return {
       id: toIdStr(doc._id ?? doc.id) || recipientId,
-      name: doc.name || 'Employee',
+      name: doc.name || "Employee",
       role: doc.role,
       managerId: toIdStr(doc.managerId),
     };
@@ -3270,31 +3905,45 @@ export class MarketingManagerService {
   private async claimSingleLeadAtomically(params: {
     actor: AuthUser;
     leadId: string;
-    recipient: { id: string; name: string; role: SalesHierarchyRole; managerId: string | null };
+    recipient: {
+      id: string;
+      name: string;
+      role: SalesHierarchyRole;
+      managerId: string | null;
+    };
     dirMap: Map<string, DirectoryUserNode>;
-    method: 'MANUAL' | 'BULK_ASSIGN';
+    method: "MANUAL" | "BULK_ASSIGN";
     idempotencyKey?: string;
     pool?: MmLeadPool;
-  }): Promise<'ASSIGNED' | 'SKIPPED' | 'DENIED'> {
-    const { actor, leadId, recipient, dirMap, method, idempotencyKey, pool } = params;
-    if (!Types.ObjectId.isValid(leadId)) return 'DENIED';
+  }): Promise<"ASSIGNED" | "SKIPPED" | "DENIED"> {
+    const { actor, leadId, recipient, dirMap, method, idempotencyKey, pool } =
+      params;
+    if (!Types.ObjectId.isValid(leadId)) return "DENIED";
 
     // Pre-check origin and unassigned status so we return clear DENIED for automation/assigned
     const existing: any = await Enquiry.findById(leadId)
-      .select('_id name assignedTo status isActive isDoNotContact leadOrigin importId automationMetadata source unassignedReason')
+      .select(
+        "_id name assignedTo status isActive isDoNotContact leadOrigin importId automationMetadata source unassignedReason",
+      )
       .lean();
-    if (!existing) return 'SKIPPED';
-    if (existing.assignedTo) return 'DENIED';
-    if (isAutomationEnquiryDoc(existing)) return 'DENIED';
-    if (existing.leadOrigin !== 'MANUAL') return 'DENIED';
-    if (existing.status !== 'ACTIVE' || existing.isActive === false || existing.isDoNotContact === true) {
-      return 'DENIED';
+    if (!existing) return "SKIPPED";
+    if (existing.assignedTo) return "DENIED";
+    if (isAutomationEnquiryDoc(existing)) return "DENIED";
+    if (existing.leadOrigin !== "MANUAL") return "DENIED";
+    if (
+      existing.status !== "ACTIVE" ||
+      existing.isActive === false ||
+      existing.isDoNotContact === true
+    ) {
+      return "DENIED";
     }
-    const isBulk = typeof existing.importId === 'string' && existing.importId.trim().length > 0;
-    if (pool === 'MANUAL' && isBulk) return 'DENIED';
-    if (pool === 'BULK_UPLOADED' && !isBulk) return 'DENIED';
+    const isBulk =
+      typeof existing.importId === "string" &&
+      existing.importId.trim().length > 0;
+    if (pool === "MANUAL" && isBulk) return "DENIED";
+    if (pool === "BULK_UPLOADED" && !isBulk) return "DENIED";
 
-    const resolvedPool: MmLeadPool = isBulk ? 'BULK_UPLOADED' : 'MANUAL';
+    const resolvedPool: MmLeadPool = isBulk ? "BULK_UPLOADED" : "MANUAL";
     const poolFilter = buildEligiblePoolMongoFilter(resolvedPool);
     const now = new Date();
     const attribution = resolveAssignmentAttribution({
@@ -3303,7 +3952,7 @@ export class MarketingManagerService {
       assigneeManagerId: recipient.managerId,
       previousAssignedTo: null,
       method,
-      trigger: method === 'BULK_ASSIGN' ? 'BULK_ASSIGN' : 'ASSIGN',
+      trigger: method === "BULK_ASSIGN" ? "BULK_ASSIGN" : "ASSIGN",
       byId: dirMap,
     });
 
@@ -3319,7 +3968,7 @@ export class MarketingManagerService {
             isAssignmentLocked: true,
             assignedBy: new Types.ObjectId(actor.id),
             assignedByName: actor.name,
-            assignedByRole: 'MARKETING_MANAGER',
+            assignedByRole: "MARKETING_MANAGER",
             assignmentSource: attribution.assignmentSource,
             assignmentType: attribution.assignmentType,
             assignmentMethod: method,
@@ -3329,7 +3978,7 @@ export class MarketingManagerService {
             unassignedReason: null,
           },
         },
-        opts
+        opts,
       );
 
       if (!updated) return null;
@@ -3342,9 +3991,11 @@ export class MarketingManagerService {
         assignedToName: recipient.name,
         assignedToRole: recipient.role,
         attribution,
-        reason: 'MARKETING_MANAGER_DISTRIBUTION',
+        reason: "MARKETING_MANAGER_DISTRIBUTION",
         assignedAt: now,
-        idempotencyKey: idempotencyKey ? `${idempotencyKey}:${leadId}` : undefined,
+        idempotencyKey: idempotencyKey
+          ? `${idempotencyKey}:${leadId}`
+          : undefined,
         session,
       });
 
@@ -3356,18 +4007,25 @@ export class MarketingManagerService {
         const task = new FollowUpTask({
           enquiryId: updated._id,
           assignedTo: new Types.ObjectId(recipient.id),
-          purpose: 'CALL',
+          purpose: "CALL",
           followUpDate: initDate,
           followUpTime: initTime,
-          notes: 'Initial pending follow-up task (Marketing Manager assignment)',
-          status: 'PENDING',
+          notes:
+            "Initial pending follow-up task (Marketing Manager assignment)",
+          status: "PENDING",
           isInitialTask: true,
         });
         await task.save(sessionOpt);
         await Enquiry.updateOne(
           { _id: updated._id, nextFollowUpAt: { $exists: false } },
-          { $set: { nextFollowUpDate: initDate, nextFollowUpTime: initTime, nextFollowUpAt: initAt } },
-          sessionOpt
+          {
+            $set: {
+              nextFollowUpDate: initDate,
+              nextFollowUpTime: initTime,
+              nextFollowUpAt: initAt,
+            },
+          },
+          sessionOpt,
         ).catch(() => undefined);
       } catch {
         // Ignore duplicate initial task races
@@ -3378,10 +4036,10 @@ export class MarketingManagerService {
           enquiryId: updated._id,
           performedBy: new Types.ObjectId(actor.id),
           performedByName: actor.name,
-          actorRole: 'MARKETING_MANAGER',
+          actorRole: "MARKETING_MANAGER",
           isSystem: false,
           managerId: attribution.managerId,
-          type: 'ASSIGNMENT_CHANGED',
+          type: "ASSIGNMENT_CHANGED",
           note: `Lead assigned to ${recipient.name} by Marketing Manager ${actor.name}`,
           metadata: {
             newAssigneeId: recipient.id,
@@ -3398,19 +4056,19 @@ export class MarketingManagerService {
       return updated;
     });
 
-    if (!claimed) return 'SKIPPED';
+    if (!claimed) return "SKIPPED";
 
     // Best-effort notification without any raw contact PII
     await notificationService
       .createNotification({
         recipient: recipient.id,
-        type: 'LEAD_ASSIGNED',
-        title: 'New Lead Assigned',
+        type: "LEAD_ASSIGNED",
+        title: "New Lead Assigned",
         message: `Lead ${formatLeadCode(existing)} (${existing.name}) has been assigned to you by ${actor.name}.`,
       })
       .catch(() => undefined);
 
-    return 'ASSIGNED';
+    return "ASSIGNED";
   }
 
   /**
@@ -3418,12 +4076,19 @@ export class MarketingManagerService {
    */
   async assignSingleLead(
     actor: AuthUser,
-    input: { leadId: string; recipientId: string; idempotencyKey?: string }
+    input: { leadId: string; recipientId: string; idempotencyKey?: string },
   ): Promise<{ assigned: boolean; message: string; leadId: string }> {
     assertMarketingManager(actor);
     pruneIdempotencyCache();
-    if (input.idempotencyKey && completedIdempotencyResults.has(`${actor.id}:single:${input.idempotencyKey}`)) {
-      return completedIdempotencyResults.get(`${actor.id}:single:${input.idempotencyKey}`)!.result;
+    if (
+      input.idempotencyKey &&
+      completedIdempotencyResults.has(
+        `${actor.id}:single:${input.idempotencyKey}`,
+      )
+    ) {
+      return completedIdempotencyResults.get(
+        `${actor.id}:single:${input.idempotencyKey}`,
+      )!.result;
     }
 
     const recipient = await this.validateAssignmentRecipient(input.recipientId);
@@ -3433,20 +4098,20 @@ export class MarketingManagerService {
       leadId: input.leadId,
       recipient,
       dirMap,
-      method: 'MANUAL',
+      method: "MANUAL",
       idempotencyKey: input.idempotencyKey,
     });
 
-    if (outcome === 'DENIED') {
+    if (outcome === "DENIED") {
       throw new MarketingManagerHttpError(
         403,
-        'Lead is not eligible for assignment. Assigned, automation, closed, or legacy unverified leads cannot be assigned or reassigned.'
+        "Lead is not eligible for assignment. Assigned, automation, closed, or legacy unverified leads cannot be assigned or reassigned.",
       );
     }
-    if (outcome === 'SKIPPED') {
+    if (outcome === "SKIPPED") {
       throw new MarketingManagerHttpError(
         409,
-        'Lead is no longer available (already assigned by another user).'
+        "Lead is no longer available (already assigned by another user).",
       );
     }
 
@@ -3456,10 +4121,13 @@ export class MarketingManagerService {
       message: `Lead assigned successfully to ${recipient.name}.`,
     };
     if (input.idempotencyKey) {
-      completedIdempotencyResults.set(`${actor.id}:single:${input.idempotencyKey}`, {
-        expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
-        result,
-      });
+      completedIdempotencyResults.set(
+        `${actor.id}:single:${input.idempotencyKey}`,
+        {
+          expiresAt: Date.now() + IDEMPOTENCY_TTL_MS,
+          result,
+        },
+      );
     }
     return result;
   }
@@ -3469,7 +4137,12 @@ export class MarketingManagerService {
    */
   async assignSelectedLeads(
     actor: AuthUser,
-    input: { leadIds: string[]; recipientId: string; pool?: MmLeadPool; idempotencyKey?: string }
+    input: {
+      leadIds: string[];
+      recipientId: string;
+      pool?: MmLeadPool;
+      idempotencyKey?: string;
+    },
   ): Promise<{
     requestedCount: number;
     assignedCount: number;
@@ -3479,16 +4152,23 @@ export class MarketingManagerService {
   }> {
     assertMarketingManager(actor);
     pruneIdempotencyCache();
-    const cacheKey = input.idempotencyKey ? `${actor.id}:selected:${input.idempotencyKey}` : null;
+    const cacheKey = input.idempotencyKey
+      ? `${actor.id}:selected:${input.idempotencyKey}`
+      : null;
     if (cacheKey && completedIdempotencyResults.has(cacheKey)) {
       return completedIdempotencyResults.get(cacheKey)!.result;
     }
 
     if (!Array.isArray(input.leadIds) || input.leadIds.length === 0) {
-      throw new MarketingManagerHttpError(400, 'Please select at least one lead.');
+      throw new MarketingManagerHttpError(
+        400,
+        "Please select at least one lead.",
+      );
     }
 
-    const uniqueIds = Array.from(new Set(input.leadIds.map((id) => String(id).trim()).filter(Boolean)));
+    const uniqueIds = Array.from(
+      new Set(input.leadIds.map((id) => String(id).trim()).filter(Boolean)),
+    );
     const recipient = await this.validateAssignmentRecipient(input.recipientId);
     const dirMap = await loadEmployeeDirectoryMap();
 
@@ -3503,12 +4183,12 @@ export class MarketingManagerService {
           leadId,
           recipient,
           dirMap,
-          method: 'BULK_ASSIGN',
+          method: "BULK_ASSIGN",
           idempotencyKey: input.idempotencyKey,
           pool: input.pool,
         });
-        if (res === 'ASSIGNED') assignedCount += 1;
-        else if (res === 'SKIPPED') skippedCount += 1;
+        if (res === "ASSIGNED") assignedCount += 1;
+        else if (res === "SKIPPED") skippedCount += 1;
         else failedCount += 1;
       } catch {
         failedCount += 1;
@@ -3541,7 +4221,7 @@ export class MarketingManagerService {
       pool: MmLeadPool;
       allocations: Array<{ recipientId: string; quantity: number }>;
       idempotencyKey?: string;
-    }
+    },
   ): Promise<{
     pool: MmLeadPool;
     totalRequested: number;
@@ -3559,34 +4239,54 @@ export class MarketingManagerService {
   }> {
     assertMarketingManager(actor);
     pruneIdempotencyCache();
-    const cacheKey = input.idempotencyKey ? `${actor.id}:qty:${input.idempotencyKey}` : null;
+    const cacheKey = input.idempotencyKey
+      ? `${actor.id}:qty:${input.idempotencyKey}`
+      : null;
     if (cacheKey && completedIdempotencyResults.has(cacheKey)) {
       return completedIdempotencyResults.get(cacheKey)!.result;
     }
 
-    const pool: MmLeadPool = input.pool === 'BULK_UPLOADED' ? 'BULK_UPLOADED' : 'MANUAL';
+    const pool: MmLeadPool =
+      input.pool === "BULK_UPLOADED" ? "BULK_UPLOADED" : "MANUAL";
     if (!Array.isArray(input.allocations) || input.allocations.length === 0) {
-      throw new MarketingManagerHttpError(400, 'At least one employee allocation row is required.');
+      throw new MarketingManagerHttpError(
+        400,
+        "At least one employee allocation row is required.",
+      );
     }
 
     const seenRecipients = new Set<string>();
     const validatedAllocs: Array<{
-      recipient: { id: string; name: string; role: SalesHierarchyRole; managerId: string | null };
+      recipient: {
+        id: string;
+        name: string;
+        role: SalesHierarchyRole;
+        managerId: string | null;
+      };
       quantity: number;
     }> = [];
     let totalRequested = 0;
 
     for (const row of input.allocations) {
-      const rId = String(row?.recipientId || '').trim();
+      const rId = String(row?.recipientId || "").trim();
       const qty = Number(row?.quantity);
       if (!rId) {
-        throw new MarketingManagerHttpError(400, 'Every allocation row must specify an employee.');
+        throw new MarketingManagerHttpError(
+          400,
+          "Every allocation row must specify an employee.",
+        );
       }
       if (seenRecipients.has(rId)) {
-        throw new MarketingManagerHttpError(400, 'Duplicate recipient rows are not allowed.');
+        throw new MarketingManagerHttpError(
+          400,
+          "Duplicate recipient rows are not allowed.",
+        );
       }
       if (!Number.isInteger(qty) || qty <= 0) {
-        throw new MarketingManagerHttpError(400, 'Quantities must be positive whole numbers.');
+        throw new MarketingManagerHttpError(
+          400,
+          "Quantities must be positive whole numbers.",
+        );
       }
       seenRecipients.add(rId);
       const recipient = await this.validateAssignmentRecipient(rId);
@@ -3597,20 +4297,22 @@ export class MarketingManagerService {
     // Never trust frontend availability — fetch real FIFO eligible pool now
     const poolFilter = buildEligiblePoolMongoFilter(pool);
     let q: any = Enquiry.find(poolFilter);
-    if (typeof q?.select === 'function') {
-      q = q.select('_id createdAt leadOrigin importId status isActive isDoNotContact assignedTo automationMetadata source unassignedReason');
+    if (typeof q?.select === "function") {
+      q = q.select(
+        "_id createdAt leadOrigin importId status isActive isDoNotContact assignedTo automationMetadata source unassignedReason",
+      );
     }
-    if (typeof q?.sort === 'function') {
+    if (typeof q?.sort === "function") {
       q = q.sort({ createdAt: 1, _id: 1 });
     }
-    if (typeof q?.lean === 'function') q = q.lean();
+    if (typeof q?.lean === "function") q = q.lean();
 
     const rawCandidates = (await q) || [];
     const eligibleDocs = rawCandidates
       .filter((d: any) =>
-        pool === 'BULK_UPLOADED'
+        pool === "BULK_UPLOADED"
           ? isEligibleBulkUnassignedDoc(d)
-          : isEligibleManualUnassignedDoc(d)
+          : isEligibleManualUnassignedDoc(d),
       )
       .sort((a: any, b: any) => {
         const tA = a.createdAt ? new Date(a.createdAt).getTime() : 0;
@@ -3622,7 +4324,7 @@ export class MarketingManagerService {
     if (totalRequested > eligibleDocs.length) {
       throw new MarketingManagerHttpError(
         400,
-        `Requested quantity (${totalRequested}) exceeds available eligible ${pool === 'BULK_UPLOADED' ? 'Bulk Uploaded' : 'Manual'} leads (${eligibleDocs.length}).`
+        `Requested quantity (${totalRequested}) exceeds available eligible ${pool === "BULK_UPLOADED" ? "Bulk Uploaded" : "Manual"} leads (${eligibleDocs.length}).`,
       );
     }
 
@@ -3645,20 +4347,20 @@ export class MarketingManagerService {
 
       while (assigned < alloc.quantity && cursor < eligibleDocs.length) {
         const candidate = eligibleDocs[cursor++];
-        const leadId = toIdStr(candidate._id ?? candidate.id) || '';
+        const leadId = toIdStr(candidate._id ?? candidate.id) || "";
         const res = await this.claimSingleLeadAtomically({
           actor,
           leadId,
           recipient: alloc.recipient,
           dirMap,
-          method: 'BULK_ASSIGN',
+          method: "BULK_ASSIGN",
           idempotencyKey: input.idempotencyKey,
           pool,
         });
-        if (res === 'ASSIGNED') {
+        if (res === "ASSIGNED") {
           assigned += 1;
           totalAssigned += 1;
-        } else if (res === 'SKIPPED') {
+        } else if (res === "SKIPPED") {
           skipped += 1;
           totalSkipped += 1;
         } else {
@@ -3677,7 +4379,9 @@ export class MarketingManagerService {
 
     const poolsAfter = await this.countEligibleUnassignedPools();
     const remainingAvailable =
-      pool === 'BULK_UPLOADED' ? poolsAfter.bulkUploadedUnassignedLeads : poolsAfter.manualUnassignedLeads;
+      pool === "BULK_UPLOADED"
+        ? poolsAfter.bulkUploadedUnassignedLeads
+        : poolsAfter.manualUnassignedLeads;
 
     const result = {
       pool,

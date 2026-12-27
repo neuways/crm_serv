@@ -1,23 +1,24 @@
 import { Types } from "mongoose";
-import { SERPAPI_LEAD_SOURCE, Enquiry } from "../../../models/enquiry.model.js";
+import { Enquiry } from "../../../models/enquiry.model.js";
 import { enquiryService } from "../../../services/enquiry.service.js";
 import { sanitizeErrorMessage } from "../../../config/db.js";
 import {
   AutomationProspect,
   IAutomationProspect,
 } from "../models/automation-prospect.model.js";
-import { resolveBusinessLocationDetails } from "./lead-normalization.service.js";
 
 export interface ImportSingleResult {
   prospectId: string;
   outcome: "IMPORTED" | "DUPLICATE" | "DNC_BLOCKED" | "REVIEW_REQUIRED" | "FAILED" | "SKIPPED";
   crmLeadId?: string;
+  addedToPool?: boolean;
   reason?: string;
 }
 
 export interface ImportBatchResult {
   attempted: number;
   imported: number;
+  addedToPool?: number;
   duplicates: number;
   dncBlocked: number;
   reviewRequired: number;
@@ -29,10 +30,15 @@ export interface ImportBatchResult {
 
 export class LeadImportService {
   /**
-   * Imports a single eligible AutomationProspect into the existing CRM Unassigned Leads queue
-   * via enquiryService.createAutomationUnassignedEnquiry().
-   * Idempotent & recovery-safe: if a previous crash saved the Enquiry before updating the
-   * AutomationProspect, it links the existing Enquiry instead of creating a duplicate.
+   * Promotes a single eligible AutomationProspect into the separate Automation Leads calling pool.
+   *
+   * APPROVED SEPARATION RULE:
+   * - NEVER creates a CRM Enquiry document.
+   * - NEVER assigns contacts to CRM employees.
+   * - NEVER generates FollowUpTask, EnquiryActivity, or FCM lead-assignment notifications.
+   * - Enforces DNC checks, verification gates, and active CRM duplicate awareness.
+   * - A genuine CRM Enquiry is created ONLY after a Sales Agent calls the contact, confirms
+   *   property interest, and submits the New Lead Enquiry form manually.
    */
   async importProspectById(prospectId: string): Promise<ImportSingleResult> {
     if (!Types.ObjectId.isValid(prospectId)) {
@@ -52,16 +58,25 @@ export class LeadImportService {
       };
     }
 
-    if (existing.importStatus === "IMPORTED" && existing.crmLeadId) {
+    if (existing.conversionStatus === "CONVERTED" && existing.convertedEnquiryId) {
       return {
         prospectId,
         outcome: "SKIPPED",
-        crmLeadId: existing.crmLeadId.toString(),
-        reason: "Prospect already imported.",
+        crmLeadId: existing.convertedEnquiryId.toString(),
+        reason: "Prospect already converted into a genuine CRM enquiry.",
       };
     }
 
-    // Phase 2 verification gate: Buyer Requirements and Expansion Prospects require ADMIN_VERIFIED
+    if (existing.inAutomationPool === true) {
+      return {
+        prospectId,
+        outcome: "SKIPPED",
+        addedToPool: false,
+        reason: "Prospect is already in the Automation Leads pool.",
+      };
+    }
+
+    // Verification gate: Buyer Requirements and Expansion Prospects require ADMIN_VERIFIED
     const leadType = existing.leadType || "RAW_BUSINESS_CONTACT";
     const verificationStatus = existing.verificationStatus || "UNVERIFIED";
     if (
@@ -71,7 +86,7 @@ export class LeadImportService {
       return {
         prospectId,
         outcome: "SKIPPED",
-        reason: `Lead must be marked ADMIN_VERIFIED before importing ${leadType}.`,
+        reason: `Lead must be marked ADMIN_VERIFIED before adding ${leadType} to the Automation Leads pool.`,
       };
     }
 
@@ -79,15 +94,19 @@ export class LeadImportService {
       return {
         prospectId,
         outcome: "SKIPPED",
-        reason: `Lead marked as ${verificationStatus} cannot be imported.`,
+        reason: `Lead marked as ${verificationStatus} cannot be added to the Automation Leads pool.`,
       };
     }
 
-    if (existing.importStatus !== "ELIGIBLE" && existing.importStatus !== "FAILED") {
+    if (
+      existing.importStatus !== "ELIGIBLE" &&
+      existing.importStatus !== "FAILED" &&
+      existing.importStatus !== "IMPORTED"
+    ) {
       return {
         prospectId,
         outcome: "SKIPPED",
-        reason: `Prospect status "${existing.importStatus}" is not eligible for automatic import.`,
+        reason: `Prospect status "${existing.importStatus}" is not eligible for the Automation Leads pool.`,
       };
     }
 
@@ -97,7 +116,8 @@ export class LeadImportService {
         {
           $set: {
             importStatus: "MISSING_PHONE",
-            validationReason: "Normalized phone number missing at import time.",
+            inAutomationPool: false,
+            validationReason: "Normalized phone number missing at pool promotion time.",
           },
         },
       );
@@ -108,44 +128,17 @@ export class LeadImportService {
       };
     }
 
-    return this.executeAtomicImport(existing);
+    return this.executeAtomicPoolPromotion(existing);
   }
 
-  private async executeAtomicImport(prospect: IAutomationProspect): Promise<ImportSingleResult> {
+  private async executeAtomicPoolPromotion(prospect: IAutomationProspect): Promise<ImportSingleResult> {
     const prospectId = prospect._id.toString();
 
-    // Recovery check: if a prior crashed attempt already persisted an Enquiry for this exact prospectId
-    const recoveredEnquiry = await Enquiry.findOne({
-      "automationMetadata.prospectId": prospectId,
-    })
-      .select("_id")
-      .lean();
-    if (recoveredEnquiry?._id) {
-      await AutomationProspect.updateOne(
-        { _id: prospect._id },
-        {
-          $set: {
-            importStatus: "IMPORTED",
-            crmLeadId: recoveredEnquiry._id,
-            importedAt: prospect.importedAt || new Date(),
-            lastError: undefined,
-          },
-        },
-      );
-      return {
-        prospectId,
-        outcome: "IMPORTED",
-        crmLeadId: recoveredEnquiry._id.toString(),
-        reason: "Recovered linkage to previously created CRM lead.",
-      };
-    }
-
-    // Atomic attempt increment prevents double-execution across overlapping workers
     const claimed = await AutomationProspect.findOneAndUpdate(
       {
         _id: prospect._id,
-        importStatus: { $in: ["ELIGIBLE", "FAILED"] },
-        crmLeadId: null,
+        inAutomationPool: { $ne: true },
+        conversionStatus: { $ne: "CONVERTED" },
       },
       {
         $inc: { importAttempts: 1 },
@@ -157,107 +150,23 @@ export class LeadImportService {
       return {
         prospectId,
         outcome: "SKIPPED",
-        reason: "Prospect is already imported or claimed by another operation.",
+        reason: "Prospect is already in the pool, converted, or claimed by another worker.",
       };
     }
 
     try {
-      const importTimestamp = new Date();
-      const locInfo = resolveBusinessLocationDetails({
-        businessAddress: claimed.businessAddress,
-        city: claimed.city,
-        state: claimed.state,
-        businessLocality: claimed.businessLocality,
-        interestedLocation: claimed.interestedLocation,
-        searchLocation: claimed.searchLocation,
-      });
-      const parsedLocality = locInfo.businessLocality;
-      const result = await enquiryService.createAutomationUnassignedEnquiry({
-        businessName: claimed.businessName,
-        mobile: claimed.normalizedPhone!,
-        source: SERPAPI_LEAD_SOURCE,
-        automationMetadata: {
-          provider: claimed.provider,
-          searchEngine: claimed.searchEngineLabel,
-          externalRecordId: claimed.placeId || claimed.dataId || claimed.cid,
-          automationProspectId: prospectId,
-          automationRunId: claimed.runId,
-          businessName: claimed.businessName,
-          businessLocality: parsedLocality,
-          requestedLocation: claimed.searchLocation,
-          googlePlaceId: claimed.placeId,
-          importedAt: importTimestamp,
-          prospectType: claimed.leadType || "RAW_BUSINESS_CONTACT",
-          email: claimed.email,
-          leadType: claimed.leadType || "RAW_BUSINESS_CONTACT",
-          sourceSubtype: claimed.sourceSubtype || "EXISTING_BUSINESS_LISTING",
-          propertyType: claimed.propertyType || "UNKNOWN",
-          requirementType: claimed.requirementType || "UNKNOWN",
-          originalSourceUrl: claimed.originalSourceUrl,
-          sourceDomain: claimed.sourceDomain,
-          evidenceExcerpt: claimed.evidenceExcerpt,
-          publishedDate: claimed.publishedDate,
-          verificationStatus: claimed.verificationStatus || "UNVERIFIED",
-          placeId: claimed.placeId,
-          dataId: claimed.dataId,
-          cid: claimed.cid,
-          businessCategory: claimed.businessCategory,
-          businessAddress: claimed.businessAddress,
-          city: claimed.city,
-          state: claimed.state,
-          website: claimed.website,
-          googleMapsUrl: claimed.googleMapsUrl,
-          rating: claimed.rating,
-          reviewCount: claimed.reviewCount,
-          searchKeyword: claimed.searchKeyword,
-          searchLocation: claimed.searchLocation,
-          originalPhone: claimed.originalPhone,
-          fetchedAt: claimed.fetchedAt,
-          runId: claimed.runId,
-          prospectId,
-        },
-      });
+      const normalizedMobile = claimed.normalizedPhone!;
 
-      if (result.success && "enquiry" in result && result.enquiry?._id) {
-        const crmLeadId = result.enquiry._id as Types.ObjectId;
-        await AutomationProspect.updateOne(
-          { _id: claimed._id },
-          {
-            $set: {
-              importStatus: "IMPORTED",
-              crmLeadId,
-              importedAt: importTimestamp,
-              lastError: undefined,
-            },
-          },
-        );
-        return {
-          prospectId,
-          outcome: "IMPORTED",
-          crmLeadId: crmLeadId.toString(),
-        };
-      }
-
-      const dupResult = result as {
-        responseCode?: string;
-        message?: string;
-        isDncRestricted?: boolean;
-        matchedEnquiries?: Array<{ id?: string }>;
-      };
-      const matchedIdRaw = dupResult.matchedEnquiries?.[0]?.id;
-      const matchedLeadId =
-        matchedIdRaw && Types.ObjectId.isValid(matchedIdRaw)
-          ? new Types.ObjectId(matchedIdRaw)
-          : null;
-
-      if (dupResult.isDncRestricted || dupResult.responseCode === "DNC_RESTRICTED") {
+      // 1. Preserve DNC restriction — blocked contacts must never enter calling export/pool
+      const isDnc = await enquiryService.isMobileDncRestricted(normalizedMobile);
+      if (isDnc) {
         await AutomationProspect.updateOne(
           { _id: claimed._id },
           {
             $set: {
               importStatus: "DNC_BLOCKED",
-              duplicateReason: dupResult.message || "Blocked by DNC restriction.",
-              matchedLeadId,
+              inAutomationPool: false,
+              duplicateReason: "Blocked by Do Not Contact restriction.",
               matchedSource: "ENQUIRY_SERVICE_DNC",
               lastError: undefined,
             },
@@ -266,46 +175,62 @@ export class LeadImportService {
         return {
           prospectId,
           outcome: "DNC_BLOCKED",
-          reason: dupResult.message || "Blocked by DNC restriction.",
+          reason: "Blocked by DNC restriction.",
         };
       }
 
-      if (dupResult.responseCode === "IDENTITY_CONFLICT") {
+      // 2. Check if this mobile already belongs to an active genuine CRM Enquiry (avoid re-calling active customers)
+      const existingActiveCrm = await Enquiry.findOne({
+        normalizedMobile,
+        status: "ACTIVE",
+        isActive: { $ne: false },
+        assignedTo: { $ne: null },
+      })
+        .select("_id")
+        .lean();
+
+      if (existingActiveCrm?._id) {
         await AutomationProspect.updateOne(
           { _id: claimed._id },
           {
             $set: {
-              importStatus: "REVIEW_REQUIRED",
-              duplicateReason: dupResult.message || "Employee or identity conflict detected.",
-              matchedLeadId,
-              matchedSource: "ENQUIRY_SERVICE_IDENTITY_CONFLICT",
+              importStatus: "DUPLICATE",
+              inAutomationPool: false,
+              duplicateReason: "Already exists as an active assigned CRM enquiry.",
+              matchedLeadId: existingActiveCrm._id,
+              matchedSource: "ACTIVE_CRM_ENQUIRY",
               lastError: undefined,
             },
           },
         );
         return {
           prospectId,
-          outcome: "REVIEW_REQUIRED",
-          reason: dupResult.message || "Identity conflict requires manual review.",
+          outcome: "DUPLICATE",
+          crmLeadId: existingActiveCrm._id.toString(),
+          reason: "Already exists as an active assigned CRM enquiry.",
         };
       }
 
+      // 3. Promote to the separate Automation Leads calling pool (ZERO CRM Enquiry created!)
+      const poolTimestamp = new Date();
       await AutomationProspect.updateOne(
         { _id: claimed._id },
         {
           $set: {
-            importStatus: "DUPLICATE",
-            duplicateReason: dupResult.message || "Duplicate CRM enquiry detected during import.",
-            matchedLeadId,
-            matchedSource: "ENQUIRY_SERVICE_DUPLICATE",
+            inAutomationPool: true,
+            addedToPoolAt: poolTimestamp,
+            conversionStatus: claimed.conversionStatus || "UNCONVERTED",
+            importStatus: "ELIGIBLE",
             lastError: undefined,
           },
         },
       );
+
       return {
         prospectId,
-        outcome: "DUPLICATE",
-        reason: dupResult.message || "Duplicate CRM enquiry detected.",
+        outcome: "IMPORTED",
+        addedToPool: true,
+        reason: "Added to Automation Leads calling pool (no CRM enquiry created).",
       };
     } catch (err: unknown) {
       const safeErr = sanitizeErrorMessage(err);
@@ -327,9 +252,8 @@ export class LeadImportService {
   }
 
   /**
-   * Imports a specific list of selected eligible prospect IDs (e.g. balanced backlog or Admin UI selection).
-   * Supports cooperative cancellation at safe record boundaries when Auto Import is disabled mid-run,
-   * and per-record progress notifications.
+   * Promotes a list of eligible prospect IDs to the separate Automation Leads calling pool.
+   * Never creates CRM enquiries. Supports cooperative cancellation at safe record boundaries.
    */
   async importSelectedProspects(
     prospectIds: string[],
@@ -347,6 +271,7 @@ export class LeadImportService {
     const summary: ImportBatchResult = {
       attempted: uniqueIds.length,
       imported: 0,
+      addedToPool: 0,
       duplicates: 0,
       dncBlocked: 0,
       reviewRequired: 0,
@@ -369,8 +294,10 @@ export class LeadImportService {
       const res = await this.importProspectById(id);
       summary.results.push(res);
       processed += 1;
-      if (res.outcome === "IMPORTED") summary.imported++;
-      else if (res.outcome === "DUPLICATE") summary.duplicates++;
+      if (res.outcome === "IMPORTED") {
+        summary.imported++;
+        summary.addedToPool = (summary.addedToPool || 0) + 1;
+      } else if (res.outcome === "DUPLICATE") summary.duplicates++;
       else if (res.outcome === "DNC_BLOCKED") summary.dncBlocked++;
       else if (res.outcome === "REVIEW_REQUIRED") summary.reviewRequired++;
       else if (res.outcome === "FAILED") summary.failed++;
@@ -388,42 +315,11 @@ export class LeadImportService {
   }
 
   /**
-   * Attempts to recover any AutomationProspect rows left FAILED or ELIGIBLE whose
-   * Enquiry was already written under automationMetadata.prospectId.
+   * Deprecated safety no-op: automatic recovery must never recreate CRM Enquiry documents
+   * from automation prospects. Existing genuine links are handled by the controlled migration script.
    */
   async recoverOrphanedImports(): Promise<number> {
-    const candidates = await AutomationProspect.find({
-      importStatus: { $in: ["ELIGIBLE", "FAILED"] },
-      crmLeadId: null,
-    })
-      .select("_id")
-      .limit(100)
-      .lean();
-
-    let recovered = 0;
-    for (const c of candidates) {
-      const pid = c._id.toString();
-      const matched = await Enquiry.findOne({
-        "automationMetadata.prospectId": pid,
-      })
-        .select("_id")
-        .lean();
-      if (matched?._id) {
-        await AutomationProspect.updateOne(
-          { _id: c._id },
-          {
-            $set: {
-              importStatus: "IMPORTED",
-              crmLeadId: matched._id,
-              importedAt: new Date(),
-              lastError: undefined,
-            },
-          },
-        );
-        recovered++;
-      }
-    }
-    return recovered;
+    return 0;
   }
 }
 

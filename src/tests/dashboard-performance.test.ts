@@ -283,7 +283,15 @@ async function runDashboardPerformanceTests() {
             return true;
           if (sub.normalizedEmail && e.normalizedEmail === sub.normalizedEmail)
             return true;
-          if (sub.currentStage && e.currentStage === sub.currentStage)
+          if (
+            typeof sub.currentStage === "string" &&
+            e.currentStage === sub.currentStage
+          )
+            return true;
+          if (
+            Array.isArray(sub.currentStage?.$in) &&
+            sub.currentStage.$in.includes(e.currentStage)
+          )
             return true;
           if (
             sub.currentStage?.$exists === false &&

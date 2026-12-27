@@ -39,6 +39,23 @@ export const REFRESH_COOKIE_PATH = "/api/v1/auth";
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
+// Bounded window strictly for distinguishing genuine concurrent / multi-instance
+// rotation races from post-rotation replay attacks. Never issues new tokens for old token.
+export const REFRESH_ROTATION_RACE_WINDOW_MS = 10_000;
+
+const createAuthError = (
+  message: string,
+  statusCode: number,
+  errorCode: string,
+): Error & { statusCode: number; errorCode: string } => {
+  const err = new Error(message) as Error & {
+    statusCode: number;
+    errorCode: string;
+  };
+  err.statusCode = statusCode;
+  err.errorCode = errorCode;
+  return err;
+};
 
 /**
  * Parses duration strings such as '15m', '8h', or '7d' into milliseconds.
@@ -113,12 +130,16 @@ const resolveCookieSecurity = (
   const originHost = extractHostname(
     typeof req?.headers.origin === "string" ? req.headers.origin : undefined,
   );
+  const forwardedHostRaw = req?.headers["x-forwarded-host"];
+  const forwardedHost =
+    typeof forwardedHostRaw === "string"
+      ? forwardedHostRaw.split(",")[0].trim()
+      : Array.isArray(forwardedHostRaw) && forwardedHostRaw.length > 0
+        ? forwardedHostRaw[0].split(",")[0].trim()
+        : undefined;
   const serverHost = extractHostname(
-    typeof req?.headers["x-forwarded-host"] === "string"
-      ? req.headers["x-forwarded-host"]
-      : typeof req?.headers.host === "string"
-        ? req.headers.host
-        : undefined,
+    forwardedHost ||
+      (typeof req?.headers.host === "string" ? req.headers.host : undefined),
   );
   const isCrossSite = Boolean(
     originHost && serverHost && originHost !== serverHost,
@@ -687,23 +708,19 @@ export class AuthService {
     metadata?: SessionMetadata,
   ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
     if (!rawRefreshToken || typeof rawRefreshToken !== "string") {
-      const err = new Error("Refresh token is missing or invalid.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 401;
-      throw err;
+      throw createAuthError(
+        "Refresh token is missing or invalid.",
+        401,
+        "RefreshMissing",
+      );
     }
 
     if (!isRefreshStoreAvailable()) {
-      const err = new Error(
+      throw createAuthError(
         "Database service is temporarily unavailable. Please retry shortly.",
-      ) as Error & {
-        statusCode?: number;
-        errorCode?: string;
-      };
-      err.statusCode = 503;
-      err.errorCode = "DatabaseUnavailable";
-      throw err;
+        503,
+        "DatabaseUnavailable",
+      );
     }
 
     const tokenHash = hashRefreshToken(rawRefreshToken);
@@ -746,53 +763,80 @@ export class AuthService {
     }
 
     if (!existingToken) {
-      const err = new Error(
+      throw createAuthError(
         "Session is invalid or has expired. Please log in again.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 401;
-      throw err;
+        401,
+        "RefreshInvalid",
+      );
     }
 
     if (existingToken.revokedAt) {
-      // Reuse detection: replay of an already-rotated token invalidates the entire session family
+      // Distinguish a genuine short-window concurrent rotation conflict from
+      // post-rotation replay reuse. NEVER issue new credentials from a rotated token.
       if (existingToken.revokedReason === "ROTATED") {
+        const rotatedAgeMs =
+          existingToken.revokedAt instanceof Date
+            ? Date.now() - existingToken.revokedAt.getTime()
+            : Number.MAX_SAFE_INTEGER;
+        const isConcurrentRotationConflict =
+          Boolean(existingToken.replacedByTokenHash) &&
+          rotatedAgeMs >= 0 &&
+          rotatedAgeMs <= REFRESH_ROTATION_RACE_WINDOW_MS;
+
+        if (isConcurrentRotationConflict) {
+          throw createAuthError(
+            "A concurrent session refresh is already in progress. Please retry shortly.",
+            409,
+            "RefreshConflict",
+          );
+        }
+
+        // Confirmed replay outside the narrow race window: revoke entire session family.
         try {
           await RefreshToken.updateMany(
             { familyId: existingToken.familyId, revokedAt: null },
             {
-              $set: { revokedAt: new Date(Date.now()), revokedReason: "REUSE_DETECTED" },
+              $set: {
+                revokedAt: new Date(Date.now()),
+                revokedReason: "REUSE_DETECTED",
+              },
             },
           );
         } catch {
           // Best-effort family revocation
         }
+        throw createAuthError(
+          "Session has been revoked or superseded. Please log in again.",
+          401,
+          "RefreshReuseDetected",
+        );
       }
 
-      const err = new Error(
+      throw createAuthError(
         "Session has been revoked or superseded. Please log in again.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 401;
-      throw err;
+        401,
+        "RefreshRevoked",
+      );
     }
 
     const nowMs = Date.now();
     const now = new Date(nowMs);
     if (existingToken.expiresAt.getTime() <= nowMs) {
-      const err = new Error(
+      throw createAuthError(
         "Session has expired. Please log in again.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 401;
-      throw err;
+        401,
+        "RefreshExpired",
+      );
     }
 
     const { nextExpiry, sessionStartedAt, absoluteExpiresAt, isAbsoluteExpired } =
       this.resolveRefreshExpiryBounds(existingToken, nowMs);
     if (isAbsoluteExpired || nextExpiry.getTime() <= nowMs) {
-      const err = new Error(
+      throw createAuthError(
         "Maximum session lifetime exceeded. Please log in again.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 401;
-      throw err;
+        401,
+        "RefreshAbsoluteExpired",
+      );
     }
 
     let user: IUser | null;
@@ -819,11 +863,11 @@ export class AuthService {
         { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
       ).catch(() => undefined);
 
-      const err = new Error("User account no longer exists.") as Error & {
-        statusCode?: number;
-      };
-      err.statusCode = 401;
-      throw err;
+      throw createAuthError(
+        "User account no longer exists.",
+        401,
+        "AccountDeactivated",
+      );
     }
 
     if (!user.isActive) {
@@ -832,11 +876,11 @@ export class AuthService {
         { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
       ).catch(() => undefined);
 
-      const err = new Error(
+      throw createAuthError(
         "Account is deactivated. Contact an administrator.",
-      ) as Error & { statusCode?: number };
-      err.statusCode = 401;
-      throw err;
+        401,
+        "AccountDeactivated",
+      );
     }
 
     // Rotate both records in one transaction; never fall back to separate writes.
@@ -849,7 +893,10 @@ export class AuthService {
         ),
         { statusCode: 503, errorCode: "DatabaseUnavailable" },
       );
-    let rotation: { skipPasswordChange: boolean } | null;
+    let rotation: {
+      outcome: "rotated" | "conflict" | "reuse" | "revoked";
+      skipPasswordChange?: boolean;
+    };
     try {
       rotation = await withOptionalTransaction(async (session) => {
         if (!session) throw unavailable();
@@ -872,14 +919,27 @@ export class AuthService {
             existingToken._id,
           ).session(session);
           if (current?.revokedReason === "ROTATED") {
+            const rotatedAgeMs =
+              current.revokedAt instanceof Date
+                ? txNowMs - current.revokedAt.getTime()
+                : Number.MAX_SAFE_INTEGER;
+            if (
+              Boolean(current.replacedByTokenHash) &&
+              rotatedAgeMs >= 0 &&
+              rotatedAgeMs <= REFRESH_ROTATION_RACE_WINDOW_MS
+            ) {
+              // Concurrent winner already rotated this token; do NOT revoke winning family.
+              return { outcome: "conflict" as const };
+            }
             await RefreshToken.updateMany(
               { familyId: existingToken.familyId, revokedAt: null },
               { $set: { revokedAt: txNow, revokedReason: "REUSE_DETECTED" } },
               { session },
             );
+            // Return rather than throw so the reuse revocation transaction commits.
+            return { outcome: "reuse" as const };
           }
-          // Return rather than throw so any reuse revocation is committed.
-          return null;
+          return { outcome: "revoked" as const };
         }
         const skipPasswordChange = Boolean(rotatedOld.skipPasswordChange);
         await RefreshToken.create(
@@ -898,19 +958,34 @@ export class AuthService {
           ],
           { session },
         );
-        return { skipPasswordChange };
+        return { outcome: "rotated" as const, skipPasswordChange };
       });
     } catch (error) {
       if (isDatabaseError(error)) throw unavailable();
       throw error;
     }
-    if (!rotation) {
-      throw Object.assign(
-        new Error("Refresh token is no longer valid. Please log in again."),
-        { statusCode: 401 },
+    if (rotation.outcome === "conflict") {
+      throw createAuthError(
+        "A concurrent session refresh is already in progress. Please retry shortly.",
+        409,
+        "RefreshConflict",
       );
     }
-    const { skipPasswordChange } = rotation;
+    if (rotation.outcome === "reuse") {
+      throw createAuthError(
+        "Refresh token reuse detected. Please log in again.",
+        401,
+        "RefreshReuseDetected",
+      );
+    }
+    if (rotation.outcome !== "rotated") {
+      throw createAuthError(
+        "Refresh token is no longer valid. Please log in again.",
+        401,
+        "RefreshRevoked",
+      );
+    }
+    const skipPasswordChange = Boolean(rotation.skipPasswordChange);
 
     const authUser: AuthUser = {
       id: user._id.toString(),
@@ -976,12 +1051,23 @@ export class AuthService {
   }
 
   /**
-   * Updates an employee password and clears the mustChangePassword flag.
+   * Updates an employee password, clears mustChangePassword, revokes all prior refresh
+   * sessions, and securely issues a fresh session for the initiating device when permitted.
    */
   async changePassword(
     userId: string,
     input: { oldPassword: string; newPassword: string },
-  ): Promise<void> {
+    metadata?: SessionMetadata,
+  ): Promise<{
+    passwordChanged: true;
+    sessionReissued: boolean;
+    requiresReauthentication?: boolean;
+    token?: string;
+    refreshToken?: string;
+    refreshTokenExpiresAt?: Date;
+    expiresIn?: string;
+    user: AuthUser;
+  }> {
     if (!input.oldPassword || typeof input.oldPassword !== "string") {
       const err = new Error("Current password is required");
       (err as any).statusCode = 400;
@@ -1036,6 +1122,44 @@ export class AuthService {
     await user.save();
 
     await this.revokeAllUserRefreshTokens(userId, "PASSWORD_CHANGED");
+
+    const authUser: AuthUser = {
+      id: user._id.toString(),
+      name: user.name,
+      email: user.email,
+      phone: user.phone || null,
+      role: user.role,
+      mustChangePassword: false,
+    };
+
+    try {
+      const issuedRefresh = await this.issueRefreshSession(authUser.id, metadata);
+      if (!issuedRefresh) {
+        return {
+          passwordChanged: true,
+          sessionReissued: false,
+          requiresReauthentication: true,
+          user: authUser,
+        };
+      }
+      const token = this.generateToken(authUser);
+      return {
+        passwordChanged: true,
+        sessionReissued: true,
+        token,
+        refreshToken: issuedRefresh.rawToken,
+        refreshTokenExpiresAt: issuedRefresh.expiresAt,
+        expiresIn: ACCESS_TOKEN_EXPIRES_IN,
+        user: authUser,
+      };
+    } catch {
+      return {
+        passwordChanged: true,
+        sessionReissued: false,
+        requiresReauthentication: true,
+        user: authUser,
+      };
+    }
   }
 
   /**
@@ -1045,7 +1169,7 @@ export class AuthService {
   async skipPasswordChange(
     userId: string,
     rawRefreshToken?: string,
-  ): Promise<LoginResult> {
+  ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
     const user = await User.findById(userId).select(
       "name email phone role isActive mustChangePassword",
     );
@@ -1063,8 +1187,16 @@ export class AuthService {
       throw err;
     }
 
+    let refreshTokenExpiresAt: Date | undefined;
     if (rawRefreshToken && isRefreshStoreAvailable()) {
       const tokenHash = hashRefreshToken(rawRefreshToken);
+      const activeRefresh = (await RefreshToken.findOne({
+        tokenHash,
+        revokedAt: null,
+      }).catch(() => null)) as IRefreshToken | null;
+      if (activeRefresh?.expiresAt instanceof Date) {
+        refreshTokenExpiresAt = activeRefresh.expiresAt;
+      }
       await RefreshToken.updateOne(
         { tokenHash, revokedAt: null },
         { $set: { skipPasswordChange: true } },
@@ -1084,6 +1216,7 @@ export class AuthService {
 
     return {
       token,
+      ...(refreshTokenExpiresAt ? { refreshTokenExpiresAt } : {}),
       expiresIn: ACCESS_TOKEN_EXPIRES_IN,
       user: authUser,
     };

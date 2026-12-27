@@ -1,4 +1,6 @@
 import crypto from "node:crypto";
+import { Types } from "mongoose";
+import * as xlsx from "xlsx";
 import { env } from "../../../config/env.js";
 import { Enquiry, SERPAPI_LEAD_SOURCE } from "../../../models/enquiry.model.js";
 import { sanitizeErrorMessage } from "../../../config/db.js";
@@ -1021,7 +1023,7 @@ export class LeadAutomationService {
       leadTypeBuckets,
       verificationBuckets,
       categoryRunStats,
-      unassignedImportedLeads,
+      poolCounts,
       quota,
     ] = await Promise.all([
       AutomationProspect.countDocuments({}),
@@ -1050,13 +1052,10 @@ export class LeadAutomationService {
           },
         },
       ]),
-      Enquiry.countDocuments({
-        source: SERPAPI_LEAD_SOURCE,
-        isActive: true,
-        assignedTo: null,
-      }),
+      this.getCallingPoolCount().catch(() => ({ total: 0, unconverted: 0, converted: 0 })),
       leadUsageService.checkQuota(config, 1),
     ]);
+    const unassignedImportedLeads = poolCounts.unconverted;
 
     const byStatus: Record<string, number> = {};
     for (const row of statusBuckets) byStatus[row._id] = row.count;
@@ -2875,11 +2874,13 @@ export class LeadAutomationService {
     const query = AutomationProspect.find({
       importStatus: "ELIGIBLE",
       crmLeadId: null,
+      inAutomationPool: { $ne: true },
+      conversionStatus: { $ne: "CONVERTED" },
     });
     const selected =
       typeof query?.select === "function"
         ? query.select(
-            "_id normalizedCategory businessCategory searchKeyword normalizedLocation city businessLocality searchLocation normalizedPhone placeId verificationStatus leadType importStatus crmLeadId fetchedAt createdAt",
+            "_id normalizedCategory businessCategory searchKeyword normalizedLocation city businessLocality searchLocation normalizedPhone placeId verificationStatus leadType importStatus crmLeadId inAutomationPool conversionStatus fetchedAt createdAt",
           )
         : query;
     const limited = typeof selected?.limit === "function" ? selected.limit(5000) : selected;
@@ -2890,7 +2891,8 @@ export class LeadAutomationService {
     const candidates: PoolProspectCandidate[] = [];
     for (const row of rawRows as unknown as Array<Record<string, unknown>>) {
       const id = String(row?._id || "").trim();
-      if (!id || row.crmLeadId) continue;
+      if (!id || row.crmLeadId || row.inAutomationPool === true) continue;
+      if (row.conversionStatus === "CONVERTED") continue;
       if (row.importStatus && row.importStatus !== "ELIGIBLE") continue;
       const normPhone =
         typeof row.normalizedPhone === "string" ? row.normalizedPhone.trim() : "";
@@ -2965,7 +2967,7 @@ export class LeadAutomationService {
         skipped: 0,
         startedAt: new Date().toISOString(),
         finishedAt: new Date().toISOString(),
-        message: "No eligible business contacts pending import.",
+        message: "No eligible business contacts pending addition to the Automation Leads pool.",
       };
       return { started: false, progress: this.getBacklogAutoImportProgress() };
     }
@@ -2987,7 +2989,7 @@ export class LeadAutomationService {
       skipped: 0,
       startedAt,
       finishedAt: null,
-      message: `Importing eligible contacts... 0 of ${orderedIds.length}`,
+      message: `Adding eligible contacts to Automation Pool... 0 of ${orderedIds.length}`,
     };
 
     const runPromise = (async () => {
@@ -3022,7 +3024,7 @@ export class LeadAutomationService {
               reviewRequired: summary.reviewRequired,
               failed: summary.failed,
               skipped: summary.skipped,
-              message: `Importing eligible contacts... ${processed} of ${total}`,
+              message: `Adding eligible contacts to Automation Pool... ${processed} of ${total}`,
             };
           },
         });
@@ -3030,9 +3032,9 @@ export class LeadAutomationService {
         const finishedAt = new Date().toISOString();
         const stopped = Boolean(result.stoppedEarly || this.backlogAutoImportCancelRequested);
         const dupTotal = result.duplicates + result.dncBlocked;
-        const msgParts = [`${result.imported} leads imported successfully.`];
-        if (dupTotal > 0) msgParts.push(`${dupTotal} duplicates skipped.`);
-        if (result.failed > 0) msgParts.push(`${result.failed} imports failed.`);
+        const msgParts = [`${result.imported} contact(s) added to the Automation Leads pool. Zero CRM enquiries created.`];
+        if (dupTotal > 0) msgParts.push(`${dupTotal} duplicates/DNC skipped.`);
+        if (result.failed > 0) msgParts.push(`${result.failed} failed.`);
 
         this.backlogAutoImportProgress = {
           jobId,
@@ -3049,7 +3051,7 @@ export class LeadAutomationService {
           startedAt,
           finishedAt,
           message: stopped
-            ? `Auto Import stopped at safe boundary. ${result.imported} leads imported before stopping.`
+            ? `Auto Add to Automation Pool stopped at safe boundary. ${result.imported} contact(s) added before stopping.`
             : msgParts.join(" "),
         };
       } catch (err: unknown) {
@@ -3120,7 +3122,7 @@ export class LeadAutomationService {
           ...this.buildLiveStatusSnapshot(config),
           autoImportProgress: this.getBacklogAutoImportProgress(),
         },
-        message: "Auto Import disabled. Business lead fetching will continue for manual review.",
+        message: "Auto Add to Automation Pool disabled. Business lead fetching will continue for manual review.",
       };
     }
 
@@ -3142,8 +3144,8 @@ export class LeadAutomationService {
         },
         message:
           candidates.length > 0
-            ? `Auto Import enabled. ${candidates.length} eligible business contacts will begin importing automatically when automation is resumed.`
-            : "Auto Import enabled. Processing will begin automatically when automation is resumed.",
+            ? `Auto Add to Automation Pool enabled. ${candidates.length} eligible business contacts will be added to the Automation Leads pool when automation is resumed. Zero CRM enquiries will be created.`
+            : "Auto Add to Automation Pool enabled. Eligible contacts will be added to the Automation Leads pool when automation is resumed.",
       };
     }
 
@@ -3164,9 +3166,624 @@ export class LeadAutomationService {
         autoImportProgress: started.progress,
       },
       message: started.started
-        ? `Auto Import enabled. Processing ${candidates.length} eligible business contacts.`
-        : "Auto Import enabled. Future eligible contacts will import automatically.",
+        ? `Auto Add to Automation Pool enabled. Processing ${candidates.length} eligible business contacts (zero CRM enquiries created).`
+        : "Auto Add to Automation Pool enabled. Future eligible contacts will be added to the Automation Leads pool automatically.",
     };
+  }
+
+  private async getAssignedAutomationEnquiryIds(): Promise<Types.ObjectId[]> {
+    if (typeof (Enquiry as any).distinct !== "function") return [];
+    const isConnected =
+      Boolean((Enquiry as any).db?.readyState === 1) &&
+      Boolean((Enquiry as any).db?.db);
+    if (!isConnected) return [];
+    try {
+      const ids = (await Enquiry.distinct("_id", {
+        assignedTo: { $ne: null },
+        $or: [
+          { leadOrigin: "AUTOMATION" },
+          { "automationMetadata.provider": { $type: "string", $ne: "" } },
+          { source: /^(serpapi|outscraper|apify)$/i },
+          { unassignedReason: /^lead automation/i },
+        ],
+      })) as unknown[];
+      return (ids || [])
+        .map((id) => String(id || ""))
+        .filter((id) => Types.ObjectId.isValid(id))
+        .map((id) => new Types.ObjectId(id));
+    } catch {
+      return [];
+    }
+  }
+
+  private buildCallingPoolFilter(query: {
+    search?: string;
+    category?: string;
+    location?: string;
+    provider?: string;
+    searchEngine?: string;
+    verificationStatus?: string;
+    conversionStatus?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    poolDateFrom?: string;
+    poolDateTo?: string;
+    excludeIneligibleForDistribution?: boolean;
+    excludedAssignedCrmIds?: Types.ObjectId[];
+  }): Record<string, unknown> {
+    const andClauses: unknown[] = [
+      {
+        $or: [
+          { inAutomationPool: true },
+          { importStatus: "IMPORTED" },
+        ],
+      },
+      {
+        importStatus: {
+          $nin: ["DNC_BLOCKED", "INVALID_PHONE", "MISSING_PHONE"],
+        },
+      },
+    ];
+    if (
+      Array.isArray(query.excludedAssignedCrmIds) &&
+      query.excludedAssignedCrmIds.length > 0
+    ) {
+      andClauses.push({
+        crmLeadId: { $nin: query.excludedAssignedCrmIds },
+      });
+    }
+
+    if (query.excludeIneligibleForDistribution) {
+      andClauses.push({
+        verificationStatus: { $nin: ["REJECTED", "EXPIRED"] },
+      });
+      andClauses.push({
+        conversionStatus: { $ne: "CONVERTED" },
+      });
+    } else {
+      const convFilter = String(query.conversionStatus || "UNCONVERTED")
+        .trim()
+        .toUpperCase();
+      if (convFilter === "CONVERTED") {
+        andClauses.push({ conversionStatus: "CONVERTED" });
+      } else if (convFilter !== "ALL") {
+        andClauses.push({ conversionStatus: { $ne: "CONVERTED" } });
+      }
+    }
+
+    if (query.verificationStatus && query.verificationStatus !== "ALL") {
+      const vs = query.verificationStatus.trim().toUpperCase();
+      if (vs === "UNVERIFIED") {
+        andClauses.push({
+          $or: [
+            { verificationStatus: "UNVERIFIED" },
+            { verificationStatus: { $exists: false } },
+            { verificationStatus: null },
+          ],
+        });
+      } else {
+        andClauses.push({ verificationStatus: vs });
+      }
+    }
+
+    if (query.provider && query.provider !== "ALL") {
+      andClauses.push({
+        provider: new RegExp(`^${escapeRegex(query.provider.trim())}$`, "i"),
+      });
+    }
+
+    if (query.searchEngine && query.searchEngine !== "ALL") {
+      const engVal = query.searchEngine.trim();
+      if (engVal === "google_maps" || /^google\s*maps$/i.test(engVal)) {
+        andClauses.push({
+          $or: [{ searchEngine: "google_maps" }, { searchEngineLabel: /^google\s*maps$/i }],
+        });
+      } else if (engVal === "google" || /^google\s*search$/i.test(engVal)) {
+        andClauses.push({
+          $or: [{ searchEngine: "google" }, { searchEngineLabel: /^google\s*search$/i }],
+        });
+      } else {
+        const engRx = new RegExp(escapeRegex(engVal), "i");
+        andClauses.push({
+          $or: [{ searchEngine: engRx }, { searchEngineLabel: engRx }],
+        });
+      }
+    }
+
+    if (query.category && query.category !== "ALL") {
+      const catTrimmed = query.category.trim();
+      const upperKey = catTrimmed.toUpperCase().replace(/[\s-]+/g, "_");
+      if (upperKey in NORMALIZED_CATEGORY_LABELS) {
+        const groupKey = upperKey as NormalizedCategoryGroup;
+        const labelRx = new RegExp(
+          escapeRegex(NORMALIZED_CATEGORY_LABELS[groupKey].split("&")[0].trim()),
+          "i",
+        );
+        andClauses.push({
+          $or: [
+            { normalizedCategory: groupKey },
+            { businessCategory: labelRx },
+            { searchKeyword: labelRx },
+          ],
+        });
+      } else {
+        const rx = new RegExp(escapeRegex(catTrimmed), "i");
+        andClauses.push({
+          $or: [
+            { businessCategory: rx },
+            { searchKeyword: rx },
+            { normalizedCategory: rx },
+          ],
+        });
+      }
+    }
+
+    if (query.location && query.location !== "ALL") {
+      const locTrimmed = query.location.trim();
+      const locPrimary = locTrimmed.split(",")[0].trim();
+      const rxFull = new RegExp(escapeRegex(locTrimmed), "i");
+      const rxPrimary = new RegExp(escapeRegex(locPrimary), "i");
+      andClauses.push({
+        $or: [
+          { searchLocation: rxFull },
+          { normalizedLocation: rxFull },
+          { businessLocality: rxPrimary },
+          { businessAddress: rxPrimary },
+          { city: rxFull },
+          { interestedLocation: rxFull },
+        ],
+      });
+    }
+
+    if (query.dateFrom || query.dateTo) {
+      const range: Record<string, Date> = {};
+      if (query.dateFrom) {
+        const d = new Date(query.dateFrom);
+        if (!Number.isNaN(d.getTime())) range.$gte = d;
+      }
+      if (query.dateTo) {
+        const d = new Date(query.dateTo);
+        if (!Number.isNaN(d.getTime())) {
+          d.setHours(23, 59, 59, 999);
+          range.$lte = d;
+        }
+      }
+      if (Object.keys(range).length > 0) andClauses.push({ fetchedAt: range });
+    }
+
+    if (query.poolDateFrom || query.poolDateTo) {
+      const range: Record<string, Date> = {};
+      if (query.poolDateFrom) {
+        const d = new Date(query.poolDateFrom);
+        if (!Number.isNaN(d.getTime())) range.$gte = d;
+      }
+      if (query.poolDateTo) {
+        const d = new Date(query.poolDateTo);
+        if (!Number.isNaN(d.getTime())) {
+          d.setHours(23, 59, 59, 999);
+          range.$lte = d;
+        }
+      }
+      if (Object.keys(range).length > 0) {
+        andClauses.push({
+          $or: [
+            { addedToPoolAt: range },
+            { addedToPoolAt: null, importedAt: range },
+            { addedToPoolAt: { $exists: false }, importedAt: range },
+          ],
+        });
+      }
+    }
+
+    if (query.search && query.search.trim()) {
+      const term = query.search.trim();
+      const rx = new RegExp(escapeRegex(term), "i");
+      const searchOr: Array<Record<string, unknown>> = [
+        { businessName: rx },
+        { contactName: rx },
+        { originalPhone: rx },
+        { normalizedPhone: rx },
+        { email: rx },
+        { businessAddress: rx },
+        { businessLocality: rx },
+        { city: rx },
+        { businessCategory: rx },
+        { searchKeyword: rx },
+        { searchLocation: rx },
+      ];
+      const digitsOnly = term.replace(/\D/g, "");
+      if (digitsOnly.length >= 3) {
+        const digitsRx = new RegExp(escapeRegex(digitsOnly), "i");
+        searchOr.push({ originalPhone: digitsRx }, { normalizedPhone: digitsRx });
+      }
+      andClauses.push({ $or: searchOr });
+    }
+
+    return { $and: andClauses };
+  }
+
+  private enrichCallingPoolDoc(doc: Record<string, any>) {
+    const normCat =
+      doc.normalizedCategory ||
+      normalizeBusinessCategory(doc.businessCategory, doc.searchKeyword);
+    const locInfo = resolveBusinessLocationDetails({
+      businessAddress: doc.businessAddress,
+      city: doc.city,
+      state: doc.state,
+      businessLocality: doc.businessLocality,
+      interestedLocation: doc.interestedLocation,
+      searchLocation: doc.searchLocation,
+    });
+    return {
+      ...doc,
+      id: String(doc._id || doc.id || ""),
+      leadType: doc.leadType || "RAW_BUSINESS_CONTACT",
+      leadTypeLabel: doc.leadTypeLabel || RAW_BUSINESS_UNVERIFIED_LABEL,
+      sourceSubtype: doc.sourceSubtype || "EXISTING_BUSINESS_LISTING",
+      propertyType: doc.propertyType || "UNKNOWN",
+      requirementType: doc.requirementType || "UNKNOWN",
+      verificationStatus: doc.verificationStatus || "UNVERIFIED",
+      conversionStatus: doc.conversionStatus === "CONVERTED" ? "CONVERTED" : "UNCONVERTED",
+      normalizedCategory: normCat,
+      normalizedCategoryLabel: getNormalizedCategoryLabel(
+        normCat as NormalizedCategoryGroup,
+      ),
+      businessLocality: doc.businessLocality || locInfo.businessLocality,
+      actualLocationLabel: locInfo.actualLocationLabel,
+      normalizedLocation: doc.normalizedLocation || locInfo.diversityLocationKey,
+    };
+  }
+
+  async getCallingPoolCount(): Promise<{
+    total: number;
+    unconverted: number;
+    converted: number;
+  }> {
+    const excludedAssignedCrmIds = await this.getAssignedAutomationEnquiryIds();
+    const basePoolFilter: Record<string, unknown> = {
+      $or: [{ inAutomationPool: true }, { importStatus: "IMPORTED" }],
+      importStatus: { $nin: ["DNC_BLOCKED", "INVALID_PHONE", "MISSING_PHONE"] },
+      ...(excludedAssignedCrmIds.length > 0
+        ? { crmLeadId: { $nin: excludedAssignedCrmIds } }
+        : {}),
+    };
+    const [unconverted, converted] = await Promise.all([
+      AutomationProspect.countDocuments({
+        ...basePoolFilter,
+        conversionStatus: { $ne: "CONVERTED" },
+      }),
+      AutomationProspect.countDocuments({
+        ...basePoolFilter,
+        conversionStatus: "CONVERTED",
+      }),
+    ]);
+    return {
+      total: unconverted + converted,
+      unconverted,
+      converted,
+    };
+  }
+
+  async listCallingPool(query: {
+    search?: string;
+    category?: string;
+    location?: string;
+    provider?: string;
+    searchEngine?: string;
+    verificationStatus?: string;
+    conversionStatus?: string;
+    dateFrom?: string;
+    dateTo?: string;
+    poolDateFrom?: string;
+    poolDateTo?: string;
+    sortMode?: ProspectSortMode;
+    mixSeed?: string;
+    page?: number;
+    limit?: number;
+  }) {
+    const excludedAssignedCrmIds = await this.getAssignedAutomationEnquiryIds();
+    const activeFilter = this.buildCallingPoolFilter({
+      ...query,
+      excludeIneligibleForDistribution: false,
+      excludedAssignedCrmIds,
+    });
+    const page = Math.max(1, Number(query.page) || 1);
+    const limit = Math.max(1, Math.min(100, Number(query.limit) || 20));
+    const skip = (page - 1) * limit;
+    const sortMode: ProspectSortMode = query.sortMode || "MIXED";
+
+    const [poolCounts, rawResult] = await Promise.all([
+      this.getCallingPoolCount().catch(() => ({ total: 0, unconverted: 0, converted: 0 })),
+      (async () => {
+        if (sortMode === "LATEST" || sortMode === "OLDEST") {
+          const dir = sortMode === "OLDEST" ? 1 : -1;
+          const [docs, count] = await Promise.all([
+            AutomationProspect.find(activeFilter)
+              .sort({ fetchedAt: dir, addedToPoolAt: dir, createdAt: dir, _id: dir })
+              .skip(skip)
+              .limit(limit)
+              .lean(),
+            AutomationProspect.countDocuments(activeFilter),
+          ]);
+          return { docs: docs as Record<string, any>[], total: count };
+        }
+
+        const cursor: any = AutomationProspect.find(activeFilter);
+        const projection =
+          "_id businessCategory searchKeyword normalizedCategory businessAddress city state businessLocality interestedLocation searchLocation normalizedLocation fetchedAt createdAt addedToPoolAt";
+        const allLightDocs: any[] = await (typeof cursor.select === "function"
+          ? cursor.select(projection).lean()
+          : cursor.lean());
+
+        const total = allLightDocs.length;
+        if (total === 0) return { docs: [], total: 0 };
+
+        const orderedIds = leadDistributionService.orderProspectIds(allLightDocs, {
+          sortMode,
+          pageSize: limit,
+          preferredPerCategory: DEFAULT_MIXED_PREFERRED_PER_CATEGORY,
+          maxPerCategory: DEFAULT_MIXED_MAX_PER_CATEGORY,
+          seed: query.mixSeed || "neuways_pool_mix_seed",
+        });
+        const pageIds = orderedIds.slice(skip, skip + limit);
+        if (pageIds.length === 0) return { docs: [], total };
+
+        const alreadyFull =
+          typeof cursor.select !== "function" ||
+          allLightDocs.every((d) => typeof d.businessName === "string");
+        if (alreadyFull) {
+          const byId = new Map(allLightDocs.map((d) => [String(d._id), d]));
+          return {
+            docs: pageIds.map((id) => byId.get(id)).filter(Boolean) as Record<string, any>[],
+            total,
+          };
+        }
+        const hydrated: any[] = await AutomationProspect.find({
+          _id: { $in: pageIds },
+        }).lean();
+        const byId = new Map(hydrated.map((d) => [String(d._id), d]));
+        return {
+          docs: pageIds.map((id) => byId.get(id)).filter(Boolean) as Record<string, any>[],
+          total,
+        };
+      })(),
+    ]);
+
+    return {
+      items: rawResult.docs.map((doc) => this.enrichCallingPoolDoc(doc)),
+      total: rawResult.total,
+      poolTotal: poolCounts.unconverted,
+      convertedTotal: poolCounts.converted,
+      page,
+      limit,
+      totalPages: Math.max(1, Math.ceil(rawResult.total / limit)),
+      sortMode,
+    };
+  }
+
+  private async fetchCallingPoolRowsForDistribution(params: {
+    scope: "all" | "filtered" | "selected";
+    selectedIds?: string[];
+    filters?: {
+      search?: string;
+      category?: string;
+      location?: string;
+      provider?: string;
+      searchEngine?: string;
+      verificationStatus?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      poolDateFrom?: string;
+      poolDateTo?: string;
+    };
+  }): Promise<Record<string, any>[]> {
+    const scope = params.scope || "all";
+    const excludedAssignedCrmIds = await this.getAssignedAutomationEnquiryIds();
+    const filterClauses: Record<string, unknown>[] = [
+      this.buildCallingPoolFilter({
+        ...(scope === "filtered" ? params.filters || {} : {}),
+        excludeIneligibleForDistribution: true,
+        excludedAssignedCrmIds,
+      }),
+    ];
+
+    if (scope === "selected") {
+      const validIds = Array.from(
+        new Set(
+          (params.selectedIds || [])
+            .map((id) => String(id || "").trim())
+            .filter((id) => Types.ObjectId.isValid(id)),
+        ),
+      ).map((id) => new Types.ObjectId(id));
+      if (validIds.length === 0) return [];
+      filterClauses.push({ _id: { $in: validIds } });
+    }
+
+    const q: any = AutomationProspect.find(
+      filterClauses.length === 1 ? filterClauses[0] : { $and: filterClauses },
+    );
+    const sorted =
+      typeof q?.sort === "function" ? q.sort({ fetchedAt: -1, createdAt: -1, _id: -1 }) : q;
+    const limited = typeof sorted?.limit === "function" ? sorted.limit(10000) : sorted;
+    const rows = (await (typeof limited?.lean === "function" ? limited.lean() : limited)) as
+      | Record<string, any>[]
+      | null;
+    if (!Array.isArray(rows) || rows.length === 0) return [];
+
+    // Extra safety check: exclude any DNC-restricted or converted contact even if stale
+    return rows
+      .filter((r) => {
+        if (!r) return false;
+        if (r.conversionStatus === "CONVERTED") return false;
+        if (
+          r.importStatus === "DNC_BLOCKED" ||
+          r.importStatus === "INVALID_PHONE" ||
+          r.importStatus === "MISSING_PHONE"
+        ) {
+          return false;
+        }
+        if (r.verificationStatus === "REJECTED" || r.verificationStatus === "EXPIRED") {
+          return false;
+        }
+        return true;
+      })
+      .map((r) => this.enrichCallingPoolDoc(r));
+  }
+
+  async exportCallingPoolExcel(params: {
+    scope: "all" | "filtered" | "selected";
+    selectedIds?: string[];
+    filters?: {
+      search?: string;
+      category?: string;
+      location?: string;
+      provider?: string;
+      searchEngine?: string;
+      verificationStatus?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      poolDateFrom?: string;
+      poolDateTo?: string;
+    };
+  }): Promise<{ buffer: Buffer; exportedCount: number; filename: string }> {
+    const rows = await this.fetchCallingPoolRowsForDistribution(params);
+    const headers = [
+      "Serial Number",
+      "Business Name",
+      "Mobile Number",
+      "Email",
+      "Business Category",
+      "Location",
+      "Address",
+      "Website",
+      "Source Platform",
+      "Provider",
+      "Fetched Date",
+    ];
+
+    const sheetData: Array<Array<string | number>> = [headers];
+    rows.forEach((doc, idx) => {
+      const locationStr = [doc.businessLocality, doc.city, doc.state]
+        .filter((v) => typeof v === "string" && v.trim())
+        .filter((v, i, arr) => arr.indexOf(v) === i)
+        .join(", ") || doc.actualLocationLabel || doc.searchLocation || "";
+      const rawPhone = String(doc.originalPhone || doc.normalizedPhone || "").trim();
+      const fetchedStr = doc.fetchedAt
+        ? formatIstDateForExport(new Date(doc.fetchedAt))
+        : "";
+      sheetData.push([
+        idx + 1,
+        sanitizeExcelFormulaCell(doc.businessName || ""),
+        // Stored strictly as text cell (`t: "s"`) below to prevent scientific notation / precision loss
+        rawPhone,
+        sanitizeExcelFormulaCell(doc.email || ""),
+        sanitizeExcelFormulaCell(doc.businessCategory || doc.normalizedCategoryLabel || ""),
+        sanitizeExcelFormulaCell(locationStr),
+        sanitizeExcelFormulaCell(doc.businessAddress || ""),
+        sanitizeExcelFormulaCell(doc.website || ""),
+        sanitizeExcelFormulaCell(doc.searchEngineLabel || doc.searchEngine || ""),
+        sanitizeExcelFormulaCell(doc.provider || "SerpApi"),
+        sanitizeExcelFormulaCell(fetchedStr),
+      ]);
+    });
+
+    const worksheet = xlsx.utils.aoa_to_sheet(sheetData);
+    // Explicitly force Mobile Number column (index 2, col C) to string type & text format `@`
+    for (let r = 1; r <= rows.length; r++) {
+      const addr = xlsx.utils.encode_cell({ r, c: 2 });
+      const cell = worksheet[addr];
+      if (cell) {
+        cell.t = "s";
+        cell.v = String(cell.v ?? "");
+        cell.z = "@";
+      }
+    }
+    worksheet["!cols"] = [
+      { wch: 14 },
+      { wch: 30 },
+      { wch: 18 },
+      { wch: 26 },
+      { wch: 22 },
+      { wch: 24 },
+      { wch: 36 },
+      { wch: 28 },
+      { wch: 16 },
+      { wch: 14 },
+      { wch: 22 },
+    ];
+
+    const workbook = xlsx.utils.book_new();
+    xlsx.utils.book_append_sheet(workbook, worksheet, "Automation Contacts");
+    const buffer = xlsx.write(workbook, { type: "buffer", bookType: "xlsx" }) as Buffer;
+
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const filename = `neuways-automation-contacts-${params.scope || "all"}-${dateStamp}.xlsx`;
+    return { buffer, exportedCount: rows.length, filename };
+  }
+
+  async getCallingPoolPrintData(params: {
+    scope: "filtered" | "selected";
+    selectedIds?: string[];
+    filters?: {
+      search?: string;
+      category?: string;
+      location?: string;
+      provider?: string;
+      searchEngine?: string;
+      verificationStatus?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      poolDateFrom?: string;
+      poolDateTo?: string;
+    };
+  }) {
+    const rows = await this.fetchCallingPoolRowsForDistribution(params);
+    const items = rows.map((doc, idx) => {
+      const locationStr = [doc.businessLocality, doc.city]
+        .filter((v) => typeof v === "string" && v.trim())
+        .filter((v, i, arr) => arr.indexOf(v) === i)
+        .join(", ") || doc.actualLocationLabel || doc.searchLocation || "—";
+      return {
+        serialNumber: idx + 1,
+        id: String(doc._id || doc.id || ""),
+        businessName: String(doc.businessName || "—"),
+        mobileNumber: String(doc.originalPhone || doc.normalizedPhone || "—"),
+        category: String(doc.businessCategory || doc.normalizedCategoryLabel || "—"),
+        location: String(locationStr),
+      };
+    });
+    return {
+      generatedAt: new Date().toISOString(),
+      total: items.length,
+      scope: params.scope,
+      items,
+    };
+  }
+}
+
+function sanitizeExcelFormulaCell(value: unknown): string {
+  const str = String(value ?? "").trim();
+  if (!str) return "";
+  if (/^[=+\-@\t\r]/.test(str)) {
+    return `'${str}`;
+  }
+  return str;
+}
+
+function formatIstDateForExport(date: Date): string {
+  if (Number.isNaN(date.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: DEFAULT_TIMEZONE,
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+      hour: "2-digit",
+      minute: "2-digit",
+      hour12: true,
+    }).format(date);
+  } catch {
+    return date.toISOString();
   }
 }
 

@@ -47,6 +47,36 @@ export function isAutomationEnquiryDoc(doc: any): boolean {
   return false;
 }
 
+/**
+ * Matches ONLY legacy, unconfirmed, unassigned automation contacts stored in Enquiry.
+ * Genuine assigned or manually converted automation-origin CRM enquiries are NOT matched
+ * and continue to be included in all CRM dashboards, KPIs, and reports.
+ */
+export const UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH: Record<string, any> = {
+  $and: [
+    { $or: AUTOMATION_ORIGIN_OR_CLAUSES },
+    { $or: [{ assignedTo: null }, { assignedTo: { $exists: false } }] },
+    { $or: [{ lastFollowUpAt: null }, { lastFollowUpAt: { $exists: false } }] },
+    { "dealDone.isConfirmed": { $ne: true } },
+    {
+      $or: [
+        { "rejection.reason": { $exists: false } },
+        { "rejection.reason": null },
+      ],
+    },
+  ],
+};
+
+export function isUnconfirmedAutomationEnquiryDoc(doc: any): boolean {
+  if (!doc || typeof doc !== "object") return false;
+  if (!isAutomationEnquiryDoc(doc)) return false;
+  if (doc.assignedTo) return false;
+  if (doc.lastFollowUpAt) return false;
+  if (doc.dealDone?.isConfirmed === true) return false;
+  if (doc.rejection?.reason) return false;
+  return true;
+}
+
 export function sanitizeAutomationMetadataForRole(
   meta: any,
   role?: string,
@@ -895,7 +925,10 @@ function normalizeJourneyStageFilterToken(
   if (
     upper === "FOLLOW_UP" ||
     upper === "01. FOLLOW-UP" ||
-    upper === "FOLLOW-UP"
+    upper === "01. FOLLOW_UP" ||
+    upper === "01. FOLLOW UP" ||
+    upper === "FOLLOW-UP" ||
+    upper === "FOLLOW UP"
   )
     return "FOLLOW_UP";
   if (upper === "CONNECTED" || upper === "CONNECTED & DISCUSSED")
@@ -909,7 +942,9 @@ function normalizeJourneyStageFilterToken(
   if (
     upper === "MEETING_SCHEDULED" ||
     upper === "MEETING_PLAN" ||
+    upper === "MEETING PLAN" ||
     upper === "02. MEETING PLAN" ||
+    upper === "02. MEETING_PLAN" ||
     upper === "MEETING PLANNED" ||
     upper === "MEETING AGREED"
   )
@@ -923,7 +958,9 @@ function normalizeJourneyStageFilterToken(
   if (
     upper === "SITE_VISIT_PLANNED" ||
     upper === "SITE_VISIT_PLAN" ||
+    upper === "SITE VISIT PLAN" ||
     upper === "03. SITE VISIT PLAN" ||
+    upper === "03. SITE_VISIT_PLAN" ||
     upper === "SITE VISIT PLANNED"
   )
     return "SITE_VISIT_PLANNED";
@@ -938,6 +975,7 @@ function normalizeJourneyStageFilterToken(
   if (
     upper === "DEAL_DONE" ||
     upper === "04. DEAL DONE" ||
+    upper === "04. DEAL_DONE" ||
     upper === "DEAL DONE"
   )
     return "DEAL_DONE";
@@ -1040,13 +1078,35 @@ const WORKFLOW_STAGE_FILTER_ALIASES: Record<CanonicalWorkflowStage, string[]> =
     FOLLOW_UP: [
       "FOLLOW_UP",
       "01. Follow-up",
-      "Follow-up",
       "01. FOLLOW-UP",
+      "01. FOLLOW_UP",
+      "01. FOLLOW UP",
+      "Follow-up",
       "FOLLOW-UP",
+      "FOLLOW UP",
+      "Follow up",
     ],
-    MEETING_PLAN: ["MEETING_PLAN", "02. Meeting Plan"],
-    SITE_VISIT_PLAN: ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
-    DEAL_DONE: ["DEAL_DONE", "04. Deal Done"],
+    MEETING_PLAN: [
+      "MEETING_PLAN",
+      "02. Meeting Plan",
+      "02. MEETING_PLAN",
+      "Meeting Plan",
+      "02. MEETING PLAN",
+    ],
+    SITE_VISIT_PLAN: [
+      "SITE_VISIT_PLAN",
+      "03. Site Visit Plan",
+      "03. SITE_VISIT_PLAN",
+      "Site Visit Plan",
+      "03. SITE VISIT PLAN",
+    ],
+    DEAL_DONE: [
+      "DEAL_DONE",
+      "04. Deal Done",
+      "04. DEAL_DONE",
+      "Deal Done",
+      "04. DEAL DONE",
+    ],
   };
 
 /**
@@ -1062,26 +1122,44 @@ export function resolveWorkflowStageFilter(
   if (
     upper === "FOLLOW_UP" ||
     upper === "01. FOLLOW-UP" ||
-    upper === "FOLLOW-UP"
+    upper === "01. FOLLOW_UP" ||
+    upper === "01. FOLLOW UP" ||
+    upper === "FOLLOW-UP" ||
+    upper === "FOLLOW UP"
   ) {
     return {
       canonical: "FOLLOW_UP",
       aliases: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP,
     };
   }
-  if (upper === "MEETING_PLAN" || upper === "02. MEETING PLAN") {
+  if (
+    upper === "MEETING_PLAN" ||
+    upper === "MEETING PLAN" ||
+    upper === "02. MEETING PLAN" ||
+    upper === "02. MEETING_PLAN"
+  ) {
     return {
       canonical: "MEETING_PLAN",
       aliases: WORKFLOW_STAGE_FILTER_ALIASES.MEETING_PLAN,
     };
   }
-  if (upper === "SITE_VISIT_PLAN" || upper === "03. SITE VISIT PLAN") {
+  if (
+    upper === "SITE_VISIT_PLAN" ||
+    upper === "SITE VISIT PLAN" ||
+    upper === "03. SITE VISIT PLAN" ||
+    upper === "03. SITE_VISIT_PLAN"
+  ) {
     return {
       canonical: "SITE_VISIT_PLAN",
       aliases: WORKFLOW_STAGE_FILTER_ALIASES.SITE_VISIT_PLAN,
     };
   }
-  if (upper === "DEAL_DONE" || upper === "04. DEAL DONE") {
+  if (
+    upper === "DEAL_DONE" ||
+    upper === "DEAL DONE" ||
+    upper === "04. DEAL DONE" ||
+    upper === "04. DEAL_DONE"
+  ) {
     return {
       canonical: "DEAL_DONE",
       aliases: WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
@@ -3968,6 +4046,46 @@ export class EnquiryService {
       runId?: string;
       prospectId?: string;
     };
+  }): Promise<
+    | CreateEnquiryResult
+    | {
+        success: false;
+        statusCode: 403;
+        isDuplicate: false;
+        responseCode: "AUTOMATION_SEPARATION_ENFORCED";
+        message: string;
+        matches: Record<string, never>;
+        matchedEnquiries: [];
+        isRedFlag: false;
+        hasActiveLead: false;
+      }
+  > {
+    // APPROVED SEPARATION RULE:
+    // Automation-generated business contacts must remain strictly in the AutomationProspect
+    // calling pool and MUST NEVER automatically create CRM Enquiry documents.
+    // A genuine CRM Enquiry is created only after a Sales Agent contacts the business,
+    // confirms property interest, and manually submits the New Lead Enquiry form.
+    void input;
+    return {
+      success: false,
+      statusCode: 403,
+      isDuplicate: false,
+      responseCode: "AUTOMATION_SEPARATION_ENFORCED",
+      message:
+        "Automatic CRM enquiry creation from automation contacts is disabled. Contacts remain in the separate Automation Leads calling pool until confirmed and manually entered by a Sales Agent.",
+      matches: {},
+      matchedEnquiries: [],
+      isRedFlag: false,
+      hasActiveLead: false,
+    };
+  }
+
+  /** @deprecated Disabled legacy automation enquiry creation path */
+  private async _disabledCreateAutomationUnassignedEnquiry(input: {
+    businessName: string;
+    mobile: string;
+    source: string;
+    automationMetadata: any;
   }): Promise<CreateEnquiryResult> {
     if (
       !input.businessName ||
@@ -4390,6 +4508,59 @@ export class EnquiryService {
     });
 
     await enquiry.save();
+
+    // Idempotent AutomationProspect -> CRM conversion linking (non-blocking, exact normalized phone only).
+    // Runs strictly AFTER a genuine CRM Enquiry has succeeded — never on validation/duplicate/DNC failure.
+    if (!trustedAutomationUnassigned && enquiry?._id && normalizedMobile) {
+      try {
+        const prospectModel = mongoose.models.AutomationProspect;
+        const canUpdateProspect =
+          Boolean(prospectModel) &&
+          typeof prospectModel.updateMany === "function" &&
+          ((mongoose.connection.readyState === 1 &&
+            Boolean((mongoose.connection as any).db) &&
+            !(mongoose.connection as any).db?.mock) ||
+            prospectModel.updateMany !== (mongoose.Model as any).updateMany);
+        if (canUpdateProspect) {
+          const normalized10 = extractNormalized10DigitPhone(normalizedMobile);
+          const exactPhones = Array.from(
+            new Set(
+              [
+                normalizedMobile,
+                normalized10 ? `+91${normalized10}` : "",
+                normalized10 || "",
+              ].filter(Boolean),
+            ),
+          );
+          if (exactPhones.length > 0) {
+            const convertedByObjId =
+              creator?.id && Types.ObjectId.isValid(creator.id)
+                ? new Types.ObjectId(creator.id)
+                : null;
+            await prospectModel.updateMany(
+              {
+                normalizedPhone: { $in: exactPhones },
+                conversionStatus: { $ne: "CONVERTED" },
+              },
+              {
+                $set: {
+                  conversionStatus: "CONVERTED",
+                  convertedEnquiryId: enquiry._id,
+                  convertedBy: convertedByObjId,
+                  convertedByName: creator?.name || null,
+                  convertedAt: new Date(),
+                },
+              },
+            );
+          }
+        }
+      } catch (convErr) {
+        console.warn(
+          "[EnquiryService] Automation prospect conversion link warning:",
+          sanitizeErrorMessage(convErr),
+        );
+      }
+    }
 
     if (
       enquiry.assignedTo &&
@@ -8129,6 +8300,7 @@ export class EnquiryService {
 
   private isEnquiryUnprocessedForNewLeads(doc: any): boolean {
     if (!doc) return false;
+    if (isUnconfirmedAutomationEnquiryDoc(doc)) return false;
     if (doc.status && doc.status !== "ACTIVE") return false;
     if (doc.isActive === false) return false;
     if (doc.dealDone?.isConfirmed === true) return false;
@@ -8178,7 +8350,7 @@ export class EnquiryService {
     let candQuery: any = Enquiry.find(candidateFilter);
     if (typeof candQuery?.select === "function") {
       candQuery = candQuery.select(
-        "_id status isActive assignedTo currentStage lastFollowUpOutcome lastFollowUpAt journeyProgress qualification meetingPlan siteVisitPlan negotiation dealDone rejection nextFollowUpDate nextFollowUpTime nextFollowUpAt createdAt",
+        "_id status isActive assignedTo currentStage lastFollowUpOutcome lastFollowUpAt journeyProgress qualification meetingPlan siteVisitPlan negotiation dealDone rejection nextFollowUpDate nextFollowUpTime nextFollowUpAt createdAt leadOrigin automationMetadata source unassignedReason",
       );
     }
     if (typeof candQuery?.lean === "function") {
@@ -8905,6 +9077,17 @@ export class EnquiryService {
           }
         : null;
 
+    const rawOriginEarly =
+      typeof query.leadOrigin === "string"
+        ? query.leadOrigin.trim().toUpperCase()
+        : "";
+    if (rawOriginEarly !== "AUTOMATION" && hasRealDb) {
+      // Strictly exclude unconfirmed legacy automation contacts BEFORE newLeadsOnly resolution,
+      // counting, sorting, pagination, search, and project options — while preserving genuinely
+      // assigned, interacted, or converted automation-origin CRM leads.
+      andConditions.push({ $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH] });
+    }
+
     if (isNewLeadsOnly) {
       if (requestedStage && requestedStage.canonical !== "FOLLOW_UP") {
         return {
@@ -9610,7 +9793,8 @@ export class EnquiryService {
                 Enquiry.countDocuments(scopeAutoFilter),
               ]);
               return {
-                total: manualCount + automationCount,
+                // Parent Unassigned Leads badge strictly counts genuine CRM unassigned enquiries only.
+                total: manualCount,
                 manual: manualCount,
                 automation: automationCount,
               };
@@ -11800,6 +11984,15 @@ export class EnquiryService {
           (mongoose.Model as any).countDocuments &&
         (Enquiry as any).aggregate === (mongoose.Model as any).aggregate;
 
+      if (isNativeEnquiryCounts) {
+        // Strictly exclude unconfirmed legacy automation contacts from all CRM dashboard KPIs
+        // while preserving genuine assigned or converted automation-origin CRM leads.
+        enquiryFilter.$and = [
+          ...(Array.isArray(enquiryFilter.$and) ? enquiryFilter.$and : []),
+          { $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH] },
+        ];
+      }
+
       const runTaskQuery = async (
         filterObj: Record<string, any>,
       ): Promise<any[]> => {
@@ -11990,6 +12183,161 @@ export class EnquiryService {
             {
               $group: {
                 _id: null,
+                totalLeadsAllTimeCount: {
+                  $sum: {
+                    $cond: [{ $ne: ["$isActive", false] }, 1, 0],
+                  },
+                },
+                totalLeadsAssignedCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          {
+                            $ne: [{ $ifNull: ["$assignedTo", null] }, null],
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsUnassignedCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          {
+                            $eq: [{ $ifNull: ["$assignedTo", null] }, null],
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsManualCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          { $ne: ["$leadOrigin", "AUTOMATION"] },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsAutomationCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          { $eq: ["$leadOrigin", "AUTOMATION"] },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsBulkUploadedCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          {
+                            $ne: [{ $ifNull: ["$importId", null] }, null],
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsInactiveCount: {
+                  $sum: {
+                    $cond: [{ $eq: ["$isActive", false] }, 1, 0],
+                  },
+                },
+                totalLeadsCompletedAllTimeCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          { $eq: ["$dealDone.isConfirmed", true] },
+                          {
+                            $in: [
+                              "$currentStage",
+                              WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
+                            ],
+                          },
+                          { $ne: ["$status", "CLOSED"] },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsClosedRejectedAllTimeCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          {
+                            $or: [
+                              {
+                                $and: [
+                                  {
+                                    $ne: [
+                                      { $type: "$rejection.reason" },
+                                      "missing",
+                                    ],
+                                  },
+                                  { $ne: ["$rejection.reason", null] },
+                                ],
+                              },
+                              {
+                                $and: [
+                                  { $eq: ["$status", "CLOSED"] },
+                                  { $ne: ["$dealDone.isConfirmed", true] },
+                                ],
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
+                totalLeadsDncAllTimeCount: {
+                  $sum: {
+                    $cond: [
+                      {
+                        $and: [
+                          { $ne: ["$isActive", false] },
+                          { $eq: ["$isDoNotContact", true] },
+                        ],
+                      },
+                      1,
+                      0,
+                    ],
+                  },
+                },
                 todayCount: {
                   $sum: { $cond: [createdInPeriodAggCond, 1, 0] },
                 },
@@ -12005,7 +12353,7 @@ export class EnquiryService {
                               {
                                 $in: [
                                   "$currentStage",
-                                  ["DEAL_DONE", "04. Deal Done"],
+                                  WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                                 ],
                               },
                             ],
@@ -12063,7 +12411,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["MEETING_PLAN", "02. Meeting Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.MEETING_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -12091,7 +12439,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.SITE_VISIT_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -12117,7 +12465,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["DEAL_DONE", "04. Deal Done"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                             ],
                           },
                           { $eq: ["$dealDone.isConfirmed", true] },
@@ -12281,6 +12629,16 @@ export class EnquiryService {
               g.bookedOuterSideCountDoc || 0,
               g.junkCountDoc || 0,
               g.negotiationCountDoc || 0,
+              g.totalLeadsAllTimeCount || 0,
+              g.totalLeadsAssignedCount || 0,
+              g.totalLeadsUnassignedCount || 0,
+              g.totalLeadsManualCount || 0,
+              g.totalLeadsAutomationCount || 0,
+              g.totalLeadsBulkUploadedCount || 0,
+              g.totalLeadsInactiveCount || 0,
+              g.totalLeadsCompletedAllTimeCount || 0,
+              g.totalLeadsClosedRejectedAllTimeCount || 0,
+              g.totalLeadsDncAllTimeCount || 0,
             ];
           })
         : Promise.all([
@@ -12312,7 +12670,7 @@ export class EnquiryService {
                 ...enquiryFilter,
                 status: "ACTIVE",
                 "dealDone.isConfirmed": { $ne: true },
-                currentStage: { $in: ["MEETING_PLAN", "02. Meeting Plan"] },
+                currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.MEETING_PLAN },
               }),
             ),
             Enquiry.countDocuments(
@@ -12321,14 +12679,14 @@ export class EnquiryService {
                 status: "ACTIVE",
                 "dealDone.isConfirmed": { $ne: true },
                 currentStage: {
-                  $in: ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
+                  $in: WORKFLOW_STAGE_FILTER_ALIASES.SITE_VISIT_PLAN,
                 },
               }),
             ),
             Enquiry.countDocuments(
               withPeriodDealFilter({
                 ...enquiryFilter,
-                currentStage: { $in: ["DEAL_DONE", "04. Deal Done"] },
+                currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE },
                 "dealDone.isConfirmed": true,
                 status: { $ne: "CLOSED" },
                 ...(this.hasRealDbConnection()
@@ -12386,6 +12744,10 @@ export class EnquiryService {
                 lastFollowUpOutcome: "NEGOTIATION",
               }),
             ),
+            Enquiry.countDocuments({
+              ...enquiryFilter,
+              isActive: { $ne: false },
+            }),
           ]);
 
       const activeEnquiriesPromise: Promise<any[]> = (async () => {
@@ -12395,14 +12757,14 @@ export class EnquiryService {
             status: "ACTIVE",
             "dealDone.isConfirmed": { $ne: true },
             currentStage: isNativeEnquiryFind
-              ? { $nin: ["DEAL_DONE", "04. Deal Done"] }
+              ? { $nin: WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE }
               : { $ne: "DEAL_DONE" },
           });
 
           const queryWithSelect =
             typeof (enqQuery as any)?.select === "function"
               ? (enqQuery as any).select(
-                  "name qualification currentStage status assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt createdAt updatedAt",
+                  "name qualification currentStage status assignedTo managerId createdById meetingPlan siteVisitPlan negotiation dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage journeyMilestones createdAt updatedAt",
                 )
               : enqQuery;
 
@@ -12560,6 +12922,16 @@ export class EnquiryService {
           bookedOuterSideCountDoc,
           junkCountDoc,
           negotiationCountDoc,
+          totalLeadsAllTimeCount = 0,
+          totalLeadsAssignedCount = 0,
+          totalLeadsUnassignedCount = 0,
+          totalLeadsManualCount = 0,
+          totalLeadsAutomationCount = 0,
+          totalLeadsBulkUploadedCount = 0,
+          totalLeadsInactiveCount = 0,
+          totalLeadsCompletedAllTimeCount = 0,
+          totalLeadsClosedRejectedAllTimeCount = 0,
+          totalLeadsDncAllTimeCount = 0,
         ],
         rawActiveEnquiries,
         taskStatusCounts,
@@ -12571,7 +12943,9 @@ export class EnquiryService {
 
       const activeEnquiriesForQualification = rawActiveEnquiries.filter(
         (e) =>
-          !isTerminalEnquiryDoc(e) && isEnquiryInActorScope(e, e?.assignedTo),
+          !isTerminalEnquiryDoc(e) &&
+          !isUnconfirmedAutomationEnquiryDoc(e) &&
+          isEnquiryInActorScope(e, e?.assignedTo),
       );
       const activeEnquiryMap = new Map<string, any>();
       const activeEnquiryObjectIds: Types.ObjectId[] = [];
@@ -13163,6 +13537,50 @@ export class EnquiryService {
         totalActiveCount,
       );
 
+      // Mutually exclusive canonical journey-stage breakdown over the exact same active period population
+      const journeyStageBreakdown = {
+        followUp: 0,
+        connected: 0,
+        detailsShared: 0,
+        meetingPlan: 0,
+        siteVisitPlan: 0,
+        negotiation: 0,
+        dealDone: completedDealsCount,
+      };
+      for (const enq of qualificationScopeEnquiries) {
+        const canonical = resolveAuthoritativeJourneyStageForDoc(enq);
+        switch (canonical) {
+          case "CONNECTED":
+            journeyStageBreakdown.connected += 1;
+            break;
+          case "DETAILS_SHARED":
+            journeyStageBreakdown.detailsShared += 1;
+            break;
+          case "MEETING_SCHEDULED":
+          case "MEETING_DONE":
+            journeyStageBreakdown.meetingPlan += 1;
+            break;
+          case "SITE_VISIT_PLANNED":
+          case "SITE_VISIT_COMPLETED":
+            journeyStageBreakdown.siteVisitPlan += 1;
+            break;
+          case "NEGOTIATION":
+            journeyStageBreakdown.negotiation += 1;
+            break;
+          case "DEAL_DONE":
+            break;
+          case "FOLLOW_UP":
+          default:
+            journeyStageBreakdown.followUp += 1;
+            break;
+        }
+      }
+
+      const resolvedTotalLeadsCount =
+        typeof totalLeadsAllTimeCount === "number" && totalLeadsAllTimeCount >= 0
+          ? totalLeadsAllTimeCount
+          : totalActiveCount;
+
       return {
         success: true,
         data: {
@@ -13170,6 +13588,19 @@ export class EnquiryService {
           pendingFollowUpsCount,
           futureFollowUpsCount,
           activePipelineCount: totalActiveCount,
+          totalLeadsCount: resolvedTotalLeadsCount,
+          totalLeadsBreakdown: {
+            total: resolvedTotalLeadsCount,
+            assigned: totalLeadsAssignedCount,
+            unassigned: totalLeadsUnassignedCount,
+            manual: totalLeadsManualCount,
+            automation: totalLeadsAutomationCount,
+            bulkUploaded: totalLeadsBulkUploadedCount,
+            inactive: totalLeadsInactiveCount,
+            completedDeals: totalLeadsCompletedAllTimeCount,
+            closedRejected: totalLeadsClosedRejectedAllTimeCount,
+            doNotContact: totalLeadsDncAllTimeCount,
+          },
           completedDealsCount,
           rejectedCount,
           dealLostCount,
@@ -13185,6 +13616,7 @@ export class EnquiryService {
             siteVisitPlan: stage3Count,
             dealDone: completedDealsCount,
           },
+          journeyStageBreakdown,
           scheduledMilestones,
           pendingStages,
           futureStages,
@@ -13329,6 +13761,9 @@ export class EnquiryService {
       const enquiryBaseQuery: Record<string, any> = {
         ...enquiryFilter,
         status: "ACTIVE",
+        ...(isNativeEnquiryFind
+          ? { $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH] }
+          : {}),
       };
       if (!isManagerActivityMode) {
         enquiryBaseQuery["dealDone.isConfirmed"] = { $ne: true };
@@ -13340,7 +13775,7 @@ export class EnquiryService {
       let enqQuery: any = Enquiry.find(enquiryBaseQuery);
       if (typeof enqQuery?.select === "function") {
         enqQuery = enqQuery.select(
-          "name mobile normalizedMobile projectName preferredContactMethod preferredContactTiming requirement currentStage status isActive qualification negotiation journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime nextFollowUpAt description updatedAt createdAt",
+          "name mobile normalizedMobile projectName preferredContactMethod preferredContactTiming requirement currentStage status isActive qualification negotiation journeyProgress journeyProgressStage journeyProgressUpdatedAt journeyMilestones assignedTo managerId createdById meetingPlan siteVisitPlan dealDone rejection isDoNotContact lastFollowUpOutcome lastFollowUpAt nextFollowUpDate nextFollowUpTime nextFollowUpAt description updatedAt createdAt leadOrigin automationMetadata source unassignedReason",
         );
       }
       if (typeof enqQuery?.lean === "function") {
@@ -13398,9 +13833,10 @@ export class EnquiryService {
       };
 
       const activeEnquiries = rawEnquiries.filter((e) =>
-        isManagerActivityMode
+        !isUnconfirmedAutomationEnquiryDoc(e) &&
+        (isManagerActivityMode
           ? !isClosedOrDncEnquiry(e) && isEnqInScope(e)
-          : !isTerminalEnquiryDoc(e) && isEnqInScope(e),
+          : !isTerminalEnquiryDoc(e) && isEnqInScope(e)),
       );
       const nonDealActiveEnquiries = activeEnquiries.filter(
         (e) => !isDealDoneEnquiry(e),
@@ -19554,7 +19990,7 @@ export class EnquiryService {
                               {
                                 $in: [
                                   "$currentStage",
-                                  ["DEAL_DONE", "04. Deal Done"],
+                                  WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                                 ],
                               },
                             ],
@@ -19612,7 +20048,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["MEETING_PLAN", "02. Meeting Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.MEETING_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -19640,7 +20076,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.SITE_VISIT_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -19666,7 +20102,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["DEAL_DONE", "04. Deal Done"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                             ],
                           },
                           { $eq: ["$dealDone.isConfirmed", true] },
@@ -20390,7 +20826,7 @@ export class EnquiryService {
                               {
                                 $in: [
                                   "$currentStage",
-                                  ["DEAL_DONE", "04. Deal Done"],
+                                  WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                                 ],
                               },
                             ],
@@ -20448,7 +20884,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["MEETING_PLAN", "02. Meeting Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.MEETING_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -20476,7 +20912,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["SITE_VISIT_PLAN", "03. Site Visit Plan"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.SITE_VISIT_PLAN,
                             ],
                           },
                           { $ne: ["$isDoNotContact", true] },
@@ -20502,7 +20938,7 @@ export class EnquiryService {
                           {
                             $in: [
                               "$currentStage",
-                              ["DEAL_DONE", "04. Deal Done"],
+                              WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE,
                             ],
                           },
                           { $eq: ["$dealDone.isConfirmed", true] },
@@ -27067,6 +27503,7 @@ export class EnquiryService {
             dealsClosedCount: 0,
             totalDealValue: 0,
             pendingOverdueCount: 0,
+            totalAssignedLeads: 0,
             activeEmployeesCount: 0,
             lowActivityEmployeesCount: 0,
             inactiveEmployeesCount: 0,
@@ -27123,11 +27560,12 @@ export class EnquiryService {
         rangeStart && rangeEnd
           ? { $gte: rangeStart, $lte: rangeEnd }
           : undefined;
+      const businessTz = getBusinessTimezone();
       const now = new Date();
       const { rangeStart: resolvedStartOfToday, rangeEnd: resolvedEndOfToday } =
         resolveCrmCalendarPeriodBounds("today", {
           referenceNow: now,
-          timeZone: getBusinessTimezone(),
+          timeZone: businessTz,
         });
       const startOfToday =
         resolvedStartOfToday ||
@@ -27146,6 +27584,7 @@ export class EnquiryService {
 
       const actFilter: Record<string, any> = {
         performedBy: { $in: empObjIds },
+        isSystem: { $ne: true },
       };
       if (dateFilter) {
         actFilter.createdAt = dateFilter;
@@ -27178,23 +27617,49 @@ export class EnquiryService {
         mongoose.connection.readyState === 1 &&
         (EnquiryActivity as any).find === (mongoose.Model as any).find &&
         typeof (EnquiryActivity as any).aggregate === "function";
+      const isNativeEnquiryFind =
+        this.hasRealDbConnection() &&
+        (Enquiry as any).find === (mongoose.Model as any).find;
+      const isNativeTaskFind =
+        this.hasRealDbConnection() &&
+        (FollowUpTask as any).find === (mongoose.Model as any).find;
+
+      const activeAssignedEnquiryFilter: Record<string, any> = {
+        assignedTo: { $in: empObjIds },
+        status: "ACTIVE",
+        isActive: { $ne: false },
+        "dealDone.isConfirmed": { $ne: true },
+        currentStage: { $nin: WORKFLOW_STAGE_FILTER_ALIASES.DEAL_DONE },
+        isDoNotContact: { $ne: true },
+      };
+      if (isNativeEnquiryFind) {
+        activeAssignedEnquiryFilter.$or = [
+          { "rejection.reason": { $exists: false } },
+          { "rejection.reason": null },
+        ];
+      }
 
       const [
         periodActivities,
         allTimeLatestActivities,
         confirmedDeals,
-        pendingTasks,
+        rawActiveAssignedEnquiries,
       ] = await Promise.all([
         execFind(
           EnquiryActivity,
           actFilter,
-          "enquiryId performedBy type outcome metadata createdAt",
+          "enquiryId performedBy type outcome metadata isSystem createdAt",
           { createdAt: -1 },
         ),
         dateFilter
           ? canUseNativeActivityAgg
             ? EnquiryActivity.aggregate([
-                { $match: { performedBy: { $in: empObjIds } } },
+                {
+                  $match: {
+                    performedBy: { $in: empObjIds },
+                    isSystem: { $ne: true },
+                  },
+                },
                 {
                   $group: {
                     _id: "$performedBy",
@@ -27204,22 +27669,58 @@ export class EnquiryService {
               ])
             : execFind(
                 EnquiryActivity,
-                { performedBy: { $in: empObjIds } },
-                "performedBy createdAt",
+                { performedBy: { $in: empObjIds }, isSystem: { $ne: true } },
+                "performedBy isSystem createdAt",
                 { createdAt: -1 },
               )
           : Promise.resolve([]),
         execFind(Enquiry, dealFilter, "assignedTo dealDone"),
         execFind(
-          FollowUpTask,
-          {
-            assignedTo: { $in: empObjIds },
-            status: "PENDING",
-            followUpDate: { $lte: endOfToday },
-          },
-          "assignedTo followUpDate",
+          Enquiry,
+          activeAssignedEnquiryFilter,
+          "_id assignedTo status isActive currentStage dealDone rejection isDoNotContact",
         ),
       ]);
+
+      const activeAssignedEnquiries = (rawActiveAssignedEnquiries || []).filter(
+        (enq: any) => enq && enq.isActive !== false && !isTerminalEnquiryDoc(enq),
+      );
+      const activeEnquiryOwnerMap = new Map<string, string>();
+      const activeEnquiryObjIds: Types.ObjectId[] = [];
+      for (const enq of activeAssignedEnquiries) {
+        const eid = extractRefId(enq._id || enq.id);
+        const ownerId = extractRefId(enq.assignedTo);
+        if (!eid || !ownerId) continue;
+        if (!activeEnquiryOwnerMap.has(eid)) {
+          activeEnquiryOwnerMap.set(eid, ownerId);
+          if (Types.ObjectId.isValid(eid)) {
+            activeEnquiryObjIds.push(new Types.ObjectId(eid));
+          }
+        }
+      }
+
+      // Join active FollowUpTask records strictly to active non-terminal enquiries
+      // so closed/deal-done/rejected/DNC leads and reassigned stale owners never inflate overdue counts.
+      const pendingTaskFilter: Record<string, any> =
+        isNativeTaskFind && isNativeEnquiryFind
+          ? {
+              enquiryId: { $in: activeEnquiryObjIds },
+              status: { $in: ACTIVE_TASK_STATUSES },
+              followUpDate: { $lte: endOfToday },
+            }
+          : {
+              assignedTo: { $in: empObjIds },
+              status: { $in: ACTIVE_TASK_STATUSES },
+              followUpDate: { $lte: endOfToday },
+            };
+      const pendingTasks =
+        isNativeTaskFind && isNativeEnquiryFind && activeEnquiryObjIds.length === 0
+          ? []
+          : await execFind(
+              FollowUpTask,
+              pendingTaskFilter,
+              "enquiryId assignedTo followUpDate followUpTime status",
+            );
 
       const lastActiveGlobalMap = new Map<string, Date>();
       const sourceForLastActive = dateFilter
@@ -27253,6 +27754,7 @@ export class EnquiryService {
           isActive: u.isActive !== false,
           managerId: mgrIdStr,
           managerName: mgrIdStr ? managerNameMap.get(mgrIdStr) || null : null,
+          assignedLeadsCount: 0,
           totalCallsLogged: 0,
           connectedCount: 0,
           noAnswerBusyCount: 0,
@@ -27299,8 +27801,17 @@ export class EnquiryService {
         return tr;
       };
 
+      // Count unique currently assigned active non-terminal leads per employee (single owner, zero double counting)
+      for (const ownerId of activeEnquiryOwnerMap.values()) {
+        const row = statsMap.get(ownerId);
+        if (row) {
+          row.assignedLeadsCount = (row.assignedLeadsCount || 0) + 1;
+        }
+      }
+
       let syntheticMilestoneSeq = 0;
       for (const act of periodActivities) {
+        if (act.isSystem === true) continue;
         const empId = act.performedBy ? act.performedBy.toString() : null;
         if (!empId) continue;
         const row = statsMap.get(empId);
@@ -27429,19 +27940,60 @@ export class EnquiryService {
         row.totalDealValue += Number(deal.dealDone?.price || 0);
       }
 
+      const overdueEnqByEmp = new Map<string, Set<string>>();
+      const todayPendingEnqByEmp = new Map<string, Set<string>>();
+      let syntheticTaskSeq = 0;
       for (const t of pendingTasks) {
-        const empId = t.assignedTo
-          ? (t.assignedTo._id || t.assignedTo).toString()
-          : null;
+        const rawEnqId = extractRefId(t.enquiryId);
+        const taskOwnerId = extractRefId(t.assignedTo);
+        let empId: string | null = null;
+        if (rawEnqId && activeEnquiryOwnerMap.has(rawEnqId)) {
+          empId = activeEnquiryOwnerMap.get(rawEnqId) || null;
+        } else if (isNativeEnquiryFind || (rawEnqId && activeEnquiryOwnerMap.size > 0)) {
+          // Exclude tasks tied to closed/rejected/deal-done/DNC/missing enquiries
+          continue;
+        } else {
+          empId = taskOwnerId || null;
+        }
         if (!empId) continue;
         const row = statsMap.get(empId);
         if (!row) continue;
+
+        const dedupKey = rawEnqId || `task-${extractRefId(t._id || t.id) || ++syntheticTaskSeq}`;
         const fDate = t.followUpDate ? new Date(t.followUpDate) : null;
-        if (fDate && fDate < startOfToday) {
-          row.pendingOverdueCount += 1;
+        const bucket = fDate
+          ? classifyFollowUpBucket(fDate, t.followUpTime, now, businessTz)
+          : null;
+        const isOverdue =
+          bucket === "PENDING" || (fDate !== null && !bucket && fDate < startOfToday);
+
+        if (isOverdue) {
+          let empOverdue = overdueEnqByEmp.get(empId);
+          if (!empOverdue) {
+            empOverdue = new Set<string>();
+            overdueEnqByEmp.set(empId, empOverdue);
+          }
+          empOverdue.add(dedupKey);
+          const empToday = todayPendingEnqByEmp.get(empId);
+          if (empToday) empToday.delete(dedupKey);
         } else {
-          row.pendingTodayCount += 1;
+          const empOverdue = overdueEnqByEmp.get(empId);
+          if (empOverdue?.has(dedupKey)) continue;
+          let empToday = todayPendingEnqByEmp.get(empId);
+          if (!empToday) {
+            empToday = new Set<string>();
+            todayPendingEnqByEmp.set(empId, empToday);
+          }
+          empToday.add(dedupKey);
         }
+      }
+      for (const [empId, set] of overdueEnqByEmp.entries()) {
+        const row = statsMap.get(empId);
+        if (row) row.pendingOverdueCount = set.size;
+      }
+      for (const [empId, set] of todayPendingEnqByEmp.entries()) {
+        const row = statsMap.get(empId);
+        if (row) row.pendingTodayCount = set.size;
       }
 
       const employees: EmployeeWorkSummary[] = Array.from(
@@ -27488,6 +28040,8 @@ export class EnquiryService {
           acc.dealsClosedCount += e.dealsClosedCount;
           acc.totalDealValue += e.totalDealValue;
           acc.pendingOverdueCount += e.pendingOverdueCount;
+          acc.totalAssignedLeads =
+            (acc.totalAssignedLeads || 0) + (e.assignedLeadsCount || 0);
           if (e.activityStatus === "ACTIVE_TODAY")
             acc.activeEmployeesCount += 1;
           else if (e.activityStatus === "LOW_ACTIVITY")
@@ -27505,6 +28059,7 @@ export class EnquiryService {
           dealsClosedCount: 0,
           totalDealValue: 0,
           pendingOverdueCount: 0,
+          totalAssignedLeads: 0,
           activeEmployeesCount: 0,
           lowActivityEmployeesCount: 0,
           inactiveEmployeesCount: 0,

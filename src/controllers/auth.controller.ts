@@ -233,11 +233,41 @@ export class AuthController {
         });
       }
 
-      await this.service.changePassword(req.user.id, parseResult.data);
+      const result = await this.service.changePassword(
+        req.user.id,
+        parseResult.data,
+        this.getSessionMetadata(req),
+      );
 
+      if (result.sessionReissued && result.token) {
+        this.setSessionCookies(
+          req,
+          res,
+          result.token,
+          result.refreshToken,
+          result.refreshTokenExpiresAt,
+        );
+        return res.status(200).json({
+          success: true,
+          message: 'Password changed successfully.',
+          data: {
+            token: result.token,
+            ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
+            user: result.user,
+            sessionReissued: true,
+          },
+        });
+      }
+
+      this.clearSessionCookies(req, res);
       return res.status(200).json({
         success: true,
-        message: 'Password changed successfully.'
+        message: 'Password updated successfully. Please sign in again with your new password.',
+        data: {
+          user: result.user,
+          sessionReissued: false,
+          requiresReauthentication: true,
+        },
       });
     } catch (err: unknown) {
       const statusCode = (err as any)?.statusCode || 500;
@@ -276,7 +306,10 @@ export class AuthController {
       const cookies = req.cookies || parseCookies(req.headers.cookie);
       const result = await this.service.skipPasswordChange(req.user.id, cookies[REFRESH_COOKIE_NAME]);
 
-      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions(req));
+      const remainingMs = result.refreshTokenExpiresAt
+        ? Math.max(0, result.refreshTokenExpiresAt.getTime() - Date.now())
+        : undefined;
+      res.cookie(AUTH_COOKIE_NAME, result.token, getAuthCookieOptions(req, remainingMs));
 
       return res.status(200).json({
         success: true,
@@ -369,11 +402,21 @@ export class AuthController {
       });
     } catch (err: unknown) {
       const typedErr = err as Error & { statusCode?: number; errorCode?: string };
+      if (typedErr.statusCode === 409) {
+        // Recoverable concurrent rotation conflict: DO NOT clear cookies belonging
+        // to the winning concurrent refresh request.
+        return res.status(409).json({
+          success: false,
+          error: typedErr.errorCode || 'RefreshConflict',
+          message: typedErr.message || 'A concurrent session refresh is already in progress. Please retry shortly.'
+        });
+      }
+
       if (typedErr.statusCode === 401) {
         this.clearSessionCookies(req, res);
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
+          error: typedErr.errorCode || 'Unauthorized',
           message: typedErr.message || 'Session has expired or been revoked.'
         });
       }

@@ -1,6 +1,7 @@
 import { Schema, model, Document, Types } from "mongoose";
 import {
   AutomationLeadType,
+  AutomationConversionStatus,
   AutomationPropertyType,
   AutomationProspectStatus,
   AutomationRequirementType,
@@ -71,6 +72,15 @@ export interface IAutomationProspect extends Document {
   matchedSource?: string;
   crmLeadId?: Types.ObjectId | null;
   importedAt?: Date;
+  // Separate Automation Calling Pool & explicit Sales conversion tracking
+  inAutomationPool?: boolean;
+  addedToPoolAt?: Date | null;
+  conversionStatus?: AutomationConversionStatus;
+  convertedEnquiryId?: Types.ObjectId | null;
+  convertedBy?: Types.ObjectId | null;
+  convertedByName?: string;
+  convertedAt?: Date | null;
+  legacyEnquiryId?: Types.ObjectId | null;
   importAttempts: number;
   lastError?: string;
   rawSummary?: Record<string, unknown>;
@@ -218,6 +228,19 @@ const automationProspectSchema = new Schema<IAutomationProspect>(
     matchedSource: { type: String, trim: true },
     crmLeadId: { type: Schema.Types.ObjectId, ref: "Enquiry", default: null, index: true },
     importedAt: { type: Date },
+    inAutomationPool: { type: Boolean, default: false, index: true },
+    addedToPoolAt: { type: Date, default: null },
+    conversionStatus: {
+      type: String,
+      enum: ["UNCONVERTED", "CONVERTED"],
+      default: "UNCONVERTED",
+      index: true,
+    },
+    convertedEnquiryId: { type: Schema.Types.ObjectId, ref: "Enquiry", default: null, index: true },
+    convertedBy: { type: Schema.Types.ObjectId, ref: "User", default: null },
+    convertedByName: { type: String, trim: true },
+    convertedAt: { type: Date, default: null },
+    legacyEnquiryId: { type: Schema.Types.ObjectId, ref: "Enquiry", default: null },
     importAttempts: { type: Number, default: 0, min: 0 },
     lastError: { type: String, trim: true },
     rawSummary: { type: Schema.Types.Mixed, required: false },
@@ -254,6 +277,7 @@ automationProspectSchema.index(
 );
 
 automationProspectSchema.index({ importStatus: 1, fetchedAt: -1 });
+automationProspectSchema.index({ inAutomationPool: 1, conversionStatus: 1, fetchedAt: -1 });
 automationProspectSchema.index({ searchLocation: 1, businessCategory: 1, fetchedAt: -1 });
 automationProspectSchema.index({ normalizedCategory: 1, normalizedLocation: 1, fetchedAt: -1 });
 

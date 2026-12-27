@@ -463,21 +463,26 @@ const run = async () => {
     });
 
     // --- DASHBOARD SUMMARY ---
-    await test('06. Dashboard excludes AI Automation & legacy ambiguous leads from unassigned counts', async () => {
+    await test('06. Dashboard excludes AI Automation & legacy ambiguous leads and deduplicates unique active follow-up leads', async () => {
       const res = await reqJson('GET', '/api/v1/marketing-manager/dashboard?period=month', mmToken);
       assert.equal(res.status, 200);
       assertNoConfidentialLeak(res.raw, 'dashboard');
       assert.equal(res.body.data.manualUnassignedLeads, 3);
       assert.equal(res.body.data.bulkUploadedUnassignedLeads, 2);
       assert.equal(res.body.data.availableUnassignedLeads, 5);
-      assert.equal(res.body.data.totalPendingFollowUps, 4);
-      assert.equal(res.body.data.todaysFollowUps, 2);
-      assert.equal(res.body.data.futureFollowUps, 2);
+      // leadAssigned1 has 4 active tasks (2 today, 2 future) -> unique-lead bucket sum is exactly 1 (never inflated to 4!)
+      assert.equal(
+        res.body.data.totalPendingFollowUps +
+          res.body.data.todaysFollowUps +
+          res.body.data.futureFollowUps,
+        1
+      );
+      assert.ok(res.body.data.totalPendingFollowUps <= res.body.data.totalAssignedLeads);
       assert.equal(res.body.data.totalDealDone, 1);
     });
 
     // --- TEAM PERFORMANCE MATRIX (ALL 23 COLUMNS & 15 OUTCOMES) ---
-    await test('07. Team Performance returns all 15 outcomes, prevents double-counting, excludes system events, preserves reassignment attribution', async () => {
+    await test('07. Team Performance returns all 15 outcomes, deduplicates unique-lead follow-ups, excludes system events, preserves reassignment attribution', async () => {
       const res = await reqJson('GET', '/api/v1/marketing-manager/team-performance?period=month', mmToken);
       assert.equal(res.status, 200);
       assertNoConfidentialLeak(res.raw, 'team-performance');
@@ -485,9 +490,14 @@ const run = async () => {
 
       const mohit = res.body.data.rows.find((r: any) => r.employeeId === sa1Id.toString());
       assert.ok(mohit, 'Mohit Shah row must exist');
-      assert.equal(mohit.pendingFollowUps, 4);
-      assert.equal(mohit.todaysFollowUps, 2);
-      assert.equal(mohit.futureFollowUps, 2);
+      assert.equal(typeof mohit.newLeads, 'number', 'New Leads must be numeric');
+      assert.equal(mohit.totalAssignedLeads, 1);
+      assert.ok(mohit.pendingFollowUps <= mohit.totalAssignedLeads, 'Pending unique leads must never exceed assigned leads');
+      assert.equal(
+        mohit.pendingFollowUps + mohit.todaysFollowUps + mohit.futureFollowUps,
+        1,
+        '4 tasks on 1 lead must collapse to 1 unique authoritative follow-up bucket'
+      );
       assert.equal(mohit.completedFollowUps, 15, 'Dup taskId and system event must NOT double count');
       for (const col of MM_OUTCOME_COLUMNS) {
         assert.equal(mohit.outcomes[col.key], 1, `Expected outcome ${col.key} = 1`);
@@ -501,16 +511,27 @@ const run = async () => {
     });
 
     // --- CLICKABLE DRILL-DOWN MATCHING ---
-    await test('08. Drill-down pending count of 4 returns exactly 4 strictly masked records', async () => {
+    await test('08. Drill-down for active follow-up metric matches Matrix unique-lead count identically and masks PII', async () => {
+      const mat = await reqJson('GET', '/api/v1/marketing-manager/team-performance?period=month', mmToken);
+      const mohit = mat.body.data.rows.find((r: any) => r.employeeId === sa1Id.toString());
+      const metric = mohit.pendingFollowUps > 0 ? 'PENDING_FOLLOW_UPS' : mohit.todaysFollowUps > 0 ? 'TODAYS_FOLLOW_UPS' : 'FUTURE_FOLLOW_UPS';
+      const expectedCount =
+        metric === 'PENDING_FOLLOW_UPS'
+          ? mohit.pendingFollowUps
+          : metric === 'TODAYS_FOLLOW_UPS'
+            ? mohit.todaysFollowUps
+            : mohit.futureFollowUps;
+      assert.equal(expectedCount, 1);
+
       const res = await reqJson(
         'GET',
-        `/api/v1/marketing-manager/team-performance/stage?employeeId=${sa1Id.toString()}&metric=PENDING_FOLLOW_UPS&period=month&page=1&limit=10`,
+        `/api/v1/marketing-manager/team-performance/stage?employeeId=${sa1Id.toString()}&metric=${metric}&period=month&page=1&limit=10`,
         mmToken
       );
       assert.equal(res.status, 200);
-      assertNoConfidentialLeak(res.raw, 'stage-pending');
-      assert.equal(res.body.data.total, 4);
-      assert.equal(res.body.data.rows.length, 4);
+      assertNoConfidentialLeak(res.raw, 'stage-follow-up');
+      assert.equal(res.body.data.total, expectedCount);
+      assert.equal(res.body.data.rows.length, expectedCount);
       assert.equal(res.body.data.rows[0].customerName, 'Rahul Sharma');
       assert.equal(res.body.data.rows[0].mobile, '**********');
       assert.equal(res.body.data.rows[0].email, '****');
