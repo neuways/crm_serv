@@ -1371,6 +1371,7 @@ export interface SalesFollowUpOutcomesSummary {
 export interface SalesFollowUpScheduleData {
   businessTimezone: string;
   evaluatedAt: string;
+  nextTransitionAt?: string;
   counts: SalesFollowUpScheduleCounts;
   stageCounts?: SalesFollowUpScheduleStageSummary;
   sevenStageCounts?: SalesFollowUpScheduleSevenStageSummary;

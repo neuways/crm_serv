@@ -57,6 +57,32 @@ const run = async () => {
 
   console.log('\n=== Marketing Manager Security & Integration Suite ===\n');
 
+  // Deterministic fixed IST reference clock: 2026-12-28 03:30 PM IST (10:00:00 UTC)
+  // Prevents tests from depending on the wall-clock time when npm test runs.
+  const RealDate = globalThis.Date;
+  const FIXED_NOW_ISO = '2026-12-28T10:00:00.000Z';
+  const FIXED_NOW_MS = RealDate.parse(FIXED_NOW_ISO);
+  const FixedDate = function (this: any, ...args: any[]) {
+    if (!new.target) return new RealDate(FIXED_NOW_MS).toString();
+    if (args.length === 0) return new RealDate(FIXED_NOW_MS);
+    if (args.length === 1) return new RealDate(args[0]);
+    return new RealDate(
+      args[0],
+      args[1],
+      args[2] ?? 1,
+      args[3] ?? 0,
+      args[4] ?? 0,
+      args[5] ?? 0,
+      args[6] ?? 0,
+    );
+  } as unknown as DateConstructor;
+  Object.defineProperty(FixedDate, 'prototype', { value: RealDate.prototype });
+  Object.setPrototypeOf(FixedDate, RealDate);
+  FixedDate.now = () => FIXED_NOW_MS;
+  FixedDate.parse = RealDate.parse;
+  FixedDate.UTC = RealDate.UTC;
+  globalThis.Date = FixedDate;
+
   // --- Fixture IDs ---
   const adminId = new Types.ObjectId();
   const mm1Id = new Types.ObjectId();
@@ -714,7 +740,19 @@ const run = async () => {
       assert.equal(cleaned.includes('****'), true);
     });
 
-    await test('17. Dashboard Overview returns 16 stage rows + totals and untouched new leads go to NEW_NO_INTERACTION', async () => {
+    await test('17. Dashboard Overview returns 16 stage rows + totals, excludes activity-only TODAY inflation, and keeps TODAY invariant across periods', async () => {
+      // Independent hand-computed workload at FIXED_NOW = 2026-12-28 03:30 PM IST:
+      // - Historical interactions in activitiesStore (15 canonical outcomes + 1 dup taskId + 1 system event)
+      //   belong strictly to Team Performance / Daily Work Report, NOT remaining Today's Follow-ups.
+      // - leadAssigned1 (sa1Id, SITE_VISIT_PLAN) has tasks at 11:00 (past), 14:00 (past), +2d 10:00, +2d 16:00,
+      //   plus CANCELLED 09:00 -> collapses by priority (PENDING > TODAY > FUTURE) to 1 unique PENDING lead.
+      // - leadAssigned2 (dealDone.isConfirmed=true) is terminal -> excluded from outstanding workload.
+      // - leadManual1 (mgr1Id), leadManual2 (tl1Id), leadManual3 (sa1/sa2) assigned in Tests 14-15 each have
+      //   1 initial task at 2026-12-28 06:00 PM IST (> 03:30 PM IST) -> 3 unique TODAY (NEW_NO_INTERACTION).
+      const expectedTodayTotal = 3;
+      const expectedPendingTotal = 1;
+      const expectedFutureTotal = 0;
+
       const res = await reqJson('GET', '/api/v1/marketing-manager/dashboard/overview?period=month', mmToken);
       assert.equal(res.status, 200);
       assertNoConfidentialLeak(res.raw, 'dashboard-overview');
@@ -728,45 +766,208 @@ const run = async () => {
       assert.equal(res.body.data.totals.todaysLeads, sumCol('todaysLeads'));
       assert.equal(res.body.data.totals.pendingLeads, sumCol('pendingLeads'));
       assert.equal(res.body.data.totals.futureLeads, sumCol('futureLeads'));
-      assert.equal(res.body.data.totals.todaysLeads, 15, 'Duplicate taskId & system event must not double count');
+      assert.equal(
+        res.body.data.totals.todaysLeads,
+        expectedTodayTotal,
+        'Historical interactions, dup taskId, and system events must NOT inflate Today\'s Follow-ups',
+      );
+      assert.equal(
+        res.body.data.rows[0].todaysLeads,
+        expectedTodayTotal,
+        'All 3 untouched initial follow-ups scheduled for 06:00 PM IST belong in NEW_NO_INTERACTION',
+      );
+      assert.equal(
+        res.body.data.totals.pendingLeads,
+        expectedPendingTotal,
+        'leadAssigned1 (4 active tasks: 2 elapsed today + 2 future) collapses to 1 unique PENDING lead',
+      );
+      assert.equal(
+        res.body.data.totals.futureLeads,
+        expectedFutureTotal,
+        'leadAssigned1\'s future tasks are shadowed by its overdue tasks under Pending > Today > Future priority',
+      );
 
-      // Yesterday filter must keep Today's Leads anchored to actual IST today
+      // Yesterday filter must keep Today's workload identical for the same reference timestamp
       const yest = await reqJson('GET', '/api/v1/marketing-manager/dashboard/overview?period=yesterday', mmToken);
       assert.equal(yest.status, 200);
-      assert.equal(yest.body.data.totals.todaysLeads, 15);
+      assert.equal(yest.body.data.totals.todaysLeads, expectedTodayTotal);
+      assert.equal(yest.body.data.totals.pendingLeads, expectedPendingTotal);
+      assert.equal(yest.body.data.totals.futureLeads, expectedFutureTotal);
     });
 
-    await test('18. Dashboard drill-down /dashboard/leads matches every positive count & Total and masks PII', async () => {
-      const ov = await reqJson('GET', '/api/v1/marketing-manager/dashboard/overview?period=month', mmToken);
-      const totalToday = ov.body.data.totals.todaysLeads;
-      const drillAll = await reqJson(
-        'GET',
-        '/api/v1/marketing-manager/dashboard/leads?metric=TODAYS_LEADS&outcome=ALL&period=month&page=1&limit=25',
-        mmToken
-      );
-      assert.equal(drillAll.status, 200);
-      assertNoConfidentialLeak(drillAll.raw, 'dashboard-leads-all');
-      assert.equal(drillAll.body.data.total, totalToday);
-      assert.equal(drillAll.body.data.rows[0].mobile, '**********');
-      assert.equal(drillAll.body.data.rows[0].email, '****');
+    await test('18. Dashboard drill-down /dashboard/leads reconciles explicit site visit schedules (A-E), masks PII, and paginates correctly', async () => {
+      // Snapshot stores so isolated site visit fixtures do not affect Tests 19-26
+      const prevEnqLen = enquiriesStore.length;
+      const prevTaskLen = tasksStore.length;
+      const prevActLen = activitiesStore.length;
 
-      const drillSv = await reqJson(
-        'GET',
-        '/api/v1/marketing-manager/dashboard/leads?metric=TODAYS_LEADS&outcome=SITE_VISIT_PLANNED&period=month&page=1&limit=10',
-        mmToken
-      );
-      assert.equal(drillSv.status, 200);
-      assert.equal(drillSv.body.data.total, 1);
-      assert.equal(drillSv.body.data.rows[0].interactionOutcome, 'SITE_VISIT_PLANNED');
+      // Explicit isolated site visit schedule fixtures evaluated at 2026-12-28 03:30 PM IST:
+      // A. Scheduled today at a future time (05:00 PM IST) -> TODAY
+      const svTodayId = new Types.ObjectId();
+      // B. Scheduled tomorrow (2026-12-29 11:00 AM IST) -> FUTURE
+      const svTomorrowId = new Types.ObjectId();
+      // C. Scheduled earlier today, unresolved (01:00 PM IST) -> PENDING
+      const svPastTodayId = new Types.ObjectId();
+      // D. Completed site visit without outstanding work -> EXCLUDED from outstanding workload
+      const svCompletedId = new Types.ObjectId();
+      // E. Site visit activity recorded today (12:53 PM IST) for next month (2027-01-15 04:30 PM IST) -> FUTURE
+      const svNextMonthId = new Types.ObjectId();
 
-      const totalFuture = ov.body.data.totals.futureLeads;
-      const drillFuture = await reqJson(
-        'GET',
-        '/api/v1/marketing-manager/dashboard/leads?metric=FUTURE_LEADS&outcome=ALL&period=month&page=1&limit=10',
-        mmToken
-      );
-      assert.equal(drillFuture.status, 200);
-      assert.equal(drillFuture.body.data.total, totalFuture);
+      const svMobiles = ['9001144551', '9001144552', '9001144553', '9001144554', '9001144555'];
+      const svEmails = ['sv.a@private.test', 'sv.b@private.test', 'sv.c@private.test', 'sv.d@private.test', 'sv.e@private.test'];
+
+      const baseSv = (id: Types.ObjectId, code: string, name: string, idx: number, extra: Record<string, any> = {}) => ({
+        _id: id,
+        enquiryId: code,
+        name,
+        mobile: svMobiles[idx],
+        normalizedMobile: svMobiles[idx],
+        email: svEmails[idx],
+        normalizedEmail: svEmails[idx],
+        assignedTo: sa1Id,
+        assignedAt: new Date('2026-12-28T06:00:00.000Z'),
+        status: 'ACTIVE',
+        isActive: true,
+        isDoNotContact: false,
+        currentStage: 'SITE_VISIT_PLAN',
+        leadOrigin: 'MANUAL',
+        source: 'Direct',
+        createdAt: new Date('2026-12-27T06:00:00.000Z'),
+        ...extra,
+      });
+
+      const assertNoSvLeak = (raw: string, label: string) => {
+        assertNoConfidentialLeak(raw, label);
+        for (const m of svMobiles) assert.equal(raw.includes(m), false, `[PRIVACY LEAK in ${label}] ${m}`);
+        for (const em of svEmails) assert.equal(raw.includes(em), false, `[PRIVACY LEAK in ${label}] ${em}`);
+      };
+
+      try {
+        enquiriesStore.push(
+          baseSv(svTodayId, 'NW-SV-A', 'SV Today Future', 0, { lastFollowUpOutcome: 'SITE_VISIT_PLANNED' }),
+          baseSv(svTomorrowId, 'NW-SV-B', 'SV Tomorrow', 1, { lastFollowUpOutcome: 'SITE_VISIT_PLANNED' }),
+          baseSv(svPastTodayId, 'NW-SV-C', 'SV Earlier Today Overdue', 2, { lastFollowUpOutcome: 'SITE_VISIT_PLANNED' }),
+          baseSv(svCompletedId, 'NW-SV-D', 'SV Completed', 3, {
+            lastFollowUpOutcome: 'SITE_VISIT_COMPLETED',
+            siteVisitPlan: { isCompleted: true },
+          }),
+          baseSv(svNextMonthId, 'NW-SV-E', 'SV Next Month', 4, {
+            lastFollowUpOutcome: 'SITE_VISIT_PLANNED',
+            lastFollowUpAt: new Date('2026-12-28T07:23:00.000Z'),
+            siteVisitPlan: { visitDate: new Date('2027-01-15T06:00:00.000Z'), visitTime: '04:30 PM' },
+          }),
+        );
+        tasksStore.push(
+          { _id: new Types.ObjectId(), enquiryId: svTodayId, assignedTo: sa1Id, purpose: 'SITE_VISIT', status: 'PENDING', followUpDate: new Date('2026-12-28T06:00:00.000Z'), followUpTime: '05:00 PM' },
+          { _id: new Types.ObjectId(), enquiryId: svTomorrowId, assignedTo: sa1Id, purpose: 'SITE_VISIT', status: 'PENDING', followUpDate: new Date('2026-12-29T06:00:00.000Z'), followUpTime: '11:00 AM' },
+          { _id: new Types.ObjectId(), enquiryId: svPastTodayId, assignedTo: sa1Id, purpose: 'SITE_VISIT', status: 'PENDING', followUpDate: new Date('2026-12-28T06:00:00.000Z'), followUpTime: '01:00 PM' },
+          { _id: new Types.ObjectId(), enquiryId: svCompletedId, assignedTo: sa1Id, purpose: 'SITE_VISIT', status: 'COMPLETED', followUpDate: new Date('2026-12-28T06:00:00.000Z'), followUpTime: '02:00 PM' },
+          { _id: new Types.ObjectId(), enquiryId: svNextMonthId, assignedTo: sa1Id, purpose: 'SITE_VISIT', status: 'PENDING', followUpDate: new Date('2027-01-15T06:00:00.000Z'), followUpTime: '04:30 PM' },
+        );
+        activitiesStore.push(
+          { _id: new Types.ObjectId(), enquiryId: svCompletedId, performedBy: sa1Id, actorRole: 'SALES', isSystem: false, type: 'CALL_ATTEMPT', outcome: 'SITE_VISIT_COMPLETED', createdAt: new Date('2026-12-28T09:00:00.000Z') },
+          { _id: new Types.ObjectId(), enquiryId: svNextMonthId, performedBy: sa1Id, actorRole: 'SALES', isSystem: false, type: 'CALL_ATTEMPT', outcome: 'SITE_VISIT_PLANNED', createdAt: new Date('2026-12-28T07:23:00.000Z') },
+        );
+
+        const ov = await reqJson('GET', '/api/v1/marketing-manager/dashboard/overview?period=month', mmToken);
+        assert.equal(ov.status, 200);
+        assertNoSvLeak(ov.raw, 'overview-with-sv');
+
+        // Independent expectations: base (TODAY=3, PENDING=1 [leadAssigned1 SV], FUTURE=0) + A,B,C,D,E
+        assert.equal(ov.body.data.totals.todaysLeads, 4);
+        assert.equal(ov.body.data.totals.pendingLeads, 2);
+        assert.equal(ov.body.data.totals.futureLeads, 2);
+
+        const svRow = ov.body.data.rows.find((r: any) => r.stageKey === 'SITE_VISIT_PLANNED');
+        assert.ok(svRow);
+        assert.equal(svRow.todaysLeads, 1);
+        assert.equal(svRow.pendingLeads, 2);
+        assert.equal(svRow.futureLeads, 2);
+
+        // TODAY ALL drill-down + masking + pagination metadata
+        const drillTodayAll = await reqJson(
+          'GET',
+          '/api/v1/marketing-manager/dashboard/leads?metric=TODAYS_LEADS&outcome=ALL&period=month&page=1&limit=10',
+          mmToken,
+        );
+        assert.equal(drillTodayAll.status, 200);
+        assertNoSvLeak(drillTodayAll.raw, 'drill-today-all');
+        assert.equal(drillTodayAll.body.data.total, 4);
+        assert.equal(drillTodayAll.body.data.page, 1);
+        assert.equal(drillTodayAll.body.data.limit, 10);
+        assert.equal(drillTodayAll.body.data.totalPages, 1);
+        assert.equal(drillTodayAll.body.data.rows.length, 4);
+        assert.equal(drillTodayAll.body.data.rows.every((r: any) => r.mobile === '**********' && r.email === '****'), true);
+        assert.equal(drillTodayAll.body.data.rows.some((r: any) => r.id === svCompletedId.toString()), false);
+
+        // Positive TODAY SITE_VISIT_PLANNED drill-down (Fixture A only)
+        const drillSvToday = await reqJson(
+          'GET',
+          '/api/v1/marketing-manager/dashboard/leads?metric=TODAYS_LEADS&outcome=SITE_VISIT_PLANNED&period=month&page=1&limit=10',
+          mmToken,
+        );
+        assert.equal(drillSvToday.status, 200);
+        assertNoSvLeak(drillSvToday.raw, 'drill-sv-today');
+        assert.equal(drillSvToday.body.data.total, svRow.todaysLeads);
+        assert.deepEqual(
+          drillSvToday.body.data.rows.map((r: any) => r.id),
+          [svTodayId.toString()],
+        );
+        assert.equal(drillSvToday.body.data.rows[0].interactionOutcome, 'SITE_VISIT_PLANNED');
+        assert.equal(drillSvToday.body.data.rows[0].followUpDateTime, '2026-12-28 05:00 PM');
+        assert.equal(drillSvToday.body.data.rows[0].mobile, '**********');
+        assert.equal(drillSvToday.body.data.rows[0].email, '****');
+
+        // PENDING SITE_VISIT_PLANNED drill-down (leadAssigned1 + Fixture C)
+        const drillSvPending = await reqJson(
+          'GET',
+          '/api/v1/marketing-manager/dashboard/leads?metric=PENDING_LEADS&outcome=SITE_VISIT_PLANNED&period=month&page=1&limit=10',
+          mmToken,
+        );
+        assert.equal(drillSvPending.status, 200);
+        assertNoSvLeak(drillSvPending.raw, 'drill-sv-pending');
+        assert.equal(drillSvPending.body.data.total, svRow.pendingLeads);
+        assert.deepEqual(
+          drillSvPending.body.data.rows.map((r: any) => r.id).sort(),
+          [leadAssigned1.toString(), svPastTodayId.toString()].sort(),
+        );
+        const pendingFixtureC = drillSvPending.body.data.rows.find((r: any) => r.id === svPastTodayId.toString());
+        assert.equal(pendingFixtureC.followUpDateTime, '2026-12-28 01:00 PM');
+        assert.equal(drillSvPending.body.data.rows.some((r: any) => r.id === svCompletedId.toString()), false);
+
+        // FUTURE SITE_VISIT_PLANNED drill-down (Fixture B + Fixture E recorded today for next month)
+        const drillSvFuture = await reqJson(
+          'GET',
+          '/api/v1/marketing-manager/dashboard/leads?metric=FUTURE_LEADS&outcome=SITE_VISIT_PLANNED&period=month&page=1&limit=10',
+          mmToken,
+        );
+        assert.equal(drillSvFuture.status, 200);
+        assertNoSvLeak(drillSvFuture.raw, 'drill-sv-future');
+        assert.equal(drillSvFuture.body.data.total, svRow.futureLeads);
+        assert.deepEqual(
+          drillSvFuture.body.data.rows.map((r: any) => r.id).sort(),
+          [svTomorrowId.toString(), svNextMonthId.toString()].sort(),
+        );
+        const futureFixtureB = drillSvFuture.body.data.rows.find((r: any) => r.id === svTomorrowId.toString());
+        const futureFixtureE = drillSvFuture.body.data.rows.find((r: any) => r.id === svNextMonthId.toString());
+        assert.equal(futureFixtureB.followUpDateTime, '2026-12-29 11:00 AM');
+        assert.equal(futureFixtureE.followUpDateTime, '2027-01-15 04:30 PM');
+
+        // Completed site visit (Fixture D) excluded from FUTURE ALL as well
+        const drillFutureAll = await reqJson(
+          'GET',
+          '/api/v1/marketing-manager/dashboard/leads?metric=FUTURE_LEADS&outcome=ALL&period=month&page=99&limit=10',
+          mmToken,
+        );
+        assert.equal(drillFutureAll.status, 200);
+        assert.equal(drillFutureAll.body.data.total, 2);
+        assert.equal(drillFutureAll.body.data.page, 1, 'Out-of-range page must clamp safely to totalPages');
+        assert.equal(drillFutureAll.body.data.rows.some((r: any) => r.id === svCompletedId.toString()), false);
+      } finally {
+        enquiriesStore.length = prevEnqLen;
+        tasksStore.length = prevTaskLen;
+        activitiesStore.length = prevActLen;
+      }
     });
 
     await test('19. GET /property-options returns sanitized names only; other roles denied on new endpoints', async () => {
@@ -1218,6 +1419,7 @@ const run = async () => {
     });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
+    globalThis.Date = RealDate;
     User.find = origFind.UserFind;
     User.findById = origFind.UserFindById;
     User.findOne = origFind.UserFindOne;

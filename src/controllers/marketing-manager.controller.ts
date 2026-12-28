@@ -13,7 +13,16 @@ function handleError(res: Response, err: unknown, fallbackMessage: string): Resp
   if (err instanceof MarketingManagerHttpError) {
     return res.status(err.statusCode).json({
       success: false,
-      error: err.statusCode === 403 ? 'Forbidden' : err.statusCode === 404 ? 'NotFound' : err.statusCode === 409 ? 'Conflict' : 'BadRequest',
+      error:
+        err.statusCode === 403
+          ? 'Forbidden'
+          : err.statusCode === 404
+            ? 'NotFound'
+            : err.statusCode === 409
+              ? 'Conflict'
+              : err.statusCode === 503
+                ? 'ServiceUnavailable'
+                : 'BadRequest',
       message: err.message,
     });
   }
@@ -72,6 +81,102 @@ export class MarketingManagerController {
     }
   };
 
+  getDashboardWorkloadSummary = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const data = await marketingManagerService.getDashboardWorkloadSummary(req.user!, {
+        period: req.query.period as string | undefined,
+        dateFrom: req.query.dateFrom as string | undefined,
+        dateTo: req.query.dateTo as string | undefined,
+        startDate: req.query.startDate as string | undefined,
+        endDate: req.query.endDate as string | undefined,
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        assignedTo: req.query.assignedTo as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (err) {
+      return handleError(res, err, 'Failed to load combined workload summary.');
+    }
+  };
+
+  getDashboardWorkloadDetails = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const data = await marketingManagerService.getDashboardWorkloadDetails(req.user!, {
+        employeeId: req.query.employeeId as string | undefined,
+        type: req.query.type as string | undefined,
+        stage: req.query.stage as string | undefined,
+        search: req.query.search as string | undefined,
+        period: req.query.period as string | undefined,
+        dateFrom: req.query.dateFrom as string | undefined,
+        dateTo: req.query.dateTo as string | undefined,
+        startDate: req.query.startDate as string | undefined,
+        endDate: req.query.endDate as string | undefined,
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        assignedTo: req.query.assignedTo as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 10,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (err) {
+      return handleError(res, err, 'Failed to load workload details.');
+    }
+  };
+
+  getDashboardTodaysFollowUpsSummary = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const data = await marketingManagerService.getDashboardTodaysFollowUpsSummary(req.user!, {
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        assignedTo: req.query.assignedTo as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (err) {
+      return handleError(res, err, "Failed to load today's follow-ups summary.");
+    }
+  };
+
+  getDashboardTodaysFollowUps = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const data = await marketingManagerService.getDashboardTodaysFollowUpsTable(req.user!, {
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        assignedTo: req.query.assignedTo as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+        employeeId: req.query.employeeId as string | undefined,
+        stage: req.query.stage as string | undefined,
+        search: req.query.search as string | undefined,
+        page: req.query.page ? Number(req.query.page) : 1,
+        limit: req.query.limit ? Number(req.query.limit) : 10,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (err) {
+      return handleError(res, err, "Failed to load today's follow-ups.");
+    }
+  };
+
+  getDashboardNewLeadsSummary = async (req: Request, res: Response): Promise<Response> => {
+    try {
+      const data = await marketingManagerService.getDashboardNewLeadsSummary(req.user!, {
+        period: req.query.period as string | undefined,
+        dateFrom: req.query.dateFrom as string | undefined,
+        dateTo: req.query.dateTo as string | undefined,
+        startDate: req.query.startDate as string | undefined,
+        endDate: req.query.endDate as string | undefined,
+        managerId: req.query.managerId as string | undefined,
+        teamLeaderId: req.query.teamLeaderId as string | undefined,
+        assignedTo: req.query.assignedTo as string | undefined,
+        salesAgentId: req.query.salesAgentId as string | undefined,
+      });
+      return res.status(200).json({ success: true, data });
+    } catch (err) {
+      return handleError(res, err, 'Failed to load new leads summary.');
+    }
+  };
+
   getDashboardNewLeads = async (req: Request, res: Response): Promise<Response> => {
     try {
       const data = await marketingManagerService.getDashboardNewLeadsTable(req.user!, {
@@ -84,7 +189,9 @@ export class MarketingManagerController {
         teamLeaderId: req.query.teamLeaderId as string | undefined,
         assignedTo: req.query.assignedTo as string | undefined,
         salesAgentId: req.query.salesAgentId as string | undefined,
+        employeeId: req.query.employeeId as string | undefined,
         search: req.query.search as string | undefined,
+        source: req.query.source as string | undefined,
         outcome: req.query.outcome as string | undefined,
         status: req.query.status as string | undefined,
         page: req.query.page ? Number(req.query.page) : 1,

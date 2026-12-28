@@ -23,6 +23,7 @@ import {
   getZonedDateTimeParts,
   zonedDateTimeToUtcDate,
 } from '../utils/followUpSchedule.js';
+import { isQualifyingFollowUpTaskForNewLeads } from '../utils/newLeadEligibility.js';
 import {
   AllLeadsExcelRow,
   LeadExportStatus,
@@ -433,7 +434,10 @@ export function resolveAuthoritativeLeadStatus(enquiry: any): LeadExportStatus {
 /**
  * Resolves authoritative human-readable Current Stage.
  */
-export function resolveAuthoritativeCurrentStage(enquiry: any): string {
+export function resolveAuthoritativeCurrentStage(
+  enquiry: any,
+  hasFollowUpHistory = false,
+): string {
   if (enquiry?.isDoNotContact === true) {
     return 'Do Not Contact';
   }
@@ -467,7 +471,7 @@ export function resolveAuthoritativeCurrentStage(enquiry: any): string {
   if (lastOutcome === 'SITE_VISIT_PLANNED') return 'Site Visit Planned';
   if (lastOutcome === 'MEETING_DONE') return 'Meeting Completed';
   if (lastOutcome === 'MEETING_SCHEDULED') return 'Meeting Planned';
-  if (!lastOutcome && !enquiry?.lastFollowUpAt) return 'New Lead';
+  if (!lastOutcome && !enquiry?.lastFollowUpAt && !hasFollowUpHistory) return 'New Lead';
   return 'Follow-up';
 }
 
@@ -877,7 +881,32 @@ export function buildLeadExportRows(params: {
         : null;
 
     const leadStatus = resolveAuthoritativeLeadStatus(enq);
-    const currentStage = resolveAuthoritativeCurrentStage(enq);
+    const hasFollowUpHistory =
+      snap.totalFollowUpCount > 0 ||
+      Boolean(snap.lastFollowUpAt) ||
+      tasks.some(isQualifyingFollowUpTaskForNewLeads) ||
+      enq.qualification?.isQualified === true ||
+      (typeof enq.journeyProgress === 'number' && enq.journeyProgress > 0) ||
+      (Array.isArray(enq.journeyMilestones) && enq.journeyMilestones.length > 0) ||
+      Boolean(
+        enq.meetingPlan?.meetingDate ||
+          enq.meetingPlan?.isCompleted === true ||
+          enq.meetingPlan?.isCancelled === true ||
+          enq.meetingPlan?.status,
+      ) ||
+      Boolean(
+        enq.siteVisitPlan?.siteVisitDate ||
+          enq.siteVisitPlan?.isCompleted === true ||
+          enq.siteVisitPlan?.isCancelled === true ||
+          enq.siteVisitPlan?.status,
+      ) ||
+      Boolean(
+        enq.negotiation?.updatedAt ||
+          enq.negotiation?.quotedPrice != null ||
+          enq.negotiation?.customerOfferedPrice != null ||
+          enq.negotiation?.finalNegotiatedAmount != null,
+      );
+    const currentStage = resolveAuthoritativeCurrentStage(enq, hasFollowUpHistory);
     const lastUpdatedBy =
       snap.lastUpdatedBy ||
       (assignedByName !== 'Unassigned' && assignedByName !== 'Not Recorded'
@@ -1128,7 +1157,7 @@ export class LeadExportService {
         let taskQ: any = FollowUpTask.find({ enquiryId: { $in: chunkIds } });
         if (typeof taskQ?.select === 'function') {
           taskQ = taskQ.select(
-            '_id enquiryId purpose followUpDate followUpTime notes status outcome isInitialTask cancellationReason previousFollowUpDate previousFollowUpTime completedAt statusChangedAt updatedAt createdAt',
+            '_id enquiryId purpose followUpDate followUpTime notes status outcome isInitialTask cancellationReason previousStatus previousFollowUpDate previousFollowUpTime rescheduledDate rescheduledTime completedAt completedBy statusChangedAt statusChangedBy updatedAt createdAt',
           );
         }
         if (typeof taskQ?.sort === 'function') taskQ = taskQ.sort({ followUpDate: 1, createdAt: 1 });

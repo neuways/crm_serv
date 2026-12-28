@@ -2,6 +2,7 @@ import { Request, Response } from "express";
 import { Types } from "mongoose";
 import { z } from "zod";
 import { EnquiryService, enquiryService } from "../services/enquiry.service.js";
+import { NewLeadEligibilityError } from "../utils/newLeadEligibility.js";
 import { CreateEnquiryInput } from "../types/enquiry.types.js";
 import { sanitizeErrorMessage } from "../config/db.js";
 import {
@@ -1179,6 +1180,16 @@ export class EnquiryController {
         },
       });
     } catch (err: unknown) {
+      if (err instanceof NewLeadEligibilityError || (err as any)?.statusCode === 503) {
+        return res.status(503).json({
+          success: false,
+          error: "Service Unavailable",
+          message:
+            err instanceof Error
+              ? err.message
+              : "Unable to verify New Leads follow-up history right now. Please try again.",
+        });
+      }
       console.error(
         "[EnquiryController] list error:",
         sanitizeErrorMessage(err),

@@ -754,12 +754,12 @@ async function runTests(): Promise<void> {
     assert(
       curStages?.connected === 2 &&
         curStages?.detailsShared === 2 &&
-        curStages?.otherOutcomes === 2 &&
+        curStages?.otherOutcomes === 4 &&
         curStages?.followUp === undefined &&
         stageSum === 16 &&
         connectedDrill.body?.data?.pagination?.totalRecords === 2 &&
         detailsSharedDrill.body?.data?.pagination?.totalRecords === 2,
-      '19. Section E splits Follow-up into Connected/Discuss (2) & Details Shared (2), excludes progressed & NO_ANSWER/SWITCHED_OFF into Other Outcomes (2), sum === 16',
+      '19. Section E splits Follow-up into Connected/Discuss (2) & Details Shared (2), excludes progressed & historically touched leads (lead1Id, lead2Id) + NO_ANSWER/SWITCHED_OFF into Other Outcomes (4), sum === 16',
       JSON.stringify({ curStages, stageSum })
     );
 

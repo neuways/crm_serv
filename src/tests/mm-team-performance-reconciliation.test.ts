@@ -280,7 +280,9 @@ const run = async () => {
 
       const sandhya = byId.get(sandhyaId.toString());
       assert.equal(sandhya.totalAssignedLeads, 21);
-      assert.equal(sandhya.newLeads, 10);
+      // Fixture attaches CALL_ATTEMPT activities & non-initial tasks to sandhyaLeads[0..9],
+      // and lastFollowUpOutcome='CONNECTED' to sandhyaLeads[10..20] -> 0 genuinely untouched New Leads.
+      assert.equal(sandhya.newLeads, 0);
       assert.equal(sandhya.pendingFollowUps, 9);
       assert.equal(sandhya.todaysFollowUps, 0);
       assert.equal(sandhya.futureFollowUps, 3);
@@ -289,7 +291,8 @@ const run = async () => {
 
       const mohit = byId.get(mohitId.toString());
       assert.equal(mohit.totalAssignedLeads, 3);
-      assert.equal(mohit.newLeads, 2); // lead 0 (converted auto) + lead 1; lead 2 is DEAL_DONE
+      // Fixture attaches non-initial PENDING/RESCHEDULED tasks to mohitLeads[0..1], and DEAL_DONE to mohitLeads[2] -> 0 untouched New Leads.
+      assert.equal(mohit.newLeads, 0);
       assert.equal(mohit.pendingFollowUps, 2); // lead 0 (even with stale task!) + lead 1; lead 2 excluded
       assert.equal(mohit.todaysFollowUps, 0);
       assert.equal(mohit.futureFollowUps, 0); // lead 1 overdue wins over future
@@ -302,7 +305,7 @@ const run = async () => {
 
       // Organization Total sums individual rows once (no Team Total double counting)
       assert.equal(matrixData.grandTotal.totalAssignedLeads, 24);
-      assert.equal(matrixData.grandTotal.newLeads, 12);
+      assert.equal(matrixData.grandTotal.newLeads, 0);
       assert.equal(matrixData.grandTotal.pendingFollowUps, 11);
       assert.equal(matrixData.grandTotal.futureFollowUps, 3);
     });
@@ -326,7 +329,7 @@ const run = async () => {
 
       const tlNew = await reqJson(`/api/v1/marketing-manager/team-performance/stage?employeeId=${encodeURIComponent(`${tlAId}::TEAM_TOTAL`)}&metric=NEW_LEADS&period=month&limit=50`, mmToken);
       assert.equal(tlNew.status, 200);
-      assert.equal(tlNew.body.data.total, 12);
+      assert.equal(tlNew.body.data.total, 0);
 
       const orgPend = await reqJson('/api/v1/marketing-manager/team-performance/stage?employeeId=ALL&metric=PENDING_FOLLOW_UPS&period=month&limit=50', mmToken);
       assert.equal(orgPend.status, 200);

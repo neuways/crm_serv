@@ -35,6 +35,7 @@ import {
 } from "../utils/istDate.js";
 import {
   classifyFollowUpBucket,
+  computeNextTransitionAtIso,
   getDefaultInitialFollowUpTime,
   MATRIX_QUALIFICATION_PERCENT_VALUES,
   resolveJourneyProgressForOutcome,
@@ -47,6 +48,11 @@ import { propertyMappingService } from "./property-mapping.service.js";
 import { PropertyMapping } from "../models/property-mapping.model.js";
 import { withOptionalTransaction } from "../config/db.js";
 import { normalizeEmail, normalizeMobile } from "../utils/normalization.js";
+import {
+  NewLeadEligibilityError,
+  findHistoricallyProcessedEnquiryIds,
+  isEnquiryDocEligibleForNewLeads,
+} from "../utils/newLeadEligibility.js";
 
 export const MASKED_MOBILE = "**********";
 export const MASKED_EMAIL = "****";
@@ -114,14 +120,163 @@ export interface MmDashboardNewLeadRow {
   assignmentStatus: "ASSIGNED" | "UNASSIGNED";
   canAssign: boolean;
   pool: MmLeadPool | null;
+  status: string;
+  createdAt: string | null;
+}
+
+export interface MmNewLeadsSummaryRow {
+  srNo: number;
+  employeeId: string;
+  employeeName: string;
+  employeeRole: SalesHierarchyRole | "UNASSIGNED";
+  reportingManager: string | null;
+  reportingTeamLeader: string | null;
+  newLeadsCount: number;
+  isUnassigned: boolean;
+}
+
+export interface MmNewLeadsSummaryResponse {
+  period: {
+    preset: MmDatePreset;
+    timeZone: string;
+    startDateKey: string;
+    endDateKey: string;
+    todayKey: string;
+  };
+  total: number;
+  rows: MmNewLeadsSummaryRow[];
+}
+
+export interface MmTodaysFollowUpsSummaryRow {
+  srNo: number;
+  employeeId: string;
+  employeeName: string;
+  employeeRole: SalesHierarchyRole;
+  reportingManager: string | null;
+  reportingTeamLeader: string | null;
+  todaysFollowUpsCount: number;
+}
+
+export interface MmTodaysFollowUpsSummaryResponse {
+  todayKey: string;
+  timeZone: string;
+  total: number;
+  rows: MmTodaysFollowUpsSummaryRow[];
+}
+
+export interface MmTodaysFollowUpDetailRow {
+  srNo: number;
+  id: string;
+  leadId: string;
+  customerName: string;
+  assignedEmployee: string;
+  assignedEmployeeRole: SalesHierarchyRole;
+  mobile: string;
+  email: string;
+  leadSource: string;
   currentStage: string;
   currentStageLabel: string;
-  status: string;
-  lastFollowUpOutcome: string | null;
-  lastFollowUpOutcomeLabel: string | null;
-  nextFollowUpDateTime: string | null;
-  assignedDate: string | null;
+  previousOutcome: string | null;
+  previousOutcomeLabel: string;
+  stageKey: MmDashboardStageKey;
+  stageLabel: string;
+  scheduledDate: string | null;
+  scheduledTime: string | null;
+}
+
+export type MmWorkloadCategory = "NEW" | "PENDING" | "TODAY" | "FUTURE";
+
+export interface MmCombinedWorkloadSummaryRow {
+  srNo: number;
+  employeeId: string;
+  employeeName: string;
+  employeeRole: SalesHierarchyRole | "UNASSIGNED";
+  reportingManager: string | null;
+  reportingTeamLeader: string | null;
+  newLeadsCount: number;
+  pendingCount: number;
+  todayCount: number;
+  futureCount: number;
+  isUnassigned: boolean;
+}
+
+export interface MmCombinedWorkloadSummaryResponse {
+  period: {
+    preset: MmDatePreset;
+    timeZone: string;
+    startDateKey: string;
+    endDateKey: string;
+    todayKey: string;
+  };
+  evaluatedAt: string;
+  nextTransitionAt: string;
+  totals: {
+    newLeads: number;
+    pending: number;
+    today: number;
+    future: number;
+  };
+  rows: MmCombinedWorkloadSummaryRow[];
+}
+
+export interface MmWorkloadDetailRow {
+  srNo: number;
+  id: string;
+  leadId: string;
+  customerName: string;
+  assignedEmployee: string;
+  assignedEmployeeRole: SalesHierarchyRole | "UNASSIGNED";
+  mobile: string;
+  email: string;
+  leadSource: string;
+  currentStage: string;
+  currentStageLabel: string;
+  previousOutcome: string | null;
+  previousOutcomeLabel: string;
+  stageKey: MmDashboardStageKey;
+  stageLabel: string;
+  scheduledDate: string | null;
+  scheduledTime: string | null;
+  overdueDurationLabel: string | null;
   createdAt: string | null;
+}
+
+export interface MmWorkloadDetailsResponse {
+  employee: {
+    id: string;
+    name: string;
+    role: SalesHierarchyRole | "UNASSIGNED";
+  } | null;
+  type: MmWorkloadCategory;
+  todayKey: string;
+  timeZone: string;
+  evaluatedAt: string;
+  nextTransitionAt: string;
+  counts: {
+    newLeads: number;
+    pending: number;
+    today: number;
+    future: number;
+  };
+  stages: Array<{ key: MmDashboardStageKey; label: string; count: number }>;
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  rows: MmWorkloadDetailRow[];
+}
+
+export interface MmTodaysFollowUpsResponse {
+  employee: { id: string; name: string; role: SalesHierarchyRole } | null;
+  todayKey: string;
+  timeZone: string;
+  employeeTotal: number;
+  stages: Array<{ key: MmDashboardStageKey; label: string; count: number }>;
+  total: number;
+  page: number;
+  limit: number;
+  totalPages: number;
+  rows: MmTodaysFollowUpDetailRow[];
 }
 
 export interface MmEmployeeBreakdownRow {
@@ -449,55 +604,25 @@ function isRawPoolContact(doc: any): boolean {
   );
 }
 
+async function queryFollowUpHistorySafe<T>(fn: () => Promise<T>): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    if (err instanceof MarketingManagerHttpError) throw err;
+    if (err instanceof NewLeadEligibilityError) {
+      throw new MarketingManagerHttpError(err.statusCode, err.message);
+    }
+    throw new MarketingManagerHttpError(
+      503,
+      "Unable to verify follow-up history right now. Please try again.",
+    );
+  }
+}
+
 export function isUntouchedNewLeadForMm(doc: any): boolean {
-  if (!doc || typeof doc !== "object") return false;
-  if (isRawPoolContact(doc)) return false;
-  if (doc.status && doc.status !== "ACTIVE") return false;
-  if (doc.isActive === false) return false;
-  if (doc.isDoNotContact === true) return false;
-  if (doc.dealDone?.isConfirmed === true) return false;
-  if (doc.rejection?.reason) return false;
-  const stageUpper = String(doc.currentStage || "FOLLOW_UP")
-    .trim()
-    .toUpperCase()
-    .replace(/\s+/g, " ");
-  if (
-    stageUpper !== "FOLLOW_UP" &&
-    stageUpper !== "FOLLOW-UP" &&
-    stageUpper !== "FOLLOW UP" &&
-    stageUpper !== "01. FOLLOW-UP" &&
-    stageUpper !== "01. FOLLOW_UP" &&
-    stageUpper !== "01. FOLLOW UP"
-  ) {
-    return false;
-  }
-  if (doc.lastFollowUpOutcome || doc.lastFollowUpAt) return false;
-  if (doc.qualification?.isQualified === true) return false;
-  if (typeof doc.journeyProgress === "number" && doc.journeyProgress > 0)
-    return false;
-  if (
-    doc.meetingPlan?.meetingDate ||
-    doc.meetingPlan?.isCompleted === true ||
-    doc.meetingPlan?.status
-  ) {
-    return false;
-  }
-  if (
-    doc.siteVisitPlan?.siteVisitDate ||
-    doc.siteVisitPlan?.isCompleted === true ||
-    doc.siteVisitPlan?.status
-  ) {
-    return false;
-  }
-  if (
-    doc.negotiation?.updatedAt ||
-    doc.negotiation?.quotedPrice !== undefined ||
-    doc.negotiation?.customerOfferedPrice !== undefined ||
-    doc.negotiation?.finalNegotiatedAmount !== undefined
-  ) {
-    return false;
-  }
-  return true;
+  return isEnquiryDocEligibleForNewLeads(doc, {
+    isUnconfirmedAutomation: isRawPoolContact,
+  });
 }
 
 function sanitizeExcelCellText(value: unknown): string {
@@ -1249,21 +1374,23 @@ export class MarketingManagerService {
         leadFilter,
         "_id enquiryId name assignedTo assignedAt currentStage status isActive isDoNotContact nextFollowUpDate nextFollowUpTime lastFollowUpOutcome lastFollowUpAt journeyProgress qualification meetingPlan siteVisitPlan negotiation dealDone rejection leadOrigin automationMetadata source unassignedReason createdAt updatedAt",
       ),
-      findLean(
-        EnquiryActivity,
-        {
-          $or: [
-            { performedBy: { $in: objIds } },
-            { createdById: { $in: objIds } },
-          ],
-          isSystem: { $ne: true },
-          actorRole: { $ne: "SYSTEM" },
-          createdAt: {
-            $gte: params.bounds.rangeStart,
-            $lt: params.bounds.rangeEndExclusive,
+      queryFollowUpHistorySafe(() =>
+        findLean(
+          EnquiryActivity,
+          {
+            $or: [
+              { performedBy: { $in: objIds } },
+              { createdById: { $in: objIds } },
+            ],
+            isSystem: { $ne: true },
+            actorRole: { $ne: "SYSTEM" },
+            createdAt: {
+              $gte: params.bounds.rangeStart,
+              $lt: params.bounds.rangeEndExclusive,
+            },
           },
-        },
-        "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
+          "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
+        ),
       ),
     ]);
 
@@ -1271,6 +1398,7 @@ export class MarketingManagerService {
     const excludedAutoLeadIds = new Set<string>();
     const seenAssignedLeadIds = new Set<string>();
     const eligibleActiveLeadObjIds: Types.ObjectId[] = [];
+    const newLeadCandidates: Array<{ lid: string; ownerId: string; lead: any }> = [];
     for (const lead of leads) {
       const lid = toIdStr(lead._id ?? lead.id);
       if (isRawPoolContact(lead)) {
@@ -1288,11 +1416,11 @@ export class MarketingManagerService {
       countsByEmp.get(ownerId)!.totalAssignedLeads += 1;
 
       if (
+        lid &&
         isUntouchedNewLeadForMm(lead) &&
         isInDateRange(lead.createdAt, params.bounds)
       ) {
-        newLeadsByEmp.get(ownerId)!.push(lead);
-        countsByEmp.get(ownerId)!.newLeads += 1;
+        newLeadCandidates.push({ lid, ownerId, lead });
       }
 
       if (!isTaskParentIneligible(lead) && lid && Types.ObjectId.isValid(lid)) {
@@ -1300,17 +1428,43 @@ export class MarketingManagerService {
       }
     }
 
+    // Authoritative ALL-TIME historical check for New Leads (no date range, fail closed)
+    if (newLeadCandidates.length > 0) {
+      let processedNewLeadIds: Set<string>;
+      try {
+        processedNewLeadIds = await findHistoricallyProcessedEnquiryIds(
+          newLeadCandidates.map((c) => c.lid),
+          { EnquiryActivity, FollowUpTask },
+        );
+      } catch (err) {
+        if (err instanceof NewLeadEligibilityError) {
+          throw new MarketingManagerHttpError(err.statusCode, err.message);
+        }
+        throw new MarketingManagerHttpError(
+          503,
+          "Unable to verify New Leads follow-up history right now. Please try again.",
+        );
+      }
+      for (const candidate of newLeadCandidates) {
+        if (processedNewLeadIds.has(candidate.lid)) continue;
+        newLeadsByEmp.get(candidate.ownerId)!.push(candidate.lead);
+        countsByEmp.get(candidate.ownerId)!.newLeads += 1;
+      }
+    }
+
     // Load active follow-up tasks strictly by currently owned eligible leads so
     // stale task.assignedTo after reassignment NEVER diverges between matrix and drill-down.
     const tasks =
       eligibleActiveLeadObjIds.length > 0
-        ? await findLean(
-            FollowUpTask,
-            {
-              enquiryId: { $in: eligibleActiveLeadObjIds },
-              status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
-            },
-            "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+        ? await queryFollowUpHistorySafe(() =>
+            findLean(
+              FollowUpTask,
+              {
+                enquiryId: { $in: eligibleActiveLeadObjIds },
+                status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+              },
+              "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+            ),
           )
         : [];
 
@@ -1514,6 +1668,19 @@ export class MarketingManagerService {
     return "NEW_NO_INTERACTION";
   }
 
+  /**
+   * Resolves the stage category of an outstanding scheduled follow-up task:
+   * 1. Authoritative scheduled milestones (SITE_VISIT -> SITE_VISIT_PLANNED, MEETING -> MEETING_SCHEDULED)
+   * 2. Otherwise latest genuine interaction outcome (never schema-default CONNECTED on untouched initial tasks)
+   * 3. Otherwise NEW_NO_INTERACTION for untouched leads.
+   */
+  private resolveScheduledFollowUpStageKey(lead: any, task?: any): MmDashboardStageKey {
+    const purpose = String(task?.purpose || "").trim().toUpperCase();
+    if (purpose === "SITE_VISIT") return "SITE_VISIT_PLANNED";
+    if (purpose === "MEETING") return "MEETING_SCHEDULED";
+    return this.resolveLeadStageKey(lead);
+  }
+
   async getDashboardOverviewMatrix(
     actor: AuthUser,
     query: {
@@ -1585,7 +1752,7 @@ export class MarketingManagerService {
         newLeads:
           "Untouched CRM leads created in the selected IST period, including eligible unassigned leads when unfiltered.",
         todaysLeads:
-          "Genuine interactions & confirmed deals recorded today (IST) — independent of historical date range.",
+          "Unique eligible leads with remaining outstanding follow-ups scheduled for today (IST) — independent of historical date range.",
         pendingLeads:
           "Unique leads with overdue follow-ups per CRM IST scheduling rules (excluding terminal leads).",
         futureLeads:
@@ -1691,6 +1858,9 @@ export class MarketingManagerService {
       performedById: string | null;
       outcome: MmDashboardStageKey;
       followUpDateTime: string | null;
+      scheduledDateKey?: string | null;
+      scheduledTime?: string | null;
+      sortTs?: number;
     }>;
     todayItems: Array<{
       enquiryId: string;
@@ -1699,6 +1869,9 @@ export class MarketingManagerService {
       performedById: string | null;
       outcome: MmDashboardStageKey;
       followUpDateTime: string | null;
+      scheduledDateKey?: string | null;
+      scheduledTime?: string | null;
+      sortTs?: number;
     }>;
     futureItems: Array<{
       enquiryId: string;
@@ -1707,6 +1880,9 @@ export class MarketingManagerService {
       performedById: string | null;
       outcome: MmDashboardStageKey;
       followUpDateTime: string | null;
+      scheduledDateKey?: string | null;
+      scheduledTime?: string | null;
+      sortTs?: number;
     }>;
     qualificationItems: Array<{
       enquiryId: string;
@@ -1727,7 +1903,6 @@ export class MarketingManagerService {
       referenceNow: now,
     });
     const todayIstKey = getIstDateKey(now);
-    const todayBounds = getIstRangeBounds(todayIstKey, todayIstKey);
 
     const { nodes, nodeById } = await this.loadSalesOrgHierarchy();
     const hasHierarchyFilter = Boolean(
@@ -1774,44 +1949,10 @@ export class MarketingManagerService {
           $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH],
         };
 
-    const [scopedLeads, todayConfirmedDeals, todayActivities] =
-      await Promise.all([
-        objIds.length === 0 && hasHierarchyFilter
-          ? Promise.resolve([])
-          : findLean(Enquiry, assignedFilter, leadSelect),
-        objIds.length === 0
-          ? Promise.resolve([])
-          : findLean(
-              Enquiry,
-              {
-                assignedTo: { $in: objIds },
-                "dealDone.isConfirmed": true,
-                "dealDone.confirmedAt": {
-                  $gte: todayBounds.startUtc,
-                  $lt: todayBounds.endExclusiveUtc,
-                },
-              },
-              leadSelect,
-            ),
-        objIds.length === 0
-          ? Promise.resolve([])
-          : findLean(
-              EnquiryActivity,
-              {
-                $or: [
-                  { performedBy: { $in: objIds } },
-                  { createdById: { $in: objIds } },
-                ],
-                isSystem: { $ne: true },
-                actorRole: { $ne: "SYSTEM" },
-                createdAt: {
-                  $gte: todayBounds.startUtc,
-                  $lt: todayBounds.endExclusiveUtc,
-                },
-              },
-              "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
-            ),
-      ]);
+    const scopedLeads =
+      objIds.length === 0 && hasHierarchyFilter
+        ? []
+        : await findLean(Enquiry, assignedFilter, leadSelect);
 
     const leadById = new Map<string, any>();
     for (const l of scopedLeads || []) {
@@ -1819,9 +1960,10 @@ export class MarketingManagerService {
       if (lid && !isRawPoolContact(l)) leadById.set(lid, l);
     }
 
-    // 1. NEW LEADS (unique non-automation leads inside selected IST range)
+    // 1. NEW LEADS (unique untouched non-automation leads inside selected IST range, verified ALL-TIME)
     const newLeadItems: any[] = [];
     const seenNewIds = new Set<string>();
+    const newLeadCandidates: Array<{ lid: string; ownerId: string | null; lead: any }> = [];
     for (const l of leadById.values()) {
       if (!isInDateRange(l.createdAt, bounds) || !isUntouchedNewLeadForMm(l))
         continue;
@@ -1838,99 +1980,44 @@ export class MarketingManagerService {
       const lid = toIdStr(l._id ?? l.id)!;
       if (seenNewIds.has(lid)) continue;
       seenNewIds.add(lid);
-      newLeadItems.push({
-        enquiryId: lid,
-        leadDoc: l,
-        ownerId: ownerId || null,
-        performedById: null,
-        outcome: this.resolveLeadStageKey(l),
-        followUpDateTime: l.nextFollowUpDate
-          ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
-          : null,
-      });
+      newLeadCandidates.push({ lid, ownerId: ownerId || null, lead: l });
     }
-
-    // 2. TODAY'S LEADS (genuine non-system interactions & confirmed deals recorded TODAY IST)
-    const todayItems: any[] = [];
-    const seenTodayActIds = new Set<string>();
-    const seenTodayTaskKeys = new Set<string>();
-    const dealDoneTodayIds = new Set<string>();
-
-    for (const act of todayActivities || []) {
-      const actorId = toIdStr(act.performedBy ?? act.createdById);
-      if (!actorId || !empIdSet.has(actorId)) continue;
-      if (act.isSystem === true || act.actorRole === "SYSTEM") continue;
-      if (EXCLUDED_ACTIVITY_TYPES.has(String(act.type || ""))) continue;
-      const dt = act.createdAt ? new Date(act.createdAt) : null;
-      if (
-        !dt ||
-        isNaN(dt.getTime()) ||
-        dt < todayBounds.startUtc ||
-        dt >= todayBounds.endExclusiveUtc
-      )
-        continue;
-      const eid = toIdStr(act.enquiryId);
-      if (!eid) continue;
-      const outcome = resolveActivityCanonicalOutcome(act);
-      if (!outcome) continue;
-
-      const aid = toIdStr(act._id ?? act.id);
-      if (aid) {
-        if (seenTodayActIds.has(aid)) continue;
-        seenTodayActIds.add(aid);
+    if (newLeadCandidates.length > 0) {
+      let processedNewLeadIds: Set<string>;
+      try {
+        processedNewLeadIds = await findHistoricallyProcessedEnquiryIds(
+          newLeadCandidates.map((c) => c.lid),
+          { EnquiryActivity, FollowUpTask },
+        );
+      } catch (err) {
+        if (err instanceof NewLeadEligibilityError) {
+          throw new MarketingManagerHttpError(err.statusCode, err.message);
+        }
+        throw new MarketingManagerHttpError(
+          503,
+          "Unable to verify New Leads follow-up history right now. Please try again.",
+        );
       }
-      const metaTaskId = toIdStr(act.metadata?.taskId);
-      const taskKey = metaTaskId
-        ? `${actorId}::${outcome}::${metaTaskId}`
-        : null;
-      if (taskKey) {
-        if (seenTodayTaskKeys.has(taskKey)) continue;
-        seenTodayTaskKeys.add(taskKey);
+      for (const { lid, ownerId, lead: l } of newLeadCandidates) {
+        if (processedNewLeadIds.has(lid)) continue;
+        newLeadItems.push({
+          enquiryId: lid,
+          leadDoc: l,
+          ownerId,
+          performedById: null,
+          outcome: this.resolveLeadStageKey(l),
+          followUpDateTime: l.nextFollowUpDate
+            ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
+            : null,
+        });
       }
-      if (outcome === "DEAL_DONE") dealDoneTodayIds.add(eid);
-
-      const parent = leadById.get(eid);
-      todayItems.push({
-        enquiryId: eid,
-        leadDoc: parent || null,
-        ownerId: toIdStr(parent?.assignedTo) || actorId,
-        performedById: actorId,
-        outcome,
-        followUpDateTime: dt.toISOString(),
-      });
     }
 
-    for (const d of todayConfirmedDeals || []) {
-      if (isRawPoolContact(d)) continue;
-      const eid = toIdStr(d._id ?? d.id);
-      const ownerId = toIdStr(d.assignedTo);
-      if (!eid || !ownerId || !empIdSet.has(ownerId)) continue;
-      if (!d.dealDone?.isConfirmed) continue;
-      const cAt = d.dealDone.confirmedAt
-        ? new Date(d.dealDone.confirmedAt)
-        : null;
-      if (
-        !cAt ||
-        isNaN(cAt.getTime()) ||
-        cAt < todayBounds.startUtc ||
-        cAt >= todayBounds.endExclusiveUtc
-      )
-        continue;
-      if (dealDoneTodayIds.has(eid)) continue;
-      dealDoneTodayIds.add(eid);
-      if (!leadById.has(eid)) leadById.set(eid, d);
-      todayItems.push({
-        enquiryId: eid,
-        leadDoc: d,
-        ownerId,
-        performedById: ownerId,
-        outcome: "DEAL_DONE",
-        followUpDateTime: cAt.toISOString(),
-      });
-    }
-
-    // 3 & 4. PENDING & FUTURE LEADS via canonical classifyFollowUpBucket (IST)
+    // 2, 3 & 4. TODAY'S, PENDING & FUTURE OUTSTANDING FOLLOW-UPS via canonical
+    // calendar-day classifyFollowUpBucket (Asia/Kolkata) with priority Pending > Today > Future.
+    // Completed activities remain strictly in Team Performance / Daily Work Reports.
     const pendingItems: any[] = [];
+    const todayItems: any[] = [];
     const futureItems: any[] = [];
     const ids = Array.from(leadById.keys())
       .filter(
@@ -1941,58 +2028,47 @@ export class MarketingManagerService {
       )
       .map((id) => new Types.ObjectId(id));
     const tasks = ids.length
-      ? await findLean(
-          FollowUpTask,
-          {
-            enquiryId: { $in: ids },
-            status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
-          },
-          "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+      ? await queryFollowUpHistorySafe(() =>
+          findLean(
+            FollowUpTask,
+            {
+              enquiryId: { $in: ids },
+              status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+            },
+            "_id enquiryId assignedTo status followUpDate followUpTime purpose isInitialTask",
+          ),
         )
       : [];
-    const missingIds = new Set<string>();
-
-    // Also include missing enquiries referenced by todayItems
-    for (const it of todayItems) {
-      if (!leadById.has(it.enquiryId) && Types.ObjectId.isValid(it.enquiryId)) {
-        missingIds.add(it.enquiryId);
-      }
-    }
-
-    if (missingIds.size > 0) {
-      const extras = await findLean(
-        Enquiry,
-        {
-          _id: {
-            $in: Array.from(missingIds).map((id) => new Types.ObjectId(id)),
-          },
-        },
-        leadSelect,
-      );
-      for (const e of extras || []) {
-        const lid = toIdStr(e._id ?? e.id);
-        if (lid && !isRawPoolContact(e)) leadById.set(lid, e);
-      }
-    }
 
     for (const [
       eid,
-      { task: t, bucket, ownerId: currentOwnerId },
+      { task: t, bucket, ownerId: currentOwnerId, sortTs },
     ] of selectFollowUps(tasks, leadById, empIdSet, now)) {
-      if (bucket === "TODAY") continue;
       const parent = leadById.get(eid);
-      const fuLabel = t.followUpDate
-        ? `${getIstDateKey(new Date(t.followUpDate))}${t.followUpTime ? ` ${t.followUpTime}` : ""}`
+      const scheduledDateKey = t.followUpDate
+        ? getIstDateKey(new Date(t.followUpDate))
+        : null;
+      const scheduledTime =
+        typeof t.followUpTime === "string" && t.followUpTime.trim()
+          ? t.followUpTime.trim()
+          : null;
+      const fuLabel = scheduledDateKey
+        ? `${scheduledDateKey}${scheduledTime ? ` ${scheduledTime}` : ""}`
         : null;
       const row = {
         enquiryId: eid,
         leadDoc: parent,
         ownerId: currentOwnerId,
         performedById: null,
-        outcome: this.resolveLeadStageKey(parent),
+        outcome: this.resolveScheduledFollowUpStageKey(parent, t),
         followUpDateTime: fuLabel,
+        scheduledDateKey,
+        scheduledTime,
+        sortTs,
       };
-      (bucket === "PENDING" ? pendingItems : futureItems).push(row);
+      if (bucket === "PENDING") pendingItems.push(row);
+      else if (bucket === "TODAY") todayItems.push(row);
+      else futureItems.push(row);
     }
 
     // 5. QUALIFICATION MATRIX ITEMS (scoped non-automation assigned leads using canonical helpers)
@@ -2023,9 +2099,7 @@ export class MarketingManagerService {
       hasHierarchyFilter,
       newLeadItems,
       pendingItems,
-      todayItems: todayItems
-        .filter((item) => leadById.has(item.enquiryId))
-        .map((item) => ({ ...item, leadDoc: leadById.get(item.enquiryId) })),
+      todayItems,
       futureItems,
       qualificationItems,
     };
@@ -2135,8 +2209,835 @@ export class MarketingManagerService {
   }
 
   /**
+   * GET /api/v1/marketing-manager/dashboard/workload/summary
+   * Combined employee-wise Team Follow-up Summary (New Leads, Pending, Today's, Future).
+   * - New Leads respects the selected reporting period (creation date).
+   * - Pending, Today's, and Future reflect current outstanding workload (date + time IST),
+   *   independent of historical reporting period filters.
+   * - Includes eligible zero-count employees and directly owned Manager/TL work without double-counting.
+   */
+  async getDashboardWorkloadSummary(
+    actor: AuthUser,
+    query: {
+      period?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      startDate?: string;
+      endDate?: string;
+      managerId?: string;
+      teamLeaderId?: string;
+      assignedTo?: string;
+      salesAgentId?: string;
+      referenceNow?: Date;
+    },
+  ): Promise<MmCombinedWorkloadSummaryResponse> {
+    assertMarketingManager(actor);
+    const now = query.referenceNow ?? new Date();
+    const data = await this.loadDashboardUnifiedItems({
+      actor,
+      period: query.period,
+      dateFrom: query.dateFrom || query.startDate,
+      dateTo: query.dateTo || query.endDate,
+      managerId: query.managerId,
+      teamLeaderId: query.teamLeaderId,
+      assignedTo: query.assignedTo || query.salesAgentId,
+      referenceNow: now,
+    });
+
+    const scopedEmployees = this.filterScopedEmployees(
+      Array.from(data.nodeById.values()),
+      {
+        managerId: query.managerId,
+        teamLeaderId: query.teamLeaderId,
+        salesAgentId: query.assignedTo || query.salesAgentId,
+      },
+    );
+
+    const rowMap = new Map<string, MmCombinedWorkloadSummaryRow>();
+    const ensureRow = (empId: string): MmCombinedWorkloadSummaryRow => {
+      const existing = rowMap.get(empId);
+      if (existing) return existing;
+      const node = data.nodeById.get(empId);
+      const mgrNode = node?.managerId ? data.nodeById.get(node.managerId) : null;
+      const tlNode = node?.teamLeaderId ? data.nodeById.get(node.teamLeaderId) : null;
+      const created: MmCombinedWorkloadSummaryRow = {
+        srNo: 0,
+        employeeId: empId,
+        employeeName: node?.name || "Sales Employee",
+        employeeRole: node?.role || "SALES",
+        reportingManager: mgrNode?.name || null,
+        reportingTeamLeader: tlNode?.name || null,
+        newLeadsCount: 0,
+        pendingCount: 0,
+        todayCount: 0,
+        futureCount: 0,
+        isUnassigned: false,
+      };
+      rowMap.set(empId, created);
+      return created;
+    };
+
+    for (const node of scopedEmployees) {
+      ensureRow(node.id);
+    }
+
+    let unassignedNewCount = 0;
+    const seenNew = new Set<string>();
+    for (const it of data.newLeadItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenNew.has(eid)) continue;
+      seenNew.add(eid);
+      if (it.ownerId) ensureRow(it.ownerId).newLeadsCount += 1;
+      else unassignedNewCount += 1;
+    }
+
+    const seenPending = new Set<string>();
+    for (const it of data.pendingItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenPending.has(eid) || !it.ownerId) continue;
+      seenPending.add(eid);
+      ensureRow(it.ownerId).pendingCount += 1;
+    }
+
+    const seenToday = new Set<string>();
+    for (const it of data.todayItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenToday.has(eid) || !it.ownerId) continue;
+      seenToday.add(eid);
+      ensureRow(it.ownerId).todayCount += 1;
+    }
+
+    const seenFuture = new Set<string>();
+    for (const it of data.futureItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenFuture.has(eid) || !it.ownerId) continue;
+      seenFuture.add(eid);
+      ensureRow(it.ownerId).futureCount += 1;
+    }
+
+    const rows = Array.from(rowMap.values()).sort(
+      (a, b) =>
+        b.pendingCount + b.todayCount + b.newLeadsCount + b.futureCount -
+          (a.pendingCount + a.todayCount + a.newLeadsCount + a.futureCount) ||
+        a.employeeName.localeCompare(b.employeeName),
+    );
+
+    if (unassignedNewCount > 0) {
+      rows.push({
+        srNo: 0,
+        employeeId: "UNASSIGNED",
+        employeeName: "Unassigned Pool",
+        employeeRole: "UNASSIGNED",
+        reportingManager: null,
+        reportingTeamLeader: null,
+        newLeadsCount: unassignedNewCount,
+        pendingCount: 0,
+        todayCount: 0,
+        futureCount: 0,
+        isUnassigned: true,
+      });
+    }
+
+    rows.forEach((r, idx) => {
+      r.srNo = idx + 1;
+    });
+
+    const totals = rows.reduce(
+      (acc, r) => {
+        acc.newLeads += r.newLeadsCount;
+        acc.pending += r.pendingCount;
+        acc.today += r.todayCount;
+        acc.future += r.futureCount;
+        return acc;
+      },
+      { newLeads: 0, pending: 0, today: 0, future: 0 },
+    );
+
+    const nextTransitionAt = computeNextTransitionAtIso(
+      data.todayItems.map((it) => ({
+        followUpDate: it.scheduledDateKey || undefined,
+        followUpTime: it.scheduledTime || undefined,
+      })),
+      now,
+      IST_TIMEZONE,
+    );
+
+    return {
+      period: {
+        preset: data.bounds.preset,
+        timeZone: data.bounds.timeZone,
+        startDateKey: data.bounds.startDateKey,
+        endDateKey: data.bounds.endDateKey,
+        todayKey: data.todayIstKey,
+      },
+      evaluatedAt: now.toISOString(),
+      nextTransitionAt,
+      totals,
+      rows,
+    };
+  }
+
+  /**
+   * GET /api/v1/marketing-manager/dashboard/workload
+   * Dedicated employee/org workload details API supporting NEW, PENDING, TODAY, and FUTURE
+   * with clickable mutually exclusive stage breakdowns, masked contact PII, and server pagination.
+   */
+  async getDashboardWorkloadDetails(
+    actor: AuthUser,
+    query: {
+      employeeId?: string;
+      type?: string;
+      stage?: string;
+      search?: string;
+      period?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      startDate?: string;
+      endDate?: string;
+      managerId?: string;
+      teamLeaderId?: string;
+      assignedTo?: string;
+      salesAgentId?: string;
+      page?: number;
+      limit?: number;
+      referenceNow?: Date;
+    },
+  ): Promise<MmWorkloadDetailsResponse> {
+    assertMarketingManager(actor);
+    const now = query.referenceNow ?? new Date();
+    const rawType = String(query.type || "TODAY").trim().toUpperCase();
+    const type: MmWorkloadCategory =
+      rawType === "NEW" || rawType === "PENDING" || rawType === "TODAY" || rawType === "FUTURE"
+        ? (rawType as MmWorkloadCategory)
+        : "TODAY";
+
+    const data = await this.loadDashboardUnifiedItems({
+      actor,
+      period: query.period,
+      dateFrom: query.dateFrom || query.startDate,
+      dateTo: query.dateTo || query.endDate,
+      managerId: query.managerId,
+      teamLeaderId: query.teamLeaderId,
+      assignedTo: query.assignedTo || query.salesAgentId,
+      referenceNow: now,
+    });
+
+    const dedupe = (list: any[]) => {
+      const seen = new Set<string>();
+      return list.filter((it) => {
+        const eid = String(it.enquiryId || "");
+        if (!eid || seen.has(eid)) return false;
+        seen.add(eid);
+        return true;
+      });
+    };
+
+    const rawEmpId = typeof query.employeeId === "string" ? query.employeeId.trim() : "";
+    let resolvedEmployee: MmWorkloadDetailsResponse["employee"] = null;
+    const matchEmp = (it: any) => {
+      if (!rawEmpId || rawEmpId.toUpperCase() === "ALL") return true;
+      if (rawEmpId.toUpperCase() === "UNASSIGNED") return !it.ownerId;
+      return it.ownerId === rawEmpId;
+    };
+
+    if (rawEmpId && rawEmpId.toUpperCase() !== "ALL") {
+      if (rawEmpId.toUpperCase() === "UNASSIGNED") {
+        resolvedEmployee = { id: "UNASSIGNED", name: "Unassigned Pool", role: "UNASSIGNED" };
+      } else {
+        const node = data.nodeById.get(rawEmpId);
+        resolvedEmployee = {
+          id: rawEmpId,
+          name: node?.name || "Sales Employee",
+          role: node?.role || "SALES",
+        };
+      }
+    }
+
+    const newSet = dedupe(data.newLeadItems).filter(matchEmp);
+    const pendingSet = dedupe(data.pendingItems).filter(matchEmp);
+    const todaySet = dedupe(data.todayItems).filter(matchEmp);
+    const futureSet = dedupe(data.futureItems).filter(matchEmp);
+
+    const activePool =
+      type === "NEW"
+        ? newSet
+        : type === "PENDING"
+          ? pendingSet
+          : type === "TODAY"
+            ? todaySet
+            : futureSet;
+
+    const stageCountsMap = new Map<MmDashboardStageKey, number>();
+    if (type !== "NEW") {
+      for (const r of MM_DASHBOARD_STAGE_ROWS) {
+        if (
+          r.key === "DEAL_DONE" ||
+          r.key === "DEAL_LOST" ||
+          r.key === "JUNK" ||
+          r.key === "NOT_INTERESTED" ||
+          r.key === "BOOKED_OUTER_SIDE"
+        ) {
+          continue;
+        }
+        stageCountsMap.set(r.key, 0);
+      }
+      for (const it of activePool) {
+        const key = it.outcome || "NEW_NO_INTERACTION";
+        stageCountsMap.set(key, (stageCountsMap.get(key) || 0) + 1);
+      }
+    }
+    const stages =
+      type === "NEW"
+        ? []
+        : MM_DASHBOARD_STAGE_ROWS.filter((r) => stageCountsMap.has(r.key)).map((r) => ({
+            key: r.key,
+            label: r.label,
+            count: stageCountsMap.get(r.key) || 0,
+          }));
+
+    let items = activePool;
+    const rawStage = typeof query.stage === "string" ? query.stage.trim().toUpperCase() : "";
+    if (type !== "NEW" && rawStage && rawStage !== "ALL") {
+      items = items.filter((it) => it.outcome === rawStage);
+    }
+
+    if (query.search && query.search.trim()) {
+      const q = query.search.trim().toLowerCase();
+      items = items.filter((it) => {
+        const d = it.leadDoc || {};
+        const node = it.ownerId ? data.nodeById.get(it.ownerId) : null;
+        return (
+          String(d.name || "").toLowerCase().includes(q) ||
+          formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }).toLowerCase().includes(q) ||
+          String(d.source || "").toLowerCase().includes(q) ||
+          String(node?.name || "").toLowerCase().includes(q)
+        );
+      });
+    }
+
+    const parseMs = (raw: unknown): number => {
+      if (!raw) return -1;
+      const dt = raw instanceof Date ? raw : new Date(String(raw));
+      const ms = dt.getTime();
+      return Number.isNaN(ms) ? -1 : ms;
+    };
+
+    items = [...items].sort((a, b) => {
+      if (type === "NEW") {
+        const tA = parseMs(a.leadDoc?.createdAt);
+        const tB = parseMs(b.leadDoc?.createdAt);
+        if (tA !== tB) return tB - tA;
+        return String(b.enquiryId).localeCompare(String(a.enquiryId));
+      }
+      const tA = typeof a.sortTs === "number" ? a.sortTs : Number.MAX_SAFE_INTEGER;
+      const tB = typeof b.sortTs === "number" ? b.sortTs : Number.MAX_SAFE_INTEGER;
+      if (tA !== tB) return tA - tB;
+      return String(a.enquiryId).localeCompare(String(b.enquiryId));
+    });
+
+    const formatOverdueLabel = (scheduledDateKey?: string | null, scheduledTime?: string | null): string | null => {
+      if (type !== "PENDING" || !scheduledDateKey) return null;
+      const schedUtc = zonedDateTimeToUtcDate(scheduledDateKey, scheduledTime || undefined, IST_TIMEZONE);
+      if (!schedUtc) return null;
+      const diffMins = Math.max(1, Math.floor((now.getTime() - schedUtc.getTime()) / 60_000));
+      if (diffMins < 60) return `${diffMins}m overdue`;
+      const hrs = Math.floor(diffMins / 60);
+      if (hrs < 24) return `${hrs}h ${diffMins % 60}m overdue`;
+      const days = Math.floor(hrs / 24);
+      return `${days}d ${hrs % 24}h overdue`;
+    };
+
+    const allowedLimits = new Set([10, 25, 50]);
+    const parsedLimit = Number(query.limit || 10);
+    const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
+    const page = Math.max(1, Number.parseInt(String(query.page || "1"), 10) || 1);
+    const total = items.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * limit;
+    const slice = items.slice(startIdx, startIdx + limit);
+
+    const rows: MmWorkloadDetailRow[] = slice.map((it, idx) => {
+      const d = it.leadDoc || {};
+      const node = it.ownerId ? data.nodeById.get(it.ownerId) : null;
+      const prevOut =
+        typeof d.lastFollowUpOutcome === "string" && d.lastFollowUpOutcome.trim()
+          ? d.lastFollowUpOutcome.trim().toUpperCase()
+          : null;
+      const stageKey = it.outcome || "NEW_NO_INTERACTION";
+      const createdMs = parseMs(d.createdAt);
+      return {
+        srNo: startIdx + idx + 1,
+        id: it.enquiryId,
+        leadId: formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }),
+        customerName:
+          typeof d.name === "string" && d.name.trim() ? d.name.trim() : "Customer",
+        assignedEmployee: node?.name || (it.ownerId ? "Sales Employee" : "Unassigned"),
+        assignedEmployeeRole: node?.role || (it.ownerId ? "SALES" : "UNASSIGNED"),
+        mobile: MASKED_MOBILE,
+        email: MASKED_EMAIL,
+        leadSource:
+          typeof d.source === "string" && d.source.trim() ? d.source.trim() : "Direct",
+        currentStage: String(d.currentStage || "FOLLOW_UP"),
+        currentStageLabel: this.formatWorkflowStageLabel(
+          String(d.currentStage || "FOLLOW_UP"),
+        ),
+        previousOutcome: prevOut,
+        previousOutcomeLabel: prevOut
+          ? MM_STAGE_LABEL_MAP.get(prevOut) || prevOut
+          : "No Previous Outcome",
+        stageKey,
+        stageLabel: MM_STAGE_LABEL_MAP.get(stageKey) || stageKey,
+        scheduledDate: type === "NEW" ? null : it.scheduledDateKey || null,
+        scheduledTime: type === "NEW" ? null : it.scheduledTime || null,
+        overdueDurationLabel: formatOverdueLabel(it.scheduledDateKey, it.scheduledTime),
+        createdAt: createdMs >= 0 ? new Date(createdMs).toISOString() : null,
+      };
+    });
+
+    const nextTransitionAt = computeNextTransitionAtIso(
+      data.todayItems.map((it) => ({
+        followUpDate: it.scheduledDateKey || undefined,
+        followUpTime: it.scheduledTime || undefined,
+      })),
+      now,
+      IST_TIMEZONE,
+    );
+
+    return {
+      employee: resolvedEmployee,
+      type,
+      todayKey: data.todayIstKey,
+      timeZone: IST_TIMEZONE,
+      evaluatedAt: now.toISOString(),
+      nextTransitionAt,
+      counts: {
+        newLeads: newSet.length,
+        pending: pendingSet.length,
+        today: todaySet.length,
+        future: futureSet.length,
+      },
+      stages,
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      rows,
+    };
+  }
+
+  /**
+   * GET /api/v1/marketing-manager/dashboard/todays-follow-ups/summary
+   * Compact employee-wise Today's Follow-ups summary (remaining outstanding scheduled
+   * follow-ups due today IST). Includes zero-count eligible employees and attributes
+   * work strictly to current ownership (including Managers/TLs with direct ownership).
+   */
+  async getDashboardTodaysFollowUpsSummary(
+    actor: AuthUser,
+    query: {
+      managerId?: string;
+      teamLeaderId?: string;
+      assignedTo?: string;
+      salesAgentId?: string;
+      referenceNow?: Date;
+    },
+  ): Promise<MmTodaysFollowUpsSummaryResponse> {
+    assertMarketingManager(actor);
+    const data = await this.loadDashboardUnifiedItems({
+      actor,
+      period: "today",
+      managerId: query.managerId,
+      teamLeaderId: query.teamLeaderId,
+      assignedTo: query.assignedTo || query.salesAgentId,
+      referenceNow: query.referenceNow,
+    });
+
+    const scopedEmployees = this.filterScopedEmployees(
+      Array.from(data.nodeById.values()),
+      {
+        managerId: query.managerId,
+        teamLeaderId: query.teamLeaderId,
+        salesAgentId: query.assignedTo || query.salesAgentId,
+      },
+    );
+
+    const uniqueCountsByOwner = new Map<string, number>();
+    const seenEnquiryIds = new Set<string>();
+    for (const it of data.todayItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenEnquiryIds.has(eid) || !it.ownerId) continue;
+      seenEnquiryIds.add(eid);
+      uniqueCountsByOwner.set(
+        it.ownerId,
+        (uniqueCountsByOwner.get(it.ownerId) || 0) + 1,
+      );
+    }
+
+    const rows: MmTodaysFollowUpsSummaryRow[] = scopedEmployees.map((node) => {
+      const mgrNode = node.managerId ? data.nodeById.get(node.managerId) : null;
+      const tlNode = node.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
+      return {
+        srNo: 0,
+        employeeId: node.id,
+        employeeName: node.name,
+        employeeRole: node.role,
+        reportingManager: mgrNode?.name || null,
+        reportingTeamLeader: tlNode?.name || null,
+        todaysFollowUpsCount: uniqueCountsByOwner.get(node.id) || 0,
+      };
+    });
+
+    // Defensive: never drop any authorized owner present in todayItems
+    const listedIds = new Set(rows.map((r) => r.employeeId));
+    for (const [ownerId, count] of uniqueCountsByOwner.entries()) {
+      if (listedIds.has(ownerId)) continue;
+      const node = data.nodeById.get(ownerId);
+      const mgrNode = node?.managerId
+        ? data.nodeById.get(node.managerId)
+        : null;
+      const tlNode = node?.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
+      rows.push({
+        srNo: 0,
+        employeeId: ownerId,
+        employeeName: node?.name || "Sales Employee",
+        employeeRole: node?.role || "SALES",
+        reportingManager: mgrNode?.name || null,
+        reportingTeamLeader: tlNode?.name || null,
+        todaysFollowUpsCount: count,
+      });
+    }
+
+    rows.sort(
+      (a, b) =>
+        b.todaysFollowUpsCount - a.todaysFollowUpsCount ||
+        a.employeeName.localeCompare(b.employeeName),
+    );
+    rows.forEach((r, idx) => {
+      r.srNo = idx + 1;
+    });
+
+    const total = rows.reduce((sum, r) => sum + r.todaysFollowUpsCount, 0);
+    return {
+      todayKey: data.todayIstKey,
+      timeZone: IST_TIMEZONE,
+      total,
+      rows,
+    };
+  }
+
+  /**
+   * GET /api/v1/marketing-manager/dashboard/todays-follow-ups
+   * Dedicated read-only, contact-masked, paginated Today's Follow-ups details page API.
+   * Returns mutually exclusive stage-wise breakdown summing to employeeTotal, chronologically
+   * sorted earliest scheduled time first.
+   */
+  async getDashboardTodaysFollowUpsTable(
+    actor: AuthUser,
+    query: {
+      managerId?: string;
+      teamLeaderId?: string;
+      assignedTo?: string;
+      salesAgentId?: string;
+      employeeId?: string;
+      stage?: string;
+      search?: string;
+      page?: number;
+      limit?: number;
+      referenceNow?: Date;
+    },
+  ): Promise<MmTodaysFollowUpsResponse> {
+    assertMarketingManager(actor);
+    const data = await this.loadDashboardUnifiedItems({
+      actor,
+      period: "today",
+      managerId: query.managerId,
+      teamLeaderId: query.teamLeaderId,
+      assignedTo: query.assignedTo || query.salesAgentId,
+      referenceNow: query.referenceNow,
+    });
+
+    const seenEnqIds = new Set<string>();
+    let baseItems = data.todayItems.filter((it) => {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenEnqIds.has(eid) || !it.ownerId) return false;
+      seenEnqIds.add(eid);
+      return true;
+    });
+
+    let resolvedEmployee: MmTodaysFollowUpsResponse["employee"] = null;
+    const rawEmpId =
+      typeof query.employeeId === "string" ? query.employeeId.trim() : "";
+    if (rawEmpId && rawEmpId.toUpperCase() !== "ALL") {
+      const node = data.nodeById.get(rawEmpId);
+      resolvedEmployee = {
+        id: rawEmpId,
+        name: node?.name || "Sales Employee",
+        role: node?.role || "SALES",
+      };
+      baseItems = baseItems.filter((it) => it.ownerId === rawEmpId);
+    }
+
+    // Mutually exclusive stage-wise counts computed BEFORE stage/search filter
+    const stageCountsMap = new Map<MmDashboardStageKey, number>();
+    for (const r of MM_DASHBOARD_STAGE_ROWS) {
+      if (r.key === "DEAL_DONE" || r.key === "DEAL_LOST" || r.key === "JUNK" || r.key === "NOT_INTERESTED" || r.key === "BOOKED_OUTER_SIDE") {
+        continue;
+      }
+      stageCountsMap.set(r.key, 0);
+    }
+    for (const it of baseItems) {
+      const key = it.outcome || "NEW_NO_INTERACTION";
+      stageCountsMap.set(key, (stageCountsMap.get(key) || 0) + 1);
+    }
+    const stages = MM_DASHBOARD_STAGE_ROWS.filter((r) => stageCountsMap.has(r.key)).map((r) => ({
+      key: r.key,
+      label: r.label,
+      count: stageCountsMap.get(r.key) || 0,
+    }));
+    const employeeTotal = baseItems.length;
+
+    let items = baseItems;
+    const rawStage =
+      typeof query.stage === "string" ? query.stage.trim().toUpperCase() : "";
+    if (rawStage && rawStage !== "ALL") {
+      items = items.filter((it) => it.outcome === rawStage);
+    }
+
+    if (query.search && query.search.trim()) {
+      const q = query.search.trim().toLowerCase();
+      items = items.filter((it) => {
+        const d = it.leadDoc || {};
+        const node = it.ownerId ? data.nodeById.get(it.ownerId) : null;
+        return (
+          String(d.name || "").toLowerCase().includes(q) ||
+          formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId })
+            .toLowerCase()
+            .includes(q) ||
+          String(d.source || "").toLowerCase().includes(q) ||
+          String(node?.name || "").toLowerCase().includes(q)
+        );
+      });
+    }
+
+    // Sort chronologically earliest first
+    items = [...items].sort((a, b) => {
+      const tA = typeof a.sortTs === "number" ? a.sortTs : Number.MAX_SAFE_INTEGER;
+      const tB = typeof b.sortTs === "number" ? b.sortTs : Number.MAX_SAFE_INTEGER;
+      if (tA !== tB) return tA - tB;
+      return String(a.enquiryId).localeCompare(String(b.enquiryId));
+    });
+
+    const allowedLimits = new Set([10, 25, 50]);
+    const parsedLimit = Number(query.limit || 10);
+    const limit = allowedLimits.has(parsedLimit) ? parsedLimit : 10;
+    const page = Math.max(
+      1,
+      Number.parseInt(String(query.page || "1"), 10) || 1,
+    );
+    const total = items.length;
+    const totalPages = Math.max(1, Math.ceil(total / limit));
+    const safePage = Math.min(page, totalPages);
+    const startIdx = (safePage - 1) * limit;
+    const slice = items.slice(startIdx, startIdx + limit);
+
+    const rows: MmTodaysFollowUpDetailRow[] = slice.map((it, idx) => {
+      const d = it.leadDoc || {};
+      const node = it.ownerId ? data.nodeById.get(it.ownerId) : null;
+      const prevOut =
+        typeof d.lastFollowUpOutcome === "string" && d.lastFollowUpOutcome.trim()
+          ? d.lastFollowUpOutcome.trim().toUpperCase()
+          : null;
+      const stageKey = it.outcome || "NEW_NO_INTERACTION";
+      return {
+        srNo: startIdx + idx + 1,
+        id: it.enquiryId,
+        leadId: formatLeadCode({ _id: it.enquiryId, enquiryId: d.enquiryId }),
+        customerName:
+          typeof d.name === "string" && d.name.trim()
+            ? d.name.trim()
+            : "Customer",
+        assignedEmployee: node?.name || "Sales Employee",
+        assignedEmployeeRole: node?.role || "SALES",
+        mobile: MASKED_MOBILE,
+        email: MASKED_EMAIL,
+        leadSource:
+          typeof d.source === "string" && d.source.trim()
+            ? d.source.trim()
+            : "Direct",
+        currentStage: String(d.currentStage || "FOLLOW_UP"),
+        currentStageLabel: this.formatWorkflowStageLabel(
+          String(d.currentStage || "FOLLOW_UP"),
+        ),
+        previousOutcome: prevOut,
+        previousOutcomeLabel: prevOut
+          ? MM_STAGE_LABEL_MAP.get(prevOut) || prevOut
+          : "No Previous Outcome",
+        stageKey,
+        stageLabel: MM_STAGE_LABEL_MAP.get(stageKey) || stageKey,
+        scheduledDate: it.scheduledDateKey || null,
+        scheduledTime: it.scheduledTime || null,
+      };
+    });
+
+    return {
+      employee: resolvedEmployee,
+      todayKey: data.todayIstKey,
+      timeZone: IST_TIMEZONE,
+      employeeTotal,
+      stages,
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      rows,
+    };
+  }
+
+  /**
+   * GET /api/v1/marketing-manager/dashboard/new-leads/summary
+   * Compact employee-wise New Leads summary using the exact same eligibility rules
+   * as getDashboardNewLeadsTable and getDashboardSections. Includes zero counts
+   * for eligible sales employees inside the active filter scope.
+   */
+  async getDashboardNewLeadsSummary(
+    actor: AuthUser,
+    query: {
+      period?: string;
+      dateFrom?: string;
+      dateTo?: string;
+      startDate?: string;
+      endDate?: string;
+      managerId?: string;
+      teamLeaderId?: string;
+      assignedTo?: string;
+      salesAgentId?: string;
+    },
+  ): Promise<MmNewLeadsSummaryResponse> {
+    assertMarketingManager(actor);
+    const data = await this.loadDashboardUnifiedItems({
+      actor,
+      period: query.period,
+      dateFrom: query.dateFrom || query.startDate,
+      dateTo: query.dateTo || query.endDate,
+      managerId: query.managerId,
+      teamLeaderId: query.teamLeaderId,
+      assignedTo: query.assignedTo || query.salesAgentId,
+    });
+
+    const scopedEmployees = this.filterScopedEmployees(
+      Array.from(data.nodeById.values()),
+      {
+        managerId: query.managerId,
+        teamLeaderId: query.teamLeaderId,
+        salesAgentId: query.assignedTo || query.salesAgentId,
+      },
+    );
+
+    const uniqueCountsByOwner = new Map<string, number>();
+    const seenEnquiryIds = new Set<string>();
+    let unassignedCount = 0;
+
+    for (const it of data.newLeadItems) {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenEnquiryIds.has(eid)) continue;
+      seenEnquiryIds.add(eid);
+      if (it.ownerId) {
+        uniqueCountsByOwner.set(
+          it.ownerId,
+          (uniqueCountsByOwner.get(it.ownerId) || 0) + 1,
+        );
+      } else {
+        unassignedCount += 1;
+      }
+    }
+
+    const rows: MmNewLeadsSummaryRow[] = scopedEmployees.map((node) => {
+      const mgrNode = node.managerId ? data.nodeById.get(node.managerId) : null;
+      const tlNode = node.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
+      return {
+        srNo: 0,
+        employeeId: node.id,
+        employeeName: node.name,
+        employeeRole: node.role,
+        reportingManager: mgrNode?.name || null,
+        reportingTeamLeader: tlNode?.name || null,
+        newLeadsCount: uniqueCountsByOwner.get(node.id) || 0,
+        isUnassigned: false,
+      };
+    });
+
+    // Ensure any owner present in newLeadItems (defensive) is never dropped from total reconciliation
+    const listedIds = new Set(rows.map((r) => r.employeeId));
+    for (const [ownerId, count] of uniqueCountsByOwner.entries()) {
+      if (listedIds.has(ownerId)) continue;
+      const node = data.nodeById.get(ownerId);
+      const mgrNode = node?.managerId
+        ? data.nodeById.get(node.managerId)
+        : null;
+      const tlNode = node?.teamLeaderId
+        ? data.nodeById.get(node.teamLeaderId)
+        : null;
+      rows.push({
+        srNo: 0,
+        employeeId: ownerId,
+        employeeName: node?.name || "Sales Employee",
+        employeeRole: node?.role || "SALES",
+        reportingManager: mgrNode?.name || null,
+        reportingTeamLeader: tlNode?.name || null,
+        newLeadsCount: count,
+        isUnassigned: false,
+      });
+    }
+
+    rows.sort(
+      (a, b) =>
+        b.newLeadsCount - a.newLeadsCount ||
+        a.employeeName.localeCompare(b.employeeName),
+    );
+
+    if (unassignedCount > 0) {
+      rows.push({
+        srNo: 0,
+        employeeId: "UNASSIGNED",
+        employeeName: "Unassigned Pool",
+        employeeRole: "UNASSIGNED",
+        reportingManager: null,
+        reportingTeamLeader: null,
+        newLeadsCount: unassignedCount,
+        isUnassigned: true,
+      });
+    }
+
+    rows.forEach((r, idx) => {
+      r.srNo = idx + 1;
+    });
+
+    const total = rows.reduce((sum, r) => sum + r.newLeadsCount, 0);
+
+    return {
+      period: {
+        preset: data.bounds.preset,
+        timeZone: data.bounds.timeZone,
+        startDateKey: data.bounds.startDateKey,
+        endDateKey: data.bounds.endDateKey,
+        todayKey: data.todayIstKey,
+      },
+      total,
+      rows,
+    };
+  }
+
+  /**
    * GET /api/v1/marketing-manager/dashboard/new-leads
-   * Server-side paginated New Leads Table with strictly masked contacts & no automation leads.
+   * Server-side paginated New Leads Details Table with strictly masked contacts,
+   * original MongoDB createdAt timestamp only (no follow-up dates/outcomes/stages),
+   * and no unconfirmed automation leads.
    */
   async getDashboardNewLeadsTable(
     actor: AuthUser,
@@ -2150,13 +3051,17 @@ export class MarketingManagerService {
       teamLeaderId?: string;
       assignedTo?: string;
       salesAgentId?: string;
+      employeeId?: string;
       search?: string;
+      source?: string;
       outcome?: string;
       status?: string;
       page?: number;
       limit?: number;
     },
   ): Promise<{
+    employeeId: string | null;
+    employeeName: string | null;
     total: number;
     page: number;
     limit: number;
@@ -2174,16 +3079,46 @@ export class MarketingManagerService {
       assignedTo: query.assignedTo || query.salesAgentId,
     });
 
-    let items = [...data.newLeadItems].sort((a, b) => {
-      const tA = a.leadDoc?.createdAt
-        ? new Date(a.leadDoc.createdAt).getTime()
-        : 0;
-      const tB = b.leadDoc?.createdAt
-        ? new Date(b.leadDoc.createdAt).getTime()
-        : 0;
+    // Deduplicate strictly by unique enquiryId before sorting/filtering/pagination
+    const seenEnqIds = new Set<string>();
+    let items = data.newLeadItems.filter((it) => {
+      const eid = String(it.enquiryId || "");
+      if (!eid || seenEnqIds.has(eid)) return false;
+      seenEnqIds.add(eid);
+      return true;
+    });
+
+    const parseOriginalCreatedMs = (raw: unknown): number => {
+      if (!raw) return -1;
+      const dt = raw instanceof Date ? raw : new Date(String(raw));
+      const ms = dt.getTime();
+      return Number.isNaN(ms) ? -1 : ms;
+    };
+
+    // Default sort: newest original MongoDB createdAt first; missing timestamps last
+    items.sort((a, b) => {
+      const tA = parseOriginalCreatedMs(a.leadDoc?.createdAt);
+      const tB = parseOriginalCreatedMs(b.leadDoc?.createdAt);
       if (tA !== tB) return tB - tA;
       return String(b.enquiryId).localeCompare(String(a.enquiryId));
     });
+
+    let resolvedEmployeeId: string | null = null;
+    let resolvedEmployeeName: string | null = null;
+    const rawEmpId =
+      typeof query.employeeId === "string" ? query.employeeId.trim() : "";
+    if (rawEmpId && rawEmpId.toUpperCase() !== "ALL") {
+      if (rawEmpId.toUpperCase() === "UNASSIGNED") {
+        resolvedEmployeeId = "UNASSIGNED";
+        resolvedEmployeeName = "Unassigned Pool";
+        items = items.filter((it) => !it.ownerId);
+      } else {
+        resolvedEmployeeId = rawEmpId;
+        resolvedEmployeeName =
+          data.nodeById.get(rawEmpId)?.name || "Sales Employee";
+        items = items.filter((it) => it.ownerId === rawEmpId);
+      }
+    }
 
     if (query.outcome && query.outcome !== "ALL") {
       const outUpper = query.outcome.trim().toUpperCase();
@@ -2196,6 +3131,15 @@ export class MarketingManagerService {
           String(it.leadDoc?.status || "ACTIVE").toUpperCase() === stUpper,
       );
     }
+    if (query.source && query.source !== "ALL") {
+      const srcLower = query.source.trim().toLowerCase();
+      items = items.filter(
+        (it) =>
+          String(it.leadDoc?.source || "Direct")
+            .trim()
+            .toLowerCase() === srcLower,
+      );
+    }
     if (query.search && query.search.trim()) {
       const q = query.search.trim().toLowerCase();
       items = items.filter(
@@ -2204,6 +3148,9 @@ export class MarketingManagerService {
             .toLowerCase()
             .includes(q) ||
           formatLeadCode(it.leadDoc || { _id: it.enquiryId })
+            .toLowerCase()
+            .includes(q) ||
+          String(it.leadDoc?.source || "")
             .toLowerCase()
             .includes(q),
       );
@@ -2237,11 +3184,7 @@ export class MarketingManagerService {
       const canAssign =
         isUnassigned &&
         (isEligibleManualUnassignedDoc(d) || isEligibleBulkUnassignedDoc(d));
-      const lastOut =
-        typeof d.lastFollowUpOutcome === "string" &&
-        d.lastFollowUpOutcome.trim()
-          ? d.lastFollowUpOutcome.trim().toUpperCase()
-          : null;
+      const createdMs = parseOriginalCreatedMs(d.createdAt);
 
       return {
         srNo: startIdx + idx + 1,
@@ -2264,24 +3207,20 @@ export class MarketingManagerService {
         assignmentStatus: isUnassigned ? "UNASSIGNED" : "ASSIGNED",
         canAssign,
         pool: isUnassigned ? (isBulk ? "BULK_UPLOADED" : "MANUAL") : null,
-        currentStage: String(d.currentStage || "FOLLOW_UP"),
-        currentStageLabel: this.formatWorkflowStageLabel(
-          String(d.currentStage || "FOLLOW_UP"),
-        ),
         status: String(d.status || "ACTIVE"),
-        lastFollowUpOutcome: lastOut,
-        lastFollowUpOutcomeLabel: lastOut
-          ? MM_STAGE_LABEL_MAP.get(lastOut) || lastOut
-          : null,
-        nextFollowUpDateTime: it.followUpDateTime,
-        assignedDate: d.assignedAt
-          ? new Date(d.assignedAt).toISOString()
-          : null,
-        createdAt: d.createdAt ? new Date(d.createdAt).toISOString() : null,
+        createdAt: createdMs >= 0 ? new Date(createdMs).toISOString() : null,
       };
     });
 
-    return { total, page: safePage, limit, totalPages, rows };
+    return {
+      employeeId: resolvedEmployeeId,
+      employeeName: resolvedEmployeeName,
+      total,
+      page: safePage,
+      limit,
+      totalPages,
+      rows,
+    };
   }
 
   private filterUnifiedMetricItems(
@@ -2310,7 +3249,7 @@ export class MarketingManagerService {
     const metric = rawMetric as MmDashboardMetric;
     const metricLabels: Record<MmDashboardMetric, string> = {
       NEW_LEADS: "New Leads",
-      TODAYS_LEADS: "Today's Leads",
+      TODAYS_LEADS: "Today's Follow-ups",
       PENDING_LEADS: "Pending Leads",
       FUTURE_LEADS: "Future Leads",
       QUALIFICATION: "Lead Qualification",
@@ -2390,17 +3329,9 @@ export class MarketingManagerService {
     ) {
       const targetEmp = query.employeeId.trim();
       if (targetEmp === "UNASSIGNED") {
-        items = items.filter((it) => {
-          const groupKey =
-            metric === "TODAYS_LEADS" ? it.performedById : it.ownerId;
-          return !groupKey;
-        });
+        items = items.filter((it) => !it.ownerId);
       } else {
-        items = items.filter((it) => {
-          const groupKey =
-            metric === "TODAYS_LEADS" ? it.performedById : it.ownerId;
-          return groupKey === targetEmp;
-        });
+        items = items.filter((it) => it.ownerId === targetEmp);
       }
     }
 
@@ -2455,10 +3386,7 @@ export class MarketingManagerService {
 
     const counts = new Map<string, number>();
     for (const it of filtered.items) {
-      const groupKey =
-        filtered.metric === "TODAYS_LEADS"
-          ? it.performedById || "UNASSIGNED"
-          : it.ownerId || "UNASSIGNED";
+      const groupKey = it.ownerId || "UNASSIGNED";
       counts.set(groupKey, (counts.get(groupKey) || 0) + 1);
     }
 

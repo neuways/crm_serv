@@ -361,6 +361,12 @@ import {
 } from "./hierarchy-auth.service.js";
 import { computeLeadQualification } from "../utils/qualification-scoring.js";
 import {
+  NewLeadEligibilityError,
+  NON_NEW_LEAD_ACTIVITY_TYPES,
+  findHistoricallyProcessedEnquiryIds,
+  isEnquiryDocEligibleForNewLeads,
+} from "../utils/newLeadEligibility.js";
+import {
   AUTO_CURRENT_TIMESTAMP_OUTCOMES,
   CLOSURE_CURRENT_TIMESTAMP_OUTCOMES,
   validateDealCompletionDateTime,
@@ -373,6 +379,7 @@ import {
   computeAdminCorrectedJourneyState,
   computeHydratedLegacyMilestones,
   computeNextForwardJourneyState,
+  computeNextTransitionAtIso,
   createEmptyFutureStageMatrix,
   extractScheduleDateKey,
   FOLLOW_UP_NINE_CATEGORY_DEFINITIONS,
@@ -8279,78 +8286,29 @@ export class EnquiryService {
    * System assignment (`ASSIGNMENT_CHANGED`) and duplicate alerts (`DUPLICATE_MATCH_DETECTED`) are excluded
    * so newly created, imported, or first-time assigned unprocessed leads still appear in New Leads.
    */
-  private static readonly NON_NEW_LEAD_ACTIVITY_TYPES = [
-    "REMARK_ADDED",
-    "REMARK",
-    "CALL_ATTEMPT",
-    "MEETING_PLANNED",
-    "MEETING_COMPLETED",
-    "MEETING_CANCELLED",
-    "SITE_VISIT_PLANNED",
-    "SITE_VISIT_COMPLETED",
-    "SITE_VISIT_CANCELLED",
-    "DEAL_COMPLETED",
-    "TASK_STATUS_CHANGED",
-    "WORKFLOW_STAGE_CHANGED",
-    "STATUS_CHANGED",
-    "STATUS_CHANGE",
-    "LEAD_REJECTED",
-    "DEAL_LOST",
-  ];
+  private static readonly NON_NEW_LEAD_ACTIVITY_TYPES =
+    NON_NEW_LEAD_ACTIVITY_TYPES;
 
   private isEnquiryUnprocessedForNewLeads(doc: any): boolean {
-    if (!doc) return false;
-    if (isUnconfirmedAutomationEnquiryDoc(doc)) return false;
-    if (doc.status && doc.status !== "ACTIVE") return false;
-    if (doc.isActive === false) return false;
-    if (doc.dealDone?.isConfirmed === true) return false;
-    if (doc.rejection?.reason) return false;
-    const canonicalStage = resolveWorkflowStageFilter(
-      doc.currentStage,
-    )?.canonical;
-    if (canonicalStage !== "FOLLOW_UP") return false;
-    if (doc.lastFollowUpOutcome || doc.lastFollowUpAt) return false;
-    if (doc.qualification?.isQualified === true) return false;
-    if (typeof doc.journeyProgress === "number" && doc.journeyProgress > 0)
-      return false;
-    if (
-      doc.meetingPlan?.meetingDate ||
-      doc.meetingPlan?.isCompleted === true ||
-      doc.meetingPlan?.status
-    ) {
-      return false;
-    }
-    if (
-      doc.siteVisitPlan?.siteVisitDate ||
-      doc.siteVisitPlan?.isCompleted === true ||
-      doc.siteVisitPlan?.status
-    ) {
-      return false;
-    }
-    if (
-      doc.negotiation?.updatedAt ||
-      doc.negotiation?.quotedPrice !== undefined ||
-      doc.negotiation?.customerOfferedPrice !== undefined ||
-      doc.negotiation?.finalNegotiatedAmount !== undefined
-    ) {
-      return false;
-    }
-    return true;
+    return isEnquiryDocEligibleForNewLeads(doc, {
+      isUnconfirmedAutomation: isUnconfirmedAutomationEnquiryDoc,
+    });
   }
 
   /**
-   * Resolves IDs of genuinely new, unprocessed enquiries that have zero prior interaction
-   * activities, zero workflow/non-initial tasks, and have not yet entered Pending/Today's/Future follow-ups.
+   * Resolves IDs of genuinely new, unprocessed enquiries across ALL time:
+   * - Zero qualifying employee interaction/outcome/workflow activities (regardless of date or performer).
+   * - Zero non-initial or manually modified follow-up tasks (untouched system initial pending tasks remain eligible even when overdue).
+   * - Fails CLOSED with `NewLeadEligibilityError` (HTTP 503) if historical queries fail.
    */
   private async resolveNewLeadEligibleIds(
     candidateFilter: Record<string, any>,
     hasRealDb: boolean,
-    hasExplicitDateWindow = false,
   ): Promise<string[]> {
     let candQuery: any = Enquiry.find(candidateFilter);
     if (typeof candQuery?.select === "function") {
       candQuery = candQuery.select(
-        "_id status isActive assignedTo currentStage lastFollowUpOutcome lastFollowUpAt journeyProgress qualification meetingPlan siteVisitPlan negotiation dealDone rejection nextFollowUpDate nextFollowUpTime nextFollowUpAt createdAt leadOrigin automationMetadata source unassignedReason",
+        "_id status isActive isDoNotContact assignedTo currentStage lastFollowUpOutcome lastFollowUpAt journeyProgress journeyMilestones qualification meetingPlan siteVisitPlan negotiation dealDone rejection nextFollowUpDate nextFollowUpTime nextFollowUpAt createdAt leadOrigin automationMetadata source unassignedReason",
       );
     }
     if (typeof candQuery?.lean === "function") {
@@ -8367,9 +8325,6 @@ export class EnquiryService {
     const candidateIdStrings = candidateDocs
       .map((doc) => (doc._id || doc.id)?.toString())
       .filter((id): id is string => Boolean(id));
-    const candidateObjIds = candidateIdStrings.map((id) =>
-      Types.ObjectId.isValid(id) ? new Types.ObjectId(id) : id,
-    );
 
     const canQueryActivities =
       hasRealDb ||
@@ -8380,114 +8335,18 @@ export class EnquiryService {
       typeof (FollowUpTask as any)._isMocked === "boolean" ||
       (FollowUpTask as any).find !== (mongoose.Model as any).find;
 
-    const activityPromise: Promise<any[]> =
-      canQueryActivities && typeof (EnquiryActivity as any).find === "function"
-        ? (async () => {
-            try {
-              let aq: any = EnquiryActivity.find({
-                enquiryId: { $in: candidateObjIds },
-                type: { $in: EnquiryService.NON_NEW_LEAD_ACTIVITY_TYPES },
-              });
-              if (typeof aq?.select === "function")
-                aq = aq.select("enquiryId type");
-              if (typeof aq?.lean === "function") aq = aq.lean();
-              const rows = await aq;
-              return Array.isArray(rows) ? rows : [];
-            } catch {
-              return [];
-            }
-          })()
-        : Promise.resolve([]);
+    const processedIds = await findHistoricallyProcessedEnquiryIds(
+      candidateIdStrings,
+      { EnquiryActivity, FollowUpTask },
+      { canQueryActivities, canQueryTasks },
+    );
 
-    const taskPromise: Promise<any[]> =
-      canQueryTasks && typeof (FollowUpTask as any).find === "function"
-        ? (async () => {
-            try {
-              let tq: any = FollowUpTask.find({
-                enquiryId: { $in: candidateObjIds },
-              });
-              if (typeof tq?.select === "function") {
-                tq = tq.select(
-                  "enquiryId status isInitialTask followUpDate followUpTime",
-                );
-              }
-              if (typeof tq?.lean === "function") tq = tq.lean();
-              const rows = await tq;
-              return Array.isArray(rows) ? rows : [];
-            } catch {
-              return [];
-            }
-          })()
-        : Promise.resolve([]);
-
-    const [activityRows, taskRows] = await Promise.all([
-      activityPromise,
-      taskPromise,
-    ]);
-
-    const interactedEnqIds = new Set<string>();
-    const nonNewTypeSet = new Set(EnquiryService.NON_NEW_LEAD_ACTIVITY_TYPES);
-    for (const act of activityRows) {
-      if (act?.type && !nonNewTypeSet.has(act.type)) continue;
-      const eid = (act?.enquiryId?._id || act?.enquiryId)?.toString();
-      if (eid) interactedEnqIds.add(eid);
-    }
-
-    const tasksByEnquiry = new Map<string, any[]>();
-    for (const task of taskRows) {
-      const eid = (task?.enquiryId?._id || task?.enquiryId)?.toString();
-      if (!eid) continue;
-      const list = tasksByEnquiry.get(eid) || [];
-      list.push(task);
-      tasksByEnquiry.set(eid, list);
-    }
-
-    const now = new Date();
-    const timeZone = getBusinessTimezone();
-    const todayDateKey = getZonedDateTimeParts(now, timeZone).dateKey;
     const eligibleIds: string[] = [];
-
+    const seenIds = new Set<string>();
     for (const doc of candidateDocs) {
       const eid = (doc._id || doc.id)?.toString();
-      if (!eid || interactedEnqIds.has(eid)) continue;
-
-      const createdDateKey = doc.createdAt
-        ? extractScheduleDateKey(doc.createdAt, timeZone)
-        : null;
-      const allowPassedInitialTask =
-        hasExplicitDateWindow ||
-        Boolean(createdDateKey && createdDateKey === todayDateKey);
-
-      const tasks = tasksByEnquiry.get(eid) || [];
-      if (tasks.length > 0) {
-        const hasWorkflowTask = tasks.some(
-          (t) =>
-            !t?.isInitialTask ||
-            t?.status !== "PENDING" ||
-            (!allowPassedInitialTask &&
-              classifyFollowUpBucket(
-                t.followUpDate,
-                t.followUpTime,
-                now,
-                timeZone,
-              ) === "PENDING"),
-        );
-        if (hasWorkflowTask) continue;
-      } else if (!allowPassedInitialTask) {
-        const refDate = doc.nextFollowUpDate || doc.createdAt;
-        const refTime =
-          doc.nextFollowUpTime ||
-          (doc.createdAt
-            ? getDefaultInitialFollowUpTime(new Date(doc.createdAt), timeZone)
-            : undefined);
-        if (
-          refDate &&
-          classifyFollowUpBucket(refDate, refTime, now, timeZone) === "PENDING"
-        ) {
-          continue;
-        }
-      }
-
+      if (!eid || seenIds.has(eid) || processedIds.has(eid)) continue;
+      seenIds.add(eid);
       eligibleIds.push(eid);
     }
 
@@ -9111,6 +8970,7 @@ export class EnquiryService {
       if (hasRealDb) {
         andConditions.push(
           { isActive: { $ne: false } },
+          { isDoNotContact: { $ne: true } },
           { currentStage: { $in: WORKFLOW_STAGE_FILTER_ALIASES.FOLLOW_UP } },
           { lastFollowUpOutcome: null },
           { lastFollowUpAt: null },
@@ -9120,9 +8980,11 @@ export class EnquiryService {
           },
           { "meetingPlan.meetingDate": null },
           { "meetingPlan.isCompleted": { $ne: true } },
+          { "meetingPlan.isCancelled": { $ne: true } },
           { "meetingPlan.status": null },
           { "siteVisitPlan.siteVisitDate": null },
           { "siteVisitPlan.isCompleted": { $ne: true } },
+          { "siteVisitPlan.isCancelled": { $ne: true } },
           { "siteVisitPlan.status": null },
           { "negotiation.updatedAt": null },
           { "negotiation.quotedPrice": null },
@@ -9141,14 +9003,9 @@ export class EnquiryService {
           ? { $and: [...candidateAndConditions] }
           : {}),
       };
-      const hasExplicitDateWindow = Boolean(
-        requestedPeriod ||
-        (periodDateRange && effectiveDateField !== "nextFollowUpDate"),
-      );
       const eligibleIds = await this.resolveNewLeadEligibleIds(
         candidateFilter,
         hasRealDb,
-        hasExplicitDateWindow,
       );
       if (eligibleIds.length === 0) {
         return {
@@ -13424,19 +13281,51 @@ export class EnquiryService {
       const classifySummaryTaskBucket = (
         date: Date,
         time?: string,
-      ): "PENDING" | "TODAY" | "FUTURE" | null => {
-        if (activePeriod) {
-          return classifyFollowUpBucket(date, time, now, businessTz);
+      ): "PENDING" | "TODAY" | "FUTURE" | null =>
+        classifyFollowUpBucket(date, time, now, businessTz);
+
+      // Deduplicate across Stage 1 callbacks, Stage 2 meetings, and Stage 3 site visits
+      // per unique enquiry/entity key (priority: oldest PENDING first, then earliest FUTURE),
+      // independent of dashboard period filters (Today / Week / Month).
+      type SummaryBucketCandidate = {
+        entityKey: string;
+        bucket: "PENDING" | "FUTURE";
+        stage: "Stage 1" | "Stage 2" | "Stage 3";
+        purpose?: string;
+        sortMs: number;
+        isInitialTask?: boolean;
+      };
+      const bestSummaryCandidateByEntity = new Map<
+        string,
+        SummaryBucketCandidate
+      >();
+      const considerSummaryCandidate = (cand: SummaryBucketCandidate) => {
+        const existing = bestSummaryCandidateByEntity.get(cand.entityKey);
+        if (!existing) {
+          bestSummaryCandidateByEntity.set(cand.entityKey, cand);
+          return;
         }
-        return date <= endOfDay ? "PENDING" : "FUTURE";
+        if (existing.bucket !== cand.bucket) {
+          if (cand.bucket === "PENDING") {
+            bestSummaryCandidateByEntity.set(cand.entityKey, cand);
+          }
+          return;
+        }
+        if (cand.sortMs < existing.sortMs) {
+          bestSummaryCandidateByEntity.set(cand.entityKey, cand);
+        } else if (
+          cand.sortMs === existing.sortMs &&
+          Boolean(existing.isInitialTask) &&
+          !Boolean(cand.isInitialTask)
+        ) {
+          bestSummaryCandidateByEntity.set(cand.entityKey, cand);
+        }
       };
 
       for (const cb of activeCallbackItems) {
         const bucket = classifySummaryTaskBucket(cb.date, cb.time);
         if (!bucket || bucket === "TODAY") continue;
-        if (activePeriod && !isSchedDateInSelectedPeriod(cb.date)) continue;
         if (
-          activePeriod &&
           bucket === "FUTURE" &&
           cb.isInitialTask &&
           !cb.enq?.lastFollowUpOutcome &&
@@ -13445,52 +13334,74 @@ export class EnquiryService {
         ) {
           continue;
         }
+        considerSummaryCandidate({
+          entityKey: cb.entityKey,
+          bucket,
+          stage: "Stage 1",
+          purpose: cb.purpose,
+          sortMs: computeScheduleSortTimestamp(cb.date, cb.time, businessTz),
+          isInitialTask: cb.isInitialTask,
+        });
+      }
 
-        if (bucket === "PENDING") {
-          if (!countedPendingCallbacks.has(cb.entityKey)) {
-            countedPendingCallbacks.add(cb.entityKey);
-            if (cb.purpose === "EMAIL") {
+      for (const [entityKey, item] of activeTaskMeetings.entries()) {
+        const bucket = classifySummaryTaskBucket(item.date, item.time);
+        if (!bucket || bucket === "TODAY") continue;
+        considerSummaryCandidate({
+          entityKey,
+          bucket,
+          stage: "Stage 2",
+          sortMs: computeScheduleSortTimestamp(
+            item.date,
+            item.time,
+            businessTz,
+          ),
+        });
+      }
+
+      for (const [entityKey, item] of activeTaskSiteVisits.entries()) {
+        const bucket = classifySummaryTaskBucket(item.date, item.time);
+        if (!bucket || bucket === "TODAY") continue;
+        considerSummaryCandidate({
+          entityKey,
+          bucket,
+          stage: "Stage 3",
+          sortMs: computeScheduleSortTimestamp(
+            item.date,
+            item.time,
+            businessTz,
+          ),
+        });
+      }
+
+      for (const cand of bestSummaryCandidateByEntity.values()) {
+        if (cand.bucket === "PENDING") {
+          if (cand.stage === "Stage 1") {
+            countedPendingCallbacks.add(cand.entityKey);
+            if (cand.purpose === "EMAIL") {
               (pendingMatrix["Stage 1"].detailShared as number)++;
             } else {
               (pendingMatrix["Stage 1"].contacted as number)++;
             }
-            pendingFollowUpsCount++;
+          } else if (cand.stage === "Stage 2") {
+            (pendingMatrix["Stage 2"].meeting as number)++;
+          } else {
+            (pendingMatrix["Stage 3"].siteVisit as number)++;
           }
+          pendingFollowUpsCount++;
         } else {
-          if (!countedFutureCallbacks.has(cb.entityKey)) {
-            countedFutureCallbacks.add(cb.entityKey);
-            if (cb.purpose === "EMAIL") {
+          if (cand.stage === "Stage 1") {
+            countedFutureCallbacks.add(cand.entityKey);
+            if (cand.purpose === "EMAIL") {
               (futureMatrix["Stage 1"].detailShared as number)++;
             } else {
               (futureMatrix["Stage 1"].contacted as number)++;
             }
-            futureFollowUpsCount++;
+          } else if (cand.stage === "Stage 2") {
+            (futureMatrix["Stage 2"].meeting as number)++;
+          } else {
+            (futureMatrix["Stage 3"].siteVisit as number)++;
           }
-        }
-      }
-
-      for (const item of activeTaskMeetings.values()) {
-        const bucket = classifySummaryTaskBucket(item.date, item.time);
-        if (!bucket || bucket === "TODAY") continue;
-        if (activePeriod && !isSchedDateInSelectedPeriod(item.date)) continue;
-        if (bucket === "PENDING") {
-          (pendingMatrix["Stage 2"].meeting as number)++;
-          pendingFollowUpsCount++;
-        } else {
-          (futureMatrix["Stage 2"].meeting as number)++;
-          futureFollowUpsCount++;
-        }
-      }
-
-      for (const item of activeTaskSiteVisits.values()) {
-        const bucket = classifySummaryTaskBucket(item.date, item.time);
-        if (!bucket || bucket === "TODAY") continue;
-        if (activePeriod && !isSchedDateInSelectedPeriod(item.date)) continue;
-        if (bucket === "PENDING") {
-          (pendingMatrix["Stage 3"].siteVisit as number)++;
-          pendingFollowUpsCount++;
-        } else {
-          (futureMatrix["Stage 3"].siteVisit as number)++;
           futureFollowUpsCount++;
         }
       }
@@ -13933,24 +13844,10 @@ export class EnquiryService {
         const enq = eid ? enquiryMap.get(eid) : null;
         if (!eid || !enq) continue;
 
+        // Confirmed Deal Done leads must never enter Pending/Future follow-up buckets;
+        // Today's confirmed-deal activity is handled separately via todayLatestOutcomeWorkByEnq.
         if (isDealDoneEnquiry(enq)) {
-          if (task.isInitialTask) continue;
-          const taskOutcomeUpper = String(task?.outcome || "")
-            .trim()
-            .toUpperCase();
-          if (taskOutcomeUpper !== "DEAL_DONE" && enq.dealDone?.confirmedAt) {
-            const confirmedMs = new Date(enq.dealDone.confirmedAt).getTime();
-            const taskTsRaw = task.updatedAt || task.createdAt;
-            const taskMs = taskTsRaw ? new Date(taskTsRaw).getTime() : 0;
-            if (
-              !isNaN(confirmedMs) &&
-              confirmedMs > 0 &&
-              taskMs > 0 &&
-              taskMs < confirmedMs
-            ) {
-              continue;
-            }
-          }
+          continue;
         }
 
         const purpose =
@@ -14590,21 +14487,18 @@ export class EnquiryService {
 
       for (const candidates of candidatesByEnquiry.values()) {
         if (candidates.length === 0) continue;
-        const periodCandidates = activePeriod
-          ? candidates.filter((cand) => {
-              const candBucket = classifyFollowUpBucket(
-                cand.followUpDate,
-                cand.followUpTime,
-                now,
-                timeZone,
-              );
-              if (!candBucket) return false;
-              if (candBucket === "PENDING" || candBucket === "FUTURE") {
-                return isDateKeyInPeriod(cand.dateKey);
-              }
-              return true;
-            })
-          : candidates;
+        // Pending (all unresolved overdue) and Future (all upcoming tomorrow+) MUST NOT be
+        // restricted by the dashboard Today / Week / Month period selector.
+        const periodCandidates = candidates.filter((cand) =>
+          Boolean(
+            classifyFollowUpBucket(
+              cand.followUpDate,
+              cand.followUpTime,
+              now,
+              timeZone,
+            ),
+          ),
+        );
         if (periodCandidates.length === 0) continue;
         periodCandidates.sort((a, b) => {
           if (a.sortMs !== b.sortMs) return a.sortMs - b.sortMs;
@@ -14622,13 +14516,6 @@ export class EnquiryService {
           timeZone,
         );
         if (!bucket) continue;
-        if (
-          activePeriod &&
-          (bucket === "PENDING" || bucket === "FUTURE") &&
-          !isDateKeyInPeriod(chosen.dateKey)
-        ) {
-          continue;
-        }
 
         const canonicalStage: WorkflowStage =
           resolveWorkflowStageFilter(chosen.enq.currentStage)?.canonical ||
@@ -14649,13 +14536,10 @@ export class EnquiryService {
             siteVisitCompleted:
               isPlanCompleted(chosen.enq?.siteVisitPlan) &&
               !isPlanCancelled(chosen.enq?.siteVisitPlan),
+            isInitialTask: chosen.isInitialTask,
           });
 
         if (isManagerActivityMode) {
-          if (bucket === "TODAY") {
-            // Today's Leads strictly reflects actual customer interactions & deal closures updated today
-            continue;
-          }
           if (bucket === "FUTURE") {
             const hasCustomerInteraction =
               !chosen.isInitialTask ||
@@ -14674,6 +14558,9 @@ export class EnquiryService {
             if (bucket === "PENDING") {
               outcomeStageCounts.pending[nineField]++;
               outcomeStageCounts.totals.pending++;
+            } else if (bucket === "TODAY") {
+              outcomeStageCounts.today[nineField]++;
+              outcomeStageCounts.totals.today++;
             } else {
               outcomeStageCounts.future[nineField]++;
               outcomeStageCounts.totals.future++;
@@ -14799,103 +14686,10 @@ export class EnquiryService {
         });
       }
 
-      if (isManagerActivityMode) {
-        for (const [eid, work] of todayLatestWorkByEnq.entries()) {
-          const enq = enquiryMap.get(eid);
-          if (!enq) continue;
-          const canonicalStage: WorkflowStage =
-            resolveWorkflowStageFilter(enq.currentStage)?.canonical ||
-            "FOLLOW_UP";
-          incrementBucketStageCount("TODAY", work.stageCategory, work.stageKey);
-
-          if (!options?.countsOnly && !useCategoriesMode) {
-            const linkedTask = firstCandidateByEnquiry.get(eid);
-            const actPurpose = (String(work.act?.purpose || "").toUpperCase() ||
-              (work.stageKey === "MEETING_SCHEDULED" ||
-              work.stageKey === "MEETING_DONE"
-                ? "MEETING"
-                : work.stageKey === "SITE_VISIT_PLANNED" ||
-                    work.stageKey === "SITE_VISIT_COMPLETED"
-                  ? "SITE_VISIT"
-                  : "CALL")) as CandidateSchedule["purpose"];
-
-            selectedByEnquiry.push({
-              enquiryId: eid,
-              taskId: linkedTask?.taskId,
-              enq,
-              purpose: actPurpose,
-              followUpDate: work.createdAt,
-              dateKey: getZonedDateTimeParts(work.createdAt, timeZone).dateKey,
-              followUpTime: formatZonedTime12Hour(work.createdAt, timeZone),
-              taskStatus: linkedTask?.taskStatus || "COMPLETED",
-              taskNotes:
-                typeof work.act?.note === "string"
-                  ? work.act.note.trim()
-                  : undefined,
-              sortMs: -work.createdAt.getTime(),
-              bucket: "TODAY",
-              canonicalStage,
-              stageCategory: work.stageCategory,
-              stageKey: work.stageKey,
-              outcomeStageKey: work.stageKey as FollowUpTenCategoryKey,
-              effectiveOutcome: work.outcome,
-              isTodayActivityEntry: true,
-            });
-          }
-        }
-
-        for (const [eid, work] of todayLatestOutcomeWorkByEnq.entries()) {
-          const enq = enquiryMap.get(eid);
-          if (!enq) continue;
-          const canonicalStage: WorkflowStage =
-            resolveWorkflowStageFilter(enq.currentStage)?.canonical ||
-            "FOLLOW_UP";
-          const tenField =
-            tenCategoryFieldByKey.get(work.outcomeStageKey) || "connected";
-          outcomeStageCounts.today[tenField]++;
-          outcomeStageCounts.totals.today++;
-
-          if (!options?.countsOnly && useCategoriesMode) {
-            const linkedTask = firstCandidateByEnquiry.get(eid);
-            const actPurpose = (String(work.act?.purpose || "").toUpperCase() ||
-              (work.outcomeStageKey === "MEETING_SCHEDULED" ||
-              work.outcomeStageKey === "MEETING_DONE"
-                ? "MEETING"
-                : work.outcomeStageKey === "SITE_VISIT_PLANNED" ||
-                    work.outcomeStageKey === "SITE_VISIT_COMPLETED"
-                  ? "SITE_VISIT"
-                  : "CALL")) as CandidateSchedule["purpose"];
-
-            selectedByEnquiry.push({
-              enquiryId: eid,
-              taskId: linkedTask?.taskId,
-              enq,
-              purpose: actPurpose,
-              followUpDate: work.createdAt,
-              dateKey: getZonedDateTimeParts(work.createdAt, timeZone).dateKey,
-              followUpTime: formatZonedTime12Hour(work.createdAt, timeZone),
-              taskStatus: linkedTask?.taskStatus || "COMPLETED",
-              taskNotes:
-                typeof work.act?.note === "string"
-                  ? work.act.note.trim()
-                  : undefined,
-              sortMs: -work.createdAt.getTime(),
-              bucket: "TODAY",
-              canonicalStage,
-              stageCategory: work.stageCategory,
-              stageKey: (mapOutcomeToSevenStageKey(work.outcomeStageKey) ||
-                "CONNECTED") as FollowUpSevenStageKey,
-              outcomeStageKey: work.outcomeStageKey,
-              effectiveOutcome: work.outcome,
-              isTodayActivityEntry: true,
-            });
-          }
-        }
-
-        // Ensure schedule.counts.today reflects all 10 approved Today outcomes
-        // (including NO_ANSWER, CALL_BACK_REQUESTED, and NEGOTIATION) rather than omitting non-7-stage interactions.
-        bucketCounts.today = outcomeStageCounts.totals.today;
-      }
+      // Today's Follow-ups strictly represents remaining outstanding follow-ups scheduled for today (IST)
+      // (already tallied into bucketCounts.today, stageCounts.today, sevenStageCounts.today,
+      // outcomeStageCounts.today, and selectedByEnquiry above). Completed activities remain in
+      // Daily Work Reports and historical performance endpoints.
 
       const periodRangeStart = activePeriod
         ? periodBounds.rangeStart
@@ -15382,11 +15176,23 @@ export class EnquiryService {
         Array.from(enquiryMap.values()),
       );
 
+      const nextTransitionAt = computeNextTransitionAtIso(
+        selectedByEnquiry
+          .filter((entry) => entry.bucket === "TODAY")
+          .map((entry) => ({
+            followUpDate: entry.dateKey || undefined,
+            followUpTime: entry.followUpTime || undefined,
+          })),
+        now,
+        timeZone,
+      );
+
       return {
         success: true,
         data: {
           businessTimezone: timeZone,
           evaluatedAt: now.toISOString(),
+          nextTransitionAt,
           counts: bucketCounts,
           stageCounts,
           sevenStageCounts,
@@ -15537,10 +15343,13 @@ export class EnquiryService {
         currentStage: isNativeEnquiryFind
           ? { $nin: ["DEAL_DONE", "04. Deal Done"] }
           : { $ne: "DEAL_DONE" },
+        ...(isNativeEnquiryFind
+          ? { $nor: [UNCONFIRMED_AUTOMATION_ENQUIRY_MATCH] }
+          : {}),
       });
       if (typeof enqQuery?.select === "function") {
         enqQuery = enqQuery.select(
-          "name mobile normalizedMobile projectName preferredContactMethod budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage meetingPlan siteVisitPlan dealDone rejection negotiation isDoNotContact lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage journeyMilestones requirement description updatedAt createdAt",
+          "name mobile normalizedMobile projectName preferredContactMethod budgetMin budgetMax status isActive assignedTo assignedToName managerId createdById currentStage meetingPlan siteVisitPlan dealDone rejection negotiation isDoNotContact lastFollowUpOutcome lastFollowUpAt journeyProgress journeyProgressStage journeyMilestones requirement description updatedAt createdAt leadOrigin automationMetadata source unassignedReason",
         );
       }
       if (typeof enqQuery?.lean === "function") {
@@ -15549,7 +15358,10 @@ export class EnquiryService {
       const rawEnquiries: any[] = (await enqQuery) || [];
 
       const activeEnquiries = rawEnquiries.filter(
-        (e) => !isTerminalEnquiryDoc(e) && isEnqInScope(e),
+        (e) =>
+          !isTerminalEnquiryDoc(e) &&
+          !isUnconfirmedAutomationEnquiryDoc(e) &&
+          isEnqInScope(e),
       );
       const enquiryMap = new Map<string, any>();
       const activeEnquiryIds: Types.ObjectId[] = [];
@@ -20673,7 +20485,6 @@ export class EnquiryService {
               businessTz,
             );
             if (!bucket || bucket === "TODAY") continue;
-            if (!isSchedDateInSelectedPeriod(effDate)) continue;
             if (
               bucket === "FUTURE" &&
               milestoneBucket === "CALLBACK" &&
@@ -20740,10 +20551,7 @@ export class EnquiryService {
                   now,
                   businessTz,
                 );
-                if (
-                  (b === "PENDING" || b === "FUTURE") &&
-                  isSchedDateInSelectedPeriod(p.meetingDate)
-                ) {
+                if (b === "PENDING" || b === "FUTURE") {
                   if (b === "FUTURE") untrackedFuture++;
                   else untrackedPending++;
                 }
@@ -20755,10 +20563,7 @@ export class EnquiryService {
                   now,
                   businessTz,
                 );
-                if (
-                  (b === "PENDING" || b === "FUTURE") &&
-                  isSchedDateInSelectedPeriod(p.siteVisitDate)
-                ) {
+                if (b === "PENDING" || b === "FUTURE") {
                   if (b === "FUTURE") untrackedFuture++;
                   else untrackedPending++;
                 }

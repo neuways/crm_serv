@@ -500,8 +500,8 @@ async function runTests() {
       isInitialTask: false,
       createdAt: oldDate
     });
-    const reassignOldRes = await service.assignEnquiry(reassignedOldId.toString(), agentA2Id.toString(), managerAlpha);
-    check(reassignOldRes.success === true, 'Setup: Previously processed old lead reassigned to Agent A2');
+    const reassignOldRes = await service.assignEnquiry(reassignedOldId.toString(), agentA2Id.toString(), adminActor);
+    check(reassignOldRes.success === true, 'Setup: Previously processed old lead reassigned by Admin to Agent A2');
 
     // 7. Meeting Plan / Deal Done / Deal Lost / Booked Outer Side / Cross-team lead -> MUST BE EXCLUDED
     const meetingLeadId = new Types.ObjectId();
@@ -610,7 +610,7 @@ async function runTests() {
     check(returnedIds.includes(newCreatedId), 'Test 1: Newly created enquiry appears in Manager New Leads');
     check(returnedIds.includes(newImportedId.toString()), 'Test 1b: Newly imported untouched enquiry appears in Manager New Leads');
     check(returnedIds.includes(freshUnassignedId.toString()), 'Test 1c: Newly assigned untouched enquiry appears in Manager New Leads');
-    check(!returnedIds.includes(oldPendingLeadId.toString()), 'Test 2: Old existing lead (already in Pending) is excluded');
+    check(returnedIds.includes(oldPendingLeadId.toString()), 'Test 2: Untouched lead with overdue system initial task remains in New Leads');
     check(!returnedIds.includes(interactionNoOutcomeId.toString()), 'Test 3: Lead with previous interaction (even missing outcome) is excluded');
     check(!returnedIds.includes(reassignedOldId.toString()), 'Test 4: Newly reassigned old processed lead does NOT become a New Lead');
     check(
@@ -622,8 +622,8 @@ async function runTests() {
     );
     check(!returnedIds.includes(crossTeamNewId.toString()), 'Permissions: Other team brand new lead is excluded from Manager Alpha New Leads');
     check(
-      newLeadsRes.pagination.total === 3 && returnedIds.length === 3,
-      `Test 6: New Lead count matches returned records (expected 3, got total=${newLeadsRes.pagination.total}, rows=${returnedIds.length})`
+      newLeadsRes.pagination.total === 4 && returnedIds.length === 4,
+      `Test 6: New Lead count matches returned records (expected 4, got total=${newLeadsRes.pagination.total}, rows=${returnedIds.length})`
     );
 
     // Stage filter DEAL_DONE with newLeadsOnly=true must still return 0
@@ -663,8 +663,8 @@ async function runTests() {
     );
     check(
       ctrlRes.statusCode === 200 &&
-        ctrlRes.body?.data?.pagination?.total === 3 &&
-        ctrlRes.body?.data?.enquiries?.length === 1,
+        ctrlRes.body?.data?.pagination?.total === 4 &&
+        ctrlRes.body?.data?.enquiries?.length === 2,
       'Test 6b: Controller parses newLeadsOnly=true & preserves server pagination across pages'
     );
 
@@ -713,7 +713,7 @@ async function runTests() {
     );
     const afterIds = afterInteractionNewLeads.enquiries.map((e) => e._id.toString());
     check(!afterIds.includes(newCreatedId), 'Test 5b: Lead is automatically removed from New Leads after first interaction');
-    check(afterInteractionNewLeads.pagination.total === 2, 'Test 6c: New Lead count decrements accurately to 2');
+    check(afterInteractionNewLeads.pagination.total === 3, 'Test 6c: New Lead count decrements accurately to 3');
 
     const scheduleAfter = await service.getFollowUpSchedule(managerAlpha, {
       classificationMode: 'manager_activity',

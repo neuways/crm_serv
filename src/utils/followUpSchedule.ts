@@ -231,7 +231,18 @@ export function getDefaultInitialFollowUpTime(
 }
 
 /**
- * Dynamically classifies an active (non-completed) follow-up against current business time.
+ * Dynamically classifies an active (non-completed) follow-up against the current
+ * business date AND time (Asia/Kolkata by default).
+ *
+ * Date + time rule:
+ * - Scheduled IST date before current IST date -> PENDING
+ * - Scheduled IST date after current IST date -> FUTURE
+ * - Scheduled IST date equals current IST date:
+ *   - If rawTime parses to an exact clock time (minute precision):
+ *     - parsedTime.minuteOfDay < nowParts.minuteOfDay -> PENDING (after scheduled minute expires)
+ *     - parsedTime.minuteOfDay >= nowParts.minuteOfDay -> TODAY (remains TODAY throughout its scheduled minute)
+ *   - Otherwise (missing, blank, "Anytime", or non-exact window):
+ *     - Remains TODAY until end of the IST calendar day.
  */
 export function classifyFollowUpBucket(
   rawDate: Date | string | undefined | null,
@@ -255,6 +266,48 @@ export function classifyFollowUpBucket(
     return "PENDING";
   }
   return "TODAY";
+}
+
+/**
+ * Computes the UTC ISO instant of the earliest upcoming follow-up transition
+ * (either the end of the earliest remaining TODAY scheduled minute + 1s buffer,
+ * or the next midnight in `timeZone` + 1s buffer, whichever occurs first).
+ *
+ * Used by frontend dashboards to schedule a single precision refresh timer
+ * with zero aggressive polling.
+ */
+export function computeNextTransitionAtIso(
+  todaySchedules: ReadonlyArray<{
+    followUpDate?: Date | string | null;
+    followUpTime?: string | null;
+  }>,
+  now: Date = new Date(),
+  timeZone: string = getBusinessTimezone(),
+): string {
+  const nowParts = getZonedDateTimeParts(now, timeZone);
+  const nextDateKey = shiftCalendarDateKey(nowParts.dateKey, 1);
+  const nextMidnightUtc = zonedDateTimeToUtcDate(nextDateKey, "00:00", timeZone);
+  let earliestMs = nextMidnightUtc
+    ? nextMidnightUtc.getTime() + 1000
+    : now.getTime() + 60 * 60 * 1000;
+
+  for (const item of todaySchedules) {
+    const parsedTime = parseTimeToMinutes(item.followUpTime);
+    if (!parsedTime) continue;
+    const schedUtc = zonedDateTimeToUtcDate(
+      item.followUpDate,
+      item.followUpTime,
+      timeZone,
+    );
+    if (!schedUtc) continue;
+    // Scheduled minute stays TODAY through :59s and becomes PENDING at next minute :00s (+1s buffer).
+    const expireMs = schedUtc.getTime() + 61_000;
+    if (expireMs > now.getTime() && expireMs < earliestMs) {
+      earliestMs = expireMs;
+    }
+  }
+
+  return new Date(earliestMs).toISOString();
 }
 
 export type DashboardDatePeriod = "today" | "week" | "month";
@@ -1823,6 +1876,7 @@ export function resolveScheduleOutcomeCategory(params: {
   canonicalLeadStage?: string | null;
   meetingCompleted?: boolean;
   siteVisitCompleted?: boolean;
+  isInitialTask?: boolean;
 }): FollowUpOutcomeCategoryDef & { stageKey: FollowUpNineCategoryKey } {
   const purpose = (params.taskPurpose || "").trim().toUpperCase();
   const stageUpper = (params.canonicalLeadStage || "").trim().toUpperCase();
@@ -1830,7 +1884,12 @@ export function resolveScheduleOutcomeCategory(params: {
     params.latestInteractionOutcome,
   );
   const lastKey = mapOutcomeToNineCategoryKey(params.lastFollowUpOutcome);
-  const taskKey = mapOutcomeToNineCategoryKey(params.taskOutcome);
+  const rawTaskKey = mapOutcomeToNineCategoryKey(params.taskOutcome);
+  // Ignore schema-default CONNECTED outcome on untouched initial tasks
+  const taskKey =
+    params.isInitialTask && rawTaskKey === "CONNECTED" && !latestKey && !lastKey
+      ? null
+      : rawTaskKey;
 
   let resolvedKey: FollowUpNineCategoryKey | null = null;
 
