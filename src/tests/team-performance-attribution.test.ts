@@ -6,7 +6,7 @@
  *  2. MANAGER sees own hierarchy (direct Sales + TLs + TL nested Sales) and NEVER another Manager's team
  *  3. TEAM_LEADER sees only directly reporting Sales Agents (blocked from sibling TL)
  *  4. SALES can access only own performance & gets HTTP 403 on team list or another agent's ID
- *  5. 4 self-created leads + 1 Admin-assigned lead => 4 created, 5 currently assigned
+ *  5. 4 Rahul-created leads owned by Rahul + 1 transferred-out Rahul-created lead => 5 created, 8 currently assigned
  *  6. Reassignment updates current owner (`assignedTo`) without altering `createdById`
  *  7. Assignment breakdown sums ALWAYS equal `totalCurrentlyAssignedLeads` with individual assigner names
  *  8. 5 follow-ups on 1 lead => 1 unique lead followed up & 5 total follow-up activities
@@ -183,6 +183,7 @@ interface TeamPerformanceApiData {
     attributionMetrics?: {
       totalLeadsCreatedByEmployee?: number;
       totalCurrentlyAssignedLeads?: number;
+      leadsCreatedAndAssignedToSelf?: number;
       leadsTransferredToOtherEmployees?: number;
       leadsAssignedByAdmin?: number;
       leadsAssignedByTeamLeader?: number;
@@ -528,15 +529,16 @@ async function runTests(): Promise<void> {
 
     // 5 & 6 & 7: Created vs Assigned + Breakdown sum === Total Currently Assigned
     assert(
-      attr?.totalLeadsCreatedByEmployee === 4 &&
+      attr?.totalLeadsCreatedByEmployee === 5 &&
         attr?.totalCurrentlyAssignedLeads === 8 &&
+        attr?.leadsCreatedAndAssignedToSelf === 4 &&
         attr?.leadsTransferredToOtherEmployees === 1 &&
         attr?.leadsAssignedByAdmin === 2 &&
         attr?.leadsAssignedByTeamLeader === 1 &&
         attr?.leadsAssignedAutomatically === 1 &&
         attr?.unknownLegacyAssignmentSources === 1 &&
         breakdownSum === attr?.totalCurrentlyAssignedLeads,
-      '5/6/7/13. Created (4 incl. transferred), Assigned (8), Breakdown sums to 8, Unknown/Legacy separated without using createdById',
+      '5/6/7/13. Created (5 = 4 owned + 1 transferred out), Assigned (8), Created & Self-Owned (4), Breakdown sums to 8, Unknown/Legacy separated without using createdById',
       JSON.stringify({ attr, breakdownSum })
     );
 

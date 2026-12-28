@@ -23,7 +23,11 @@ import { EnquiryService } from '../services/enquiry.service.js';
 import { EnquiryController } from '../controllers/enquiry.controller.js';
 import { notificationService } from '../services/notification.service.js';
 import { AuthUser } from '../types/auth.types.js';
-import { getDefaultInitialFollowUpTime } from '../utils/followUpSchedule.js';
+import {
+  getDefaultInitialFollowUpTime,
+  shiftCalendarDateKey
+} from '../utils/followUpSchedule.js';
+import { getIstDateKey } from '../utils/istDate.js';
 
 let passed = 0;
 let total = 0;
@@ -103,6 +107,30 @@ async function runTests() {
 
   const prevReadyState = mongoose.connection.readyState;
   const origEnvTz = process.env.CRM_TIMEZONE;
+  const RealDate = globalThis.Date;
+  // Deterministic fixed IST reference clock: 2026-12-28 03:30 PM IST (10:00:00 UTC)
+  const FIXED_NOW_ISO = '2026-12-28T10:00:00.000Z';
+  const FIXED_NOW_MS = RealDate.parse(FIXED_NOW_ISO);
+  const FixedDate = function (this: any, ...args: any[]) {
+    if (!new.target) return new RealDate(FIXED_NOW_MS).toString();
+    if (args.length === 0) return new RealDate(FIXED_NOW_MS);
+    if (args.length === 1) return new RealDate(args[0]);
+    return new RealDate(
+      args[0],
+      args[1],
+      args[2] ?? 1,
+      args[3] ?? 0,
+      args[4] ?? 0,
+      args[5] ?? 0,
+      args[6] ?? 0
+    );
+  } as unknown as DateConstructor;
+  Object.defineProperty(FixedDate, 'prototype', { value: RealDate.prototype });
+  Object.setPrototypeOf(FixedDate, RealDate);
+  FixedDate.now = () => FIXED_NOW_MS;
+  FixedDate.parse = RealDate.parse;
+  FixedDate.UTC = RealDate.UTC;
+  globalThis.Date = FixedDate;
 
   const origEnquiryFind = (Enquiry as any).find;
   const origEnquiryFindOne = (Enquiry as any).findOne;
@@ -678,21 +706,27 @@ async function runTests() {
       `Full pipeline without newLeadsOnly remains unaffected (expected 7 active team leads, got ${fullPipelineRes.pagination.total})`
     );
 
-    // Test 5 & 7: First actual interaction removes lead from New Leads and moves into Today's / Future while leaving Pending unaffected
+    // Test 5 & 7: First actual interaction removes lead from New Leads, excludes from Today's
+    // outstanding scheduled workload & Pending, includes exactly once in Future (tomorrow IST),
+    // preserves unrelated Pending backlog, and preserves today's historical activity.
+    const referenceNow = new Date(FIXED_NOW_MS);
+    const todayIstKey = getIstDateKey(referenceNow);
+    const tomorrowIstKey = shiftCalendarDateKey(todayIstKey, 1);
+
     const scheduleBefore = await service.getFollowUpSchedule(managerAlpha, {
       classificationMode: 'manager_activity',
-      referenceNow: new Date()
+      referenceNow
     });
     const pendingBefore = scheduleBefore.data!.counts.pending;
+    const pendingIdsBefore = scheduleBefore.data!.pending.map((item) => item.enquiryId).sort();
 
-    const tomorrowStr = new Date(now.getTime() + 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
     const firstCallRes = await service.logQuickActivity(
       newCreatedId,
       {
         purpose: 'CALL',
         outcome: 'CONNECTED',
         notes: 'Spoke to customer for the first time',
-        nextFollowUpDate: tomorrowStr,
+        nextFollowUpDate: tomorrowIstKey,
         nextFollowUpTime: '11:00 AM'
       },
       agentA1
@@ -717,19 +751,32 @@ async function runTests() {
 
     const scheduleAfter = await service.getFollowUpSchedule(managerAlpha, {
       classificationMode: 'manager_activity',
-      referenceNow: new Date()
+      referenceNow
     });
+    const pendingIdsAfter = scheduleAfter.data!.pending.map((item) => item.enquiryId).sort();
+    const futureMatches = scheduleAfter.data!.future.filter((item) => item.enquiryId === newCreatedId);
+    const preservedTodaysActivity = activityStore.some(
+      (a) =>
+        a.enquiryId?.toString?.() === newCreatedId &&
+        a.type === 'CALL_ATTEMPT' &&
+        a.outcome === 'CONNECTED' &&
+        getIstDateKey(new Date(a.createdAt)) === todayIstKey
+    );
     check(
       scheduleAfter.data!.counts.pending === pendingBefore &&
-        scheduleAfter.data!.today.some((item) => item.enquiryId === newCreatedId) &&
-        scheduleAfter.data!.future.some((item) => item.enquiryId === newCreatedId),
-      'Test 7: Interacted lead moves into Today and Future follow-ups while Pending backlog remains accurate'
+        JSON.stringify(pendingIdsAfter) === JSON.stringify(pendingIdsBefore) &&
+        !scheduleAfter.data!.pending.some((item) => item.enquiryId === newCreatedId) &&
+        !scheduleAfter.data!.today.some((item) => item.enquiryId === newCreatedId) &&
+        futureMatches.length === 1 &&
+        preservedTodaysActivity,
+      'Test 7: Interacted lead moves exclusively to Future (once), excluded from Today & Pending, unrelated Pending backlog & today historical activity preserved'
     );
 
     console.log('\n========================================================================');
     console.log(`Manager New Leads Test Results: ${passed} Passed, 0 Failed (Total: ${total})`);
     console.log('========================================================================');
   } finally {
+    globalThis.Date = RealDate;
     (mongoose.connection as any).readyState = prevReadyState;
     if (origEnvTz === undefined) delete process.env.CRM_TIMEZONE;
     else process.env.CRM_TIMEZONE = origEnvTz;

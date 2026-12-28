@@ -26637,6 +26637,12 @@ export class EnquiryService {
       const hasDedicatedMilestoneSchedule =
         hasMeetingScheduleInput || hasSiteVisitScheduleInput;
 
+      // Validate the Enquiry document before mutating FollowUpTask or notification jobs
+      // so Mongoose validation errors cannot leave partial writes or create retry duplicates.
+      if (typeof (enquiry as any).validate === "function") {
+        await enquiry.validate();
+      }
+
       let completedTask: any = null;
       let futureScheduledTask: any = null;
       {

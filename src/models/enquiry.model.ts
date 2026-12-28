@@ -594,7 +594,15 @@ const enquirySchema = new Schema<IEnquiry>(
     },
     assignedByRole: {
       type: String,
-      enum: ["ADMIN", "MANAGER", "TEAM_LEADER", "SALES", "SYSTEM", "UNKNOWN"],
+      enum: [
+        "ADMIN",
+        "MANAGER",
+        "TEAM_LEADER",
+        "SALES",
+        "MARKETING_MANAGER",
+        "SYSTEM",
+        "UNKNOWN",
+      ],
     },
     assignmentSource: {
       type: String,
