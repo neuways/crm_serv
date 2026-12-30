@@ -34,6 +34,12 @@ import {
   IST_TIMEZONE,
 } from "../utils/istDate.js";
 import {
+  buildStageTaskStateMap,
+  isTerminalOrRejectedLead,
+  LeadStageTaskState,
+  resolveCurrentOperationalStage,
+} from "../utils/currentStageResolver.js";
+import {
   classifyFollowUpBucket,
   computeNextTransitionAtIso,
   getDefaultInitialFollowUpTime,
@@ -377,6 +383,39 @@ export interface MmDashboardLeadRow {
   followUpDateTime: string | null;
 }
 
+export const MM_CURRENT_STAGE_COLUMNS = [
+  { key: "CURRENT_MEETING_SCHEDULED", field: "meetingScheduled", stageCode: "MEETING_PLAN", label: "Meeting Scheduled" },
+  { key: "CURRENT_SITE_VISIT_PLANNED", field: "siteVisitPlanned", stageCode: "SITE_VISIT_PLAN", label: "Site Visit Planned" },
+  { key: "CURRENT_MEETING_DONE", field: "meetingDone", stageCode: "MEETING_DONE", label: "Meeting Done" },
+  { key: "CURRENT_SITE_VISIT_COMPLETED", field: "siteVisitCompleted", stageCode: "SITE_VISIT_COMPLETED", label: "Site Visit Done" },
+  { key: "CURRENT_NEGOTIATION", field: "negotiation", stageCode: "NEGOTIATION", label: "Negotiation" },
+  { key: "CURRENT_CONNECTED", field: "connected", stageCode: "CONNECTED", label: "Connected & Discussed" },
+  { key: "CURRENT_DETAILS_SHARED", field: "detailsShared", stageCode: "DETAILS_SHARED", label: "Details Shared" },
+  { key: "CURRENT_CALL_BACK_REQUESTED", field: "callBackRequested", stageCode: "CALL_BACK_REQUESTED", label: "Call Back Requested" },
+  { key: "CURRENT_NO_ANSWER", field: "noAnswer", stageCode: "NO_ANSWER", label: "No Answer" },
+  { key: "CURRENT_SWITCHED_OFF", field: "switchedOff", stageCode: "SWITCHED_OFF", label: "Switched Off" },
+  { key: "CURRENT_DEAL_DONE", field: "dealDone", stageCode: "DEAL_DONE", label: "Deal Done" },
+  { key: "CURRENT_DEAL_LOST", field: "dealLost", stageCode: "DEAL_LOST", label: "Deal Lost" },
+  { key: "CURRENT_REJECTED", field: "rejected", stageCode: "REJECTED", label: "Rejected" },
+  { key: "CURRENT_JUNK", field: "junk", stageCode: "JUNK", label: "Junk" },
+  { key: "CURRENT_BOOKED_OUTER_SIDE", field: "bookedOuterSide", stageCode: "BOOKED_OUTER_SIDE", label: "Booked Outside" },
+  { key: "CURRENT_DNC", field: "dnc", stageCode: "DNC", label: "Do Not Contact" },
+] as const;
+
+export type MmCurrentStageMetric = (typeof MM_CURRENT_STAGE_COLUMNS)[number]["key"];
+export type MmCurrentStageField = (typeof MM_CURRENT_STAGE_COLUMNS)[number]["field"];
+export type MmCurrentStageCounts = Record<MmCurrentStageField, number>;
+
+const MM_CURRENT_STAGE_SET = new Set<string>(
+  MM_CURRENT_STAGE_COLUMNS.map((c) => c.key),
+);
+const MM_CURRENT_STAGE_BY_CODE = new Map<string, (typeof MM_CURRENT_STAGE_COLUMNS)[number]>(
+  MM_CURRENT_STAGE_COLUMNS.map((c) => [c.stageCode, c]),
+);
+const MM_CURRENT_STAGE_BY_KEY = new Map<string, (typeof MM_CURRENT_STAGE_COLUMNS)[number]>(
+  MM_CURRENT_STAGE_COLUMNS.map((c) => [c.key, c]),
+);
+
 export const MM_SUMMARY_METRICS = [
   "TOTAL_ASSIGNED",
   "NEW_LEADS",
@@ -387,7 +426,7 @@ export const MM_SUMMARY_METRICS = [
 ] as const;
 
 export type MmSummaryMetric = (typeof MM_SUMMARY_METRICS)[number];
-export type MmDrilldownMetric = MmSummaryMetric | MmOutcomeKey;
+export type MmDrilldownMetric = MmSummaryMetric | MmOutcomeKey | MmCurrentStageMetric;
 export type MmLeadPool = "MANUAL" | "BULK_UPLOADED";
 export type MmDatePreset = "today" | "yesterday" | "week" | "month" | "custom";
 
@@ -427,6 +466,7 @@ export interface MmMetricsCounts {
   todaysFollowUps: number;
   futureFollowUps: number;
   completedFollowUps: number;
+  currentStages: MmCurrentStageCounts;
   outcomes: Record<MmOutcomeKey, number>;
 }
 
@@ -452,6 +492,8 @@ export interface MmDashboardSummary {
   todaysFollowUps: number;
   futureFollowUps: number;
   completedFollowUps: number;
+  currentMeetingScheduled: number;
+  currentSiteVisitPlanned: number;
   totalDealDone: number;
   totalRejectedLeads: number;
   totalDealLost: number;
@@ -582,6 +624,25 @@ export const createEmptyOutcomeCounts = (): Record<MmOutcomeKey, number> => ({
   BOOKED_OUTER_SIDE: 0,
 });
 
+export const createEmptyCurrentStageCounts = (): MmCurrentStageCounts => ({
+  meetingScheduled: 0,
+  siteVisitPlanned: 0,
+  meetingDone: 0,
+  siteVisitCompleted: 0,
+  negotiation: 0,
+  connected: 0,
+  detailsShared: 0,
+  callBackRequested: 0,
+  noAnswer: 0,
+  switchedOff: 0,
+  dealDone: 0,
+  dealLost: 0,
+  rejected: 0,
+  junk: 0,
+  bookedOuterSide: 0,
+  dnc: 0,
+});
+
 export const createEmptyMetricsCounts = (): MmMetricsCounts => ({
   totalAssignedLeads: 0,
   newLeads: 0,
@@ -589,6 +650,7 @@ export const createEmptyMetricsCounts = (): MmMetricsCounts => ({
   todaysFollowUps: 0,
   futureFollowUps: 0,
   completedFollowUps: 0,
+  currentStages: createEmptyCurrentStageCounts(),
   outcomes: createEmptyOutcomeCounts(),
 });
 
@@ -1088,21 +1150,7 @@ function assertMarketingManager(actor?: AuthUser): asserts actor is AuthUser {
 const isTaskParentIneligible = (parentLead: any): boolean => {
   if (!parentLead) return true;
   if (isRawPoolContact(parentLead)) return true;
-  if (
-    (parentLead.status && parentLead.status !== "ACTIVE") ||
-    parentLead.isActive === false
-  )
-    return true;
-  if (parentLead.isDoNotContact === true) return true;
-  if (
-    parentLead.dealDone?.isConfirmed === true ||
-    /^(?:04\.\s*)?DEAL[ _]DONE$/i.test(
-      String(parentLead.currentStage || "").trim(),
-    )
-  )
-    return true;
-  if (parentLead.rejection?.reason) return true;
-  return false;
+  return isTerminalOrRejectedLead(parentLead);
 };
 
 function selectFollowUps(
@@ -1303,6 +1351,7 @@ export class MarketingManagerService {
     todaysTasksByEmp: Map<string, any[]>;
     futureTasksByEmp: Map<string, any[]>;
     completedActivitiesByEmp: Map<string, any[]>;
+    currentStageLeadsByEmp: Map<string, Map<MmCurrentStageMetric, any[]>>;
     outcomeActivitiesByEmp: Map<string, Map<MmOutcomeKey, any[]>>;
     countsByEmp: Map<string, MmMetricsCounts>;
   }> {
@@ -1312,6 +1361,7 @@ export class MarketingManagerService {
     const todaysTasksByEmp = new Map<string, any[]>();
     const futureTasksByEmp = new Map<string, any[]>();
     const completedActivitiesByEmp = new Map<string, any[]>();
+    const currentStageLeadsByEmp = new Map<string, Map<MmCurrentStageMetric, any[]>>();
     const outcomeActivitiesByEmp = new Map<string, Map<MmOutcomeKey, any[]>>();
     const countsByEmp = new Map<string, MmMetricsCounts>();
 
@@ -1322,6 +1372,9 @@ export class MarketingManagerService {
       todaysTasksByEmp.set(empId, []);
       futureTasksByEmp.set(empId, []);
       completedActivitiesByEmp.set(empId, []);
+      const cm = new Map<MmCurrentStageMetric, any[]>();
+      for (const col of MM_CURRENT_STAGE_COLUMNS) cm.set(col.key, []);
+      currentStageLeadsByEmp.set(empId, cm);
       const om = new Map<MmOutcomeKey, any[]>();
       for (const col of MM_OUTCOME_COLUMNS) om.set(col.key, []);
       outcomeActivitiesByEmp.set(empId, om);
@@ -1341,6 +1394,7 @@ export class MarketingManagerService {
         todaysTasksByEmp,
         futureTasksByEmp,
         completedActivitiesByEmp,
+        currentStageLeadsByEmp,
         outcomeActivitiesByEmp,
         countsByEmp,
       };
@@ -1429,6 +1483,7 @@ export class MarketingManagerService {
     }
 
     // Authoritative ALL-TIME historical check for New Leads (no date range, fail closed)
+    const untouchedNewLeadIds = new Set<string>();
     if (newLeadCandidates.length > 0) {
       let processedNewLeadIds: Set<string>;
       try {
@@ -1447,26 +1502,56 @@ export class MarketingManagerService {
       }
       for (const candidate of newLeadCandidates) {
         if (processedNewLeadIds.has(candidate.lid)) continue;
+        untouchedNewLeadIds.add(candidate.lid);
         newLeadsByEmp.get(candidate.ownerId)!.push(candidate.lead);
         countsByEmp.get(candidate.ownerId)!.newLeads += 1;
       }
     }
 
-    // Load active follow-up tasks strictly by currently owned eligible leads so
-    // stale task.assignedTo after reassignment NEVER diverges between matrix and drill-down.
-    const tasks =
+    // Load active follow-up tasks AND all MEETING/SITE_VISIT stage tasks strictly by
+    // currently owned eligible leads so stale task.assignedTo after reassignment NEVER
+    // diverges between matrix, live current-stage counts, and drill-down.
+    const [tasks, stageTasks] =
       eligibleActiveLeadObjIds.length > 0
-        ? await queryFollowUpHistorySafe(() =>
-            findLean(
-              FollowUpTask,
-              {
-                enquiryId: { $in: eligibleActiveLeadObjIds },
-                status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
-              },
-              "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+        ? await Promise.all([
+            queryFollowUpHistorySafe(() =>
+              findLean(
+                FollowUpTask,
+                {
+                  enquiryId: { $in: eligibleActiveLeadObjIds },
+                  status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+                },
+                "_id enquiryId assignedTo status followUpDate followUpTime purpose",
+              ),
             ),
-          )
-        : [];
+            queryFollowUpHistorySafe(() =>
+              findLean(
+                FollowUpTask,
+                {
+                  enquiryId: { $in: eligibleActiveLeadObjIds },
+                  purpose: { $in: ["MEETING", "SITE_VISIT"] },
+                },
+                "_id enquiryId assignedTo purpose status followUpDate followUpTime createdAt",
+              ),
+            ),
+          ])
+        : [[], []];
+
+    // Classify every currently assigned unique lead into its single authoritative
+    // live operational stage using shared currentStageResolver.ts.
+    const stageTaskStateByLead = buildStageTaskStateMap(stageTasks, leadById);
+    for (const [lid, lead] of leadById.entries()) {
+      const ownerId = toIdStr(lead.assignedTo);
+      if (!ownerId || !empIdSet.has(ownerId)) continue;
+      const resolvedStage = resolveCurrentOperationalStage(lead, {
+        isUntouchedNewLead: untouchedNewLeadIds.has(lid),
+        taskState: stageTaskStateByLead.get(lid),
+      });
+      const col = MM_CURRENT_STAGE_BY_CODE.get(resolvedStage.stageCode);
+      if (!col) continue;
+      currentStageLeadsByEmp.get(ownerId)!.get(col.key)!.push(lead);
+      countsByEmp.get(ownerId)!.currentStages[col.field] += 1;
+    }
 
     // Check historical performers' leads outside current ownership in one batch.
     const missing = new Set<string>();
@@ -1564,6 +1649,7 @@ export class MarketingManagerService {
       todaysTasksByEmp,
       futureTasksByEmp,
       completedActivitiesByEmp,
+      currentStageLeadsByEmp,
       outcomeActivitiesByEmp,
       countsByEmp,
     };
@@ -1634,51 +1720,63 @@ export class MarketingManagerService {
   }
 
   /**
-   * Resolves a unique lead's applicable current genuine interaction stage key.
+   * Resolves a unique lead's applicable current genuine interaction stage key
+   * using the single canonical operational stage resolver.
    * Untouched new leads ALWAYS map to NEW_NO_INTERACTION (never NO_ANSWER).
    */
-  private resolveLeadStageKey(lead: any): MmDashboardStageKey {
+  private resolveLeadStageKey(
+    lead: any,
+    taskState?: LeadStageTaskState,
+  ): MmDashboardStageKey {
     if (!lead || typeof lead !== "object") return "NEW_NO_INTERACTION";
-    if (lead.dealDone?.isConfirmed) return "DEAL_DONE";
-    const rawOut =
-      typeof lead.lastFollowUpOutcome === "string"
-        ? lead.lastFollowUpOutcome.trim().toUpperCase()
-        : "";
-    if (MM_OUTCOME_SET.has(rawOut)) return rawOut as MmOutcomeKey;
-    if (lead.status === "CLOSED") {
-      const ct = String(lead.rejection?.closureType || "")
-        .trim()
-        .toUpperCase();
-      if (ct === "DEAL_LOST") return "DEAL_LOST";
-      if (ct === "JUNK") return "JUNK";
-      if (ct === "BOOKED_OUTER_SIDE") return "BOOKED_OUTER_SIDE";
-      if (
-        String(lead.rejection?.reason || "")
-          .toLowerCase()
-          .includes("not interested")
-      ) {
-        return "NOT_INTERESTED";
-      }
-    }
-    if (lead.siteVisitPlan?.isCompleted) return "SITE_VISIT_COMPLETED";
-    if (lead.meetingPlan?.isCompleted) return "MEETING_DONE";
-    if (lead.currentStage === "SITE_VISIT_PLAN") return "SITE_VISIT_PLANNED";
-    if (lead.currentStage === "MEETING_PLAN") return "MEETING_SCHEDULED";
-    if (lead.currentStage === "DEAL_DONE") return "DEAL_DONE";
-    return "NEW_NO_INTERACTION";
+    return resolveCurrentOperationalStage(lead, { taskState }).mmStageKey;
   }
 
   /**
    * Resolves the stage category of an outstanding scheduled follow-up task:
-   * 1. Authoritative scheduled milestones (SITE_VISIT -> SITE_VISIT_PLANNED, MEETING -> MEETING_SCHEDULED)
-   * 2. Otherwise latest genuine interaction outcome (never schema-default CONNECTED on untouched initial tasks)
-   * 3. Otherwise NEW_NO_INTERACTION for untouched leads.
+   * 1. Authoritative active non-superseded scheduled milestones (SITE_VISIT -> SITE_VISIT_PLANNED, MEETING -> MEETING_SCHEDULED)
+   * 2. Otherwise resolved current operational stage (never schema-default CONNECTED on untouched initial tasks)
    */
-  private resolveScheduledFollowUpStageKey(lead: any, task?: any): MmDashboardStageKey {
+  private resolveScheduledFollowUpStageKey(
+    lead: any,
+    task?: any,
+    taskState?: LeadStageTaskState,
+  ): MmDashboardStageKey {
     const purpose = String(task?.purpose || "").trim().toUpperCase();
-    if (purpose === "SITE_VISIT") return "SITE_VISIT_PLANNED";
-    if (purpose === "MEETING") return "MEETING_SCHEDULED";
-    return this.resolveLeadStageKey(lead);
+    const resolved = resolveCurrentOperationalStage(lead, { taskState });
+    if (purpose === "SITE_VISIT" && resolved.isOutstandingSiteVisit) {
+      return "SITE_VISIT_PLANNED";
+    }
+    if (purpose === "MEETING" && resolved.isOutstandingMeeting) {
+      return "MEETING_SCHEDULED";
+    }
+    return resolved.mmStageKey;
+  }
+
+  private async loadStageTaskStateForLeads(
+    leadDocs: ReadonlyArray<any>,
+  ): Promise<Map<string, LeadStageTaskState>> {
+    const leadMap = new Map<string, any>();
+    for (const d of leadDocs) {
+      const lid = toIdStr(d?._id ?? d?.id);
+      if (lid && !leadMap.has(lid)) leadMap.set(lid, d);
+    }
+    const objIds = Array.from(leadMap.keys())
+      .filter((id) => Types.ObjectId.isValid(id))
+      .map((id) => new Types.ObjectId(id));
+    if (objIds.length === 0) return new Map();
+    const stageTasks = await queryFollowUpHistorySafe(async () => {
+      let q: any = FollowUpTask.find({
+        enquiryId: { $in: objIds },
+        purpose: { $in: ["MEETING", "SITE_VISIT"] },
+      });
+      if (typeof q?.select === "function") {
+        q = q.select("_id enquiryId assignedTo purpose status followUpDate followUpTime createdAt");
+      }
+      if (typeof q?.lean === "function") q = q.lean();
+      return (await q) || [];
+    });
+    return buildStageTaskStateMap(stageTasks, leadMap);
   }
 
   async getDashboardOverviewMatrix(
@@ -2027,18 +2125,31 @@ export class MarketingManagerService {
           empIdSet.has(toIdStr(leadById.get(id).assignedTo) || ""),
       )
       .map((id) => new Types.ObjectId(id));
-    const tasks = ids.length
-      ? await queryFollowUpHistorySafe(() =>
-          findLean(
-            FollowUpTask,
-            {
-              enquiryId: { $in: ids },
-              status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
-            },
-            "_id enquiryId assignedTo status followUpDate followUpTime purpose isInitialTask",
+    const [tasks, stageTasks] = ids.length
+      ? await Promise.all([
+          queryFollowUpHistorySafe(() =>
+            findLean(
+              FollowUpTask,
+              {
+                enquiryId: { $in: ids },
+                status: { $in: ["PENDING", "IN_PROGRESS", "RESCHEDULED"] },
+              },
+              "_id enquiryId assignedTo status followUpDate followUpTime purpose isInitialTask createdAt",
+            ),
           ),
-        )
-      : [];
+          queryFollowUpHistorySafe(() =>
+            findLean(
+              FollowUpTask,
+              {
+                enquiryId: { $in: ids },
+                purpose: { $in: ["MEETING", "SITE_VISIT"] },
+              },
+              "_id enquiryId assignedTo purpose status followUpDate followUpTime createdAt",
+            ),
+          ),
+        ])
+      : [[], []];
+    const stageTaskStateByLeadId = buildStageTaskStateMap(stageTasks, leadById);
 
     for (const [
       eid,
@@ -2060,7 +2171,11 @@ export class MarketingManagerService {
         leadDoc: parent,
         ownerId: currentOwnerId,
         performedById: null,
-        outcome: this.resolveScheduledFollowUpStageKey(parent, t),
+        outcome: this.resolveScheduledFollowUpStageKey(
+          parent,
+          t,
+          stageTaskStateByLeadId.get(eid),
+        ),
         followUpDateTime: fuLabel,
         scheduledDateKey,
         scheduledTime,
@@ -2083,7 +2198,10 @@ export class MarketingManagerService {
         leadDoc: l,
         ownerId,
         performedById: null,
-        outcome: this.resolveLeadStageKey(l),
+        outcome: this.resolveLeadStageKey(
+          l,
+          stageTaskStateByLeadId.get(toIdStr(l._id ?? l.id) || ""),
+        ),
         qualCategory: qual.category,
         qualPct: qual.percentage,
         followUpDateTime: l.nextFollowUpDate
@@ -2556,6 +2674,9 @@ export class MarketingManagerService {
     const safePage = Math.min(page, totalPages);
     const startIdx = (safePage - 1) * limit;
     const slice = items.slice(startIdx, startIdx + limit);
+    const wlStageState = await this.loadStageTaskStateForLeads(
+      slice.map((it) => it.leadDoc).filter(Boolean),
+    );
 
     const rows: MmWorkloadDetailRow[] = slice.map((it, idx) => {
       const d = it.leadDoc || {};
@@ -2566,6 +2687,10 @@ export class MarketingManagerService {
           : null;
       const stageKey = it.outcome || "NEW_NO_INTERACTION";
       const createdMs = parseMs(d.createdAt);
+      const resolvedStage = resolveCurrentOperationalStage(d, {
+        isUntouchedNewLead: type === "NEW",
+        taskState: wlStageState.get(it.enquiryId),
+      });
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
@@ -2578,10 +2703,8 @@ export class MarketingManagerService {
         email: MASKED_EMAIL,
         leadSource:
           typeof d.source === "string" && d.source.trim() ? d.source.trim() : "Direct",
-        currentStage: String(d.currentStage || "FOLLOW_UP"),
-        currentStageLabel: this.formatWorkflowStageLabel(
-          String(d.currentStage || "FOLLOW_UP"),
-        ),
+        currentStage: resolvedStage.stageCode,
+        currentStageLabel: resolvedStage.displayLabel,
         previousOutcome: prevOut,
         previousOutcomeLabel: prevOut
           ? MM_STAGE_LABEL_MAP.get(prevOut) || prevOut
@@ -2843,6 +2966,9 @@ export class MarketingManagerService {
     const safePage = Math.min(page, totalPages);
     const startIdx = (safePage - 1) * limit;
     const slice = items.slice(startIdx, startIdx + limit);
+    const todayStageState = await this.loadStageTaskStateForLeads(
+      slice.map((it) => it.leadDoc).filter(Boolean),
+    );
 
     const rows: MmTodaysFollowUpDetailRow[] = slice.map((it, idx) => {
       const d = it.leadDoc || {};
@@ -2852,6 +2978,9 @@ export class MarketingManagerService {
           ? d.lastFollowUpOutcome.trim().toUpperCase()
           : null;
       const stageKey = it.outcome || "NEW_NO_INTERACTION";
+      const resolvedStage = resolveCurrentOperationalStage(d, {
+        taskState: todayStageState.get(it.enquiryId),
+      });
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
@@ -2868,10 +2997,8 @@ export class MarketingManagerService {
           typeof d.source === "string" && d.source.trim()
             ? d.source.trim()
             : "Direct",
-        currentStage: String(d.currentStage || "FOLLOW_UP"),
-        currentStageLabel: this.formatWorkflowStageLabel(
-          String(d.currentStage || "FOLLOW_UP"),
-        ),
+        currentStage: resolvedStage.stageCode,
+        currentStageLabel: resolvedStage.displayLabel,
         previousOutcome: prevOut,
         previousOutcomeLabel: prevOut
           ? MM_STAGE_LABEL_MAP.get(prevOut) || prevOut
@@ -3512,6 +3639,9 @@ export class MarketingManagerService {
     const safePage = Math.min(page, totalPages);
     const startIdx = (safePage - 1) * limit;
     const slice = filtered.items.slice(startIdx, startIdx + limit);
+    const drillStageState = await this.loadStageTaskStateForLeads(
+      slice.map((it) => it.leadDoc).filter(Boolean),
+    );
 
     const rows: MmDashboardLeadRow[] = slice.map((it, idx) => {
       const d = it.leadDoc || {};
@@ -3520,7 +3650,10 @@ export class MarketingManagerService {
         it.performedById && it.performedById !== it.ownerId
           ? data.nodeById.get(it.performedById)
           : null;
-      const curStage = String(d.currentStage || "FOLLOW_UP");
+      const resolvedStage = resolveCurrentOperationalStage(d, {
+        isUntouchedNewLead: filtered.metric === "NEW_LEADS",
+        taskState: drillStageState.get(it.enquiryId),
+      });
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
@@ -3537,8 +3670,8 @@ export class MarketingManagerService {
         interactionOutcome: it.outcome,
         interactionOutcomeLabel:
           MM_STAGE_LABEL_MAP.get(it.outcome) || it.outcome,
-        currentStage: curStage,
-        currentStageLabel: this.formatWorkflowStageLabel(curStage),
+        currentStage: resolvedStage.stageCode,
+        currentStageLabel: resolvedStage.displayLabel,
         leadStatus: String(d.status || "ACTIVE"),
         assignedDate: d.assignedAt
           ? new Date(d.assignedAt).toISOString()
@@ -3600,6 +3733,8 @@ export class MarketingManagerService {
     let todaysFollowUps = 0;
     let futureFollowUps = 0;
     let completedFollowUps = 0;
+    let currentMeetingScheduled = 0;
+    let currentSiteVisitPlanned = 0;
     let totalDealDone = 0;
     let totalDealLost = 0;
     let totalRejectedLeads = 0;
@@ -3611,6 +3746,8 @@ export class MarketingManagerService {
       todaysFollowUps += c.todaysFollowUps;
       futureFollowUps += c.futureFollowUps;
       completedFollowUps += c.completedFollowUps;
+      currentMeetingScheduled += c.currentStages.meetingScheduled;
+      currentSiteVisitPlanned += c.currentStages.siteVisitPlanned;
 
       const empLeads = perfData.assignedLeadsByEmp.get(empId) || [];
       for (const lead of empLeads) {
@@ -3651,6 +3788,8 @@ export class MarketingManagerService {
       todaysFollowUps,
       futureFollowUps,
       completedFollowUps,
+      currentMeetingScheduled,
+      currentSiteVisitPlanned,
       totalDealDone,
       totalRejectedLeads,
       totalDealLost,
@@ -3672,6 +3811,9 @@ export class MarketingManagerService {
       total.todaysFollowUps += c.todaysFollowUps;
       total.futureFollowUps += c.futureFollowUps;
       total.completedFollowUps += c.completedFollowUps;
+      for (const col of MM_CURRENT_STAGE_COLUMNS) {
+        total.currentStages[col.field] += c.currentStages[col.field];
+      }
       for (const col of MM_OUTCOME_COLUMNS) {
         total.outcomes[col.key] += c.outcomes[col.key];
       }
@@ -3939,14 +4081,20 @@ export class MarketingManagerService {
       throw new MarketingManagerHttpError(400, "Valid employeeId is required.");
     }
 
-    const rawMetric = String(query.metric || "")
+    const rawMetricInput = String(query.metric || "")
       .trim()
       .toUpperCase();
+    // Legacy alias: NOT_INTERESTED is merged into REJECTED for current operational stage reporting
+    const rawMetric =
+      rawMetricInput === "CURRENT_NOT_INTERESTED"
+        ? "CURRENT_REJECTED"
+        : rawMetricInput;
     const isSummary = (MM_SUMMARY_METRICS as readonly string[]).includes(
       rawMetric,
     );
+    const isCurrentStage = MM_CURRENT_STAGE_SET.has(rawMetric);
     const isOutcome = MM_OUTCOME_SET.has(rawMetric);
-    if (!isSummary && !isOutcome) {
+    if (!isSummary && !isCurrentStage && !isOutcome) {
       throw new MarketingManagerHttpError(400, "Invalid metric specified.");
     }
     const metric = rawMetric as MmDrilldownMetric;
@@ -4071,6 +4219,20 @@ export class MarketingManagerService {
               : null,
           })),
         );
+      } else if (isCurrentStage) {
+        const leads =
+          perfData.currentStageLeadsByEmp
+            .get(eidTarget)
+            ?.get(metric as MmCurrentStageMetric) || [];
+        items.push(
+          ...leads.map((l) => ({
+            enquiryId: toIdStr(l._id ?? l.id) || "",
+            leadDoc: l,
+            followUpDateTime: l.nextFollowUpDate
+              ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
+              : null,
+          })),
+        );
       } else {
         const acts =
           perfData.outcomeActivitiesByEmp
@@ -4086,6 +4248,16 @@ export class MarketingManagerService {
           })),
         );
       }
+    }
+
+    // Defensive unique-enquiry deduplication BEFORE pagination for all current/lead metrics
+    if (isCurrentStage || metric === "TOTAL_ASSIGNED" || metric === "NEW_LEADS") {
+      const seenLeadIds = new Set<string>();
+      items = items.filter((it) => {
+        if (!it.enquiryId || seenLeadIds.has(it.enquiryId)) return false;
+        seenLeadIds.add(it.enquiryId);
+        return true;
+      });
     }
 
     const total = items.length;
@@ -4115,7 +4287,7 @@ export class MarketingManagerService {
       });
       if (typeof q?.select === "function") {
         q = q.select(
-          "_id enquiryId name currentStage status assignedAt nextFollowUpDate nextFollowUpTime",
+          "_id enquiryId name currentStage status assignedAt nextFollowUpDate nextFollowUpTime lastFollowUpOutcome lastFollowUpAt isDoNotContact dealDone rejection meetingPlan siteVisitPlan",
         );
       }
       if (typeof q?.lean === "function") q = q.lean();
@@ -4126,8 +4298,17 @@ export class MarketingManagerService {
       }
     }
 
+    const pageLeadDocs = pageItems
+      .map((it) => it.leadDoc || leadMap.get(it.enquiryId))
+      .filter(Boolean);
+    const stageDetailTaskState = await this.loadStageTaskStateForLeads(pageLeadDocs);
+
     const rows: MmStageDrilldownRow[] = pageItems.map((it, idx) => {
       const d = it.leadDoc || leadMap.get(it.enquiryId) || {};
+      const resolvedStage = resolveCurrentOperationalStage(d, {
+        isUntouchedNewLead: metric === "NEW_LEADS",
+        taskState: stageDetailTaskState.get(it.enquiryId),
+      });
       const defaultFollowUp = d.nextFollowUpDate
         ? `${getIstDateKey(new Date(d.nextFollowUpDate))}${d.nextFollowUpTime ? ` ${d.nextFollowUpTime}` : ""}`
         : null;
@@ -4141,7 +4322,7 @@ export class MarketingManagerService {
             : "Customer",
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
-        currentStage: String(d.currentStage || "FOLLOW_UP"),
+        currentStage: resolvedStage.stageCode,
         leadStatus: String(d.status || "ACTIVE"),
         assignedDate: d.assignedAt
           ? new Date(d.assignedAt).toISOString()
@@ -4160,14 +4341,17 @@ export class MarketingManagerService {
       FUTURE_FOLLOW_UPS: "Future Follow-ups",
       COMPLETED_FOLLOW_UPS: "Completed Follow-ups",
     };
+    const currentStageDef = MM_CURRENT_STAGE_BY_KEY.get(metric);
     const outcomeDef = MM_OUTCOME_COLUMNS.find((c) => c.key === metric);
 
     return {
       employee: empMeta,
       metric,
-      metricLabel: outcomeDef
-        ? outcomeDef.label
-        : summaryLabels[metric as MmSummaryMetric],
+      metricLabel: currentStageDef
+        ? `${currentStageDef.label} (Current)`
+        : outcomeDef
+          ? `${outcomeDef.label} (Historical Activity)`
+          : summaryLabels[metric as MmSummaryMetric],
       isOutcomeDrilldown: isOutcome,
       period: {
         preset: bounds.preset,
