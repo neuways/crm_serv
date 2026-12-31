@@ -16,6 +16,7 @@ export interface IRefreshToken extends Document {
   revokedAt?: Date | null;
   revokedReason?: RefreshTokenRevokeReason | null;
   replacedByTokenHash?: string | null;
+  rotationAttemptIdHash?: string | null;
   sessionStartedAt?: Date | null;
   absoluteExpiresAt?: Date | null;
   skipPasswordChange: boolean;
@@ -67,6 +68,10 @@ const refreshTokenSchema = new Schema<IRefreshToken>(
       default: null
     },
     replacedByTokenHash: {
+      type: String,
+      default: null
+    },
+    rotationAttemptIdHash: {
       type: String,
       default: null
     },

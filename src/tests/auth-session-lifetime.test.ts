@@ -413,14 +413,25 @@ async function runTests(): Promise<void> {
       "25. Concurrent in-flight refresh requests coalesce safely with single rotation and zero false REUSE_DETECTED",
     );
 
-    // 16. Post-rotation replay AFTER concurrent refresh finishes MUST still trigger REUSE_DETECTED and revoke family
+    // 16a. Replay strictly WITHIN the 10s concurrent race window returns 409 RefreshConflict without revoking winner
+    const conflictRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
+      method: "POST",
+      headers: { Cookie: `nueways_refresh=${concCookie}` },
+    });
+    check(
+      conflictRes.status === 409 && rotatedRec.revokedAt === null,
+      "16a. Replay within 10s race window returns 409 RefreshConflict and preserves winning session",
+    );
+
+    // 16. Post-rotation replay OUTSIDE the 10s race window MUST still trigger REUSE_DETECTED and revoke family
+    fakeNowMs += 15_000;
     const replayRes = await fetch(`${baseUrl}/api/v1/auth/refresh`, {
       method: "POST",
       headers: { Cookie: `nueways_refresh=${concCookie}` },
     });
     check(
       replayRes.status === 401 && rotatedRec.revokedReason === "REUSE_DETECTED",
-      "16. Post-rotation token replay is rejected (401) and revokes entire session family (REUSE_DETECTED)",
+      "16. Post-rotation token replay outside race window is rejected (401) and revokes entire session family (REUSE_DETECTED)",
     );
 
     // 17 & 26 & 35. Multi-device isolation: logout on Device A does NOT affect Device B or Peer Employee
@@ -576,9 +587,13 @@ async function runTests(): Promise<void> {
     const txFailRec = refreshStore.get(
       crypto.createHash("sha256").update(recRefreshCookie).digest("hex"),
     );
+    const txFailBody = (await txFailRes.json()) as any;
     check(
-      txFailRes.status === 500 && txFailRec.revokedAt === null,
-      "32. Refresh rotation transaction failure leaves existing refresh token unrevoked and consistent",
+      txFailRes.status === 503 &&
+        txFailBody?.error === "DatabaseUnavailable" &&
+        !(txFailRes.headers.get("set-cookie") || "").includes("Max-Age=0") &&
+        txFailRec.revokedAt === null,
+      "32. Refresh rotation transaction failure returns 503 DatabaseUnavailable without clearing cookies and leaves refresh token unrevoked",
     );
 
     // 31 & 34. Backend restart & browser restart simulation restores DB-backed session via cookie

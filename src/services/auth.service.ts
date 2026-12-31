@@ -42,6 +42,99 @@ const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
 // Bounded window strictly for distinguishing genuine concurrent / multi-instance
 // rotation races from post-rotation replay attacks. Never issues new tokens for old token.
 export const REFRESH_ROTATION_RACE_WINDOW_MS = 10_000;
+// Bounded window ONLY for dropped-response recovery when the caller cryptographically
+// proves possession of the exact CSPRNG retryAttemptId sent with the original rotation
+// AND the rotated successor token has never been used, revoked, or expired.
+export const ROTATION_RETRY_GRACE_MS = 5 * 60_000;
+const RETRY_ATTEMPT_ID_REGEX = /^[A-Za-z0-9._-]{16,128}$/;
+
+export interface AuthDiagnosticEvent {
+  event: string;
+  requestId?: string;
+  status?: number;
+  errorCode?: string;
+  trigger?: string;
+  rotatedAgeMs?: number;
+  ts: string;
+}
+
+const authDiagnosticListeners = new Set<(entry: AuthDiagnosticEvent) => void>();
+
+/**
+ * Allows automated tests to observe sanitized auth diagnostics without mocking console.
+ */
+export const addAuthDiagnosticListener = (
+  listener: (entry: AuthDiagnosticEvent) => void,
+): (() => void) => {
+  authDiagnosticListeners.add(listener);
+  return () => {
+    authDiagnosticListeners.delete(listener);
+  };
+};
+
+/**
+ * Emits a strictly sanitized structured authentication diagnostic event.
+ * Never logs tokens, passwords, cookies, secrets, emails, names, phones, or raw IPs.
+ */
+export const logAuthDiagnostic = (
+  event: string,
+  detail: {
+    requestId?: string;
+    status?: number;
+    errorCode?: string;
+    trigger?: string;
+    rotatedAgeMs?: number;
+  } = {},
+): void => {
+  const entry: AuthDiagnosticEvent = {
+    event,
+    ...(detail.requestId ? { requestId: detail.requestId } : {}),
+    ...(detail.status !== undefined ? { status: detail.status } : {}),
+    ...(detail.errorCode ? { errorCode: detail.errorCode } : {}),
+    ...(detail.trigger ? { trigger: detail.trigger } : {}),
+    ...(detail.rotatedAgeMs !== undefined
+      ? { rotatedAgeMs: Math.max(0, Math.round(detail.rotatedAgeMs)) }
+      : {}),
+    ts: new Date().toISOString(),
+  };
+
+  for (const listener of authDiagnosticListeners) {
+    try {
+      listener(entry);
+    } catch {
+      // Never let diagnostic observers interrupt authentication flow
+    }
+  }
+
+  if (detail.status !== undefined && detail.status >= 500) {
+    console.error("[CRM auth]", JSON.stringify(entry));
+  } else if (detail.status !== undefined && detail.status >= 400) {
+    console.warn("[CRM auth]", JSON.stringify(entry));
+  } else {
+    console.info("[CRM auth]", JSON.stringify(entry));
+  }
+};
+
+export const normalizeRetryAttemptId = (raw: unknown): string | undefined => {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  return RETRY_ATTEMPT_ID_REGEX.test(trimmed) ? trimmed : undefined;
+};
+
+const timingSafeEqualHex = (a?: string | null, b?: string | null): boolean => {
+  if (!a || !b || typeof a !== "string" || typeof b !== "string") {
+    return false;
+  }
+  if (a.length !== b.length) return false;
+  try {
+    const bufA = Buffer.from(a, "hex");
+    const bufB = Buffer.from(b, "hex");
+    if (bufA.length === 0 || bufA.length !== bufB.length) return false;
+    return crypto.timingSafeEqual(bufA, bufB);
+  } catch {
+    return false;
+  }
+};
 
 const createAuthError = (
   message: string,
@@ -127,9 +220,11 @@ const resolveCookieSecurity = (
   const isHttps = req
     ? Boolean(req.secure || forwardedProto === "https")
     : env.NODE_ENV === "production";
-  const originHost = extractHostname(
-    typeof req?.headers.origin === "string" ? req.headers.origin : undefined,
-  );
+  const originHeader =
+    typeof req?.headers.origin === "string" ? req.headers.origin : undefined;
+  const refererHeader =
+    typeof req?.headers.referer === "string" ? req.headers.referer : undefined;
+  const originHost = extractHostname(originHeader || refererHeader);
   const forwardedHostRaw = req?.headers["x-forwarded-host"];
   const forwardedHost =
     typeof forwardedHostRaw === "string"
@@ -706,6 +801,7 @@ export class AuthService {
   async refreshSession(
     rawRefreshToken: string,
     metadata?: SessionMetadata,
+    options?: { retryAttemptId?: string; requestId?: string },
   ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
     if (!rawRefreshToken || typeof rawRefreshToken !== "string") {
       throw createAuthError(
@@ -724,12 +820,19 @@ export class AuthService {
     }
 
     const tokenHash = hashRefreshToken(rawRefreshToken);
+    const normalizedAttemptId = normalizeRetryAttemptId(options?.retryAttemptId);
+    const attemptIdHash = normalizedAttemptId
+      ? hashRefreshToken(normalizedAttemptId)
+      : undefined;
     const inflight = this.inflightRefreshByTokenHash.get(tokenHash);
     if (inflight) {
       return inflight;
     }
 
-    const work = this.executeRefreshSession(tokenHash, metadata).finally(() => {
+    const work = this.executeRefreshSession(tokenHash, metadata, {
+      attemptIdHash,
+      requestId: options?.requestId,
+    }).finally(() => {
       if (this.inflightRefreshByTokenHash.get(tokenHash) === work) {
         this.inflightRefreshByTokenHash.delete(tokenHash);
       }
@@ -741,7 +844,18 @@ export class AuthService {
   private async executeRefreshSession(
     tokenHash: string,
     metadata?: SessionMetadata,
+    options?: { attemptIdHash?: string; requestId?: string },
   ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> {
+    const attemptIdHash = options?.attemptIdHash;
+    const requestId = options?.requestId;
+    const unavailable = () =>
+      Object.assign(
+        new Error(
+          "Database service is temporarily unavailable. Please retry shortly.",
+        ),
+        { statusCode: 503, errorCode: "DatabaseUnavailable" },
+      );
+
     let existingToken: IRefreshToken | null;
     try {
       existingToken = (await RefreshToken.findOne({
@@ -749,15 +863,7 @@ export class AuthService {
       })) as IRefreshToken | null;
     } catch (dbErr: unknown) {
       if (isDatabaseError(dbErr)) {
-        const err = new Error(
-          "Database service is temporarily unavailable. Please retry shortly.",
-        ) as Error & {
-          statusCode?: number;
-          errorCode?: string;
-        };
-        err.statusCode = 503;
-        err.errorCode = "DatabaseUnavailable";
-        throw err;
+        throw unavailable();
       }
       throw dbErr;
     }
@@ -770,28 +876,275 @@ export class AuthService {
       );
     }
 
+    const issueRotatedFromActiveToken = async (
+      targetToken: IRefreshToken,
+      isDroppedResponseRecovery: boolean,
+    ): Promise<LoginResult & { refreshTokenExpiresAt?: Date }> => {
+      const nowMs = Date.now();
+      const now = new Date(nowMs);
+      if (targetToken.expiresAt.getTime() <= nowMs) {
+        throw createAuthError(
+          "Session has expired. Please log in again.",
+          401,
+          "RefreshExpired",
+        );
+      }
+
+      const { nextExpiry, sessionStartedAt, absoluteExpiresAt, isAbsoluteExpired } =
+        this.resolveRefreshExpiryBounds(targetToken, nowMs);
+      if (isAbsoluteExpired || nextExpiry.getTime() <= nowMs) {
+        throw createAuthError(
+          "Maximum session lifetime exceeded. Please log in again.",
+          401,
+          "RefreshAbsoluteExpired",
+        );
+      }
+
+      let user: IUser | null;
+      try {
+        user = await findUserLeanSafe(targetToken.userId.toString());
+      } catch (dbErr: unknown) {
+        if (isDatabaseError(dbErr)) {
+          throw unavailable();
+        }
+        throw dbErr;
+      }
+
+      if (!user) {
+        await RefreshToken.updateMany(
+          { familyId: targetToken.familyId, revokedAt: null },
+          { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
+        ).catch(() => undefined);
+
+        throw createAuthError(
+          "User account no longer exists.",
+          401,
+          "AccountDeactivated",
+        );
+      }
+
+      if (!user.isActive) {
+        await RefreshToken.updateMany(
+          { userId: targetToken.userId, revokedAt: null },
+          { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
+        ).catch(() => undefined);
+
+        throw createAuthError(
+          "Account is deactivated. Contact an administrator.",
+          401,
+          "AccountDeactivated",
+        );
+      }
+
+      // Rotate both records in one transaction; never fall back to separate writes.
+      const nextRawToken = crypto.randomBytes(48).toString("base64url");
+      const nextTokenHash = hashRefreshToken(nextRawToken);
+      let rotation: {
+        outcome: "rotated" | "conflict" | "reuse" | "revoked";
+        skipPasswordChange?: boolean;
+        rotatedAgeMs?: number;
+      };
+      try {
+        rotation = await withOptionalTransaction(async (session) => {
+          if (!session) throw unavailable();
+          const txNowMs = Date.now();
+          const txNow = new Date(txNowMs);
+          const rotatedOld = await RefreshToken.findOneAndUpdate(
+            { _id: targetToken._id, revokedAt: null, expiresAt: { $gt: txNow } },
+            {
+              $set: {
+                revokedAt: txNow,
+                revokedReason: "ROTATED",
+                replacedByTokenHash: nextTokenHash,
+                rotationAttemptIdHash: attemptIdHash || null,
+                lastUsedAt: txNow,
+              },
+            },
+            { new: true, session },
+          );
+          if (!rotatedOld) {
+            const current = await RefreshToken.findById(
+              targetToken._id,
+            ).session(session);
+            if (current?.revokedReason === "ROTATED") {
+              const rotatedAgeMs =
+                current.revokedAt instanceof Date
+                  ? txNowMs - current.revokedAt.getTime()
+                  : Number.MAX_SAFE_INTEGER;
+              if (
+                Boolean(current.replacedByTokenHash) &&
+                rotatedAgeMs >= 0 &&
+                rotatedAgeMs <= REFRESH_ROTATION_RACE_WINDOW_MS
+              ) {
+                // Concurrent winner already rotated this token; do NOT revoke winning family.
+                return { outcome: "conflict" as const, rotatedAgeMs };
+              }
+              await RefreshToken.updateMany(
+                { familyId: targetToken.familyId, revokedAt: null },
+                { $set: { revokedAt: txNow, revokedReason: "REUSE_DETECTED" } },
+                { session },
+              );
+              // Return rather than throw so the reuse revocation transaction commits.
+              return { outcome: "reuse" as const, rotatedAgeMs };
+            }
+            return { outcome: "revoked" as const };
+          }
+          const skipPasswordChange = Boolean(rotatedOld.skipPasswordChange);
+          await RefreshToken.create(
+            [
+              {
+                userId: rotatedOld.userId,
+                familyId: rotatedOld.familyId,
+                tokenHash: nextTokenHash,
+                expiresAt: nextExpiry,
+                ...(sessionStartedAt ? { sessionStartedAt } : {}),
+                absoluteExpiresAt,
+                skipPasswordChange,
+                createdByIp: metadata?.ipAddress || null,
+                userAgent: metadata?.userAgent || null,
+              },
+            ],
+            { session },
+          );
+          return { outcome: "rotated" as const, skipPasswordChange };
+        });
+      } catch (error) {
+        if (isDatabaseError(error)) throw unavailable();
+        throw error;
+      }
+
+      if (rotation.outcome === "conflict") {
+        throw Object.assign(
+          createAuthError(
+            "A concurrent session refresh is already in progress. Please retry shortly.",
+            409,
+            "RefreshConflict",
+          ),
+          { rotatedAgeMs: rotation.rotatedAgeMs },
+        );
+      }
+      if (rotation.outcome === "reuse") {
+        throw Object.assign(
+          createAuthError(
+            "Refresh token reuse detected. Please log in again.",
+            401,
+            "RefreshReuseDetected",
+          ),
+          { rotatedAgeMs: rotation.rotatedAgeMs },
+        );
+      }
+      if (rotation.outcome !== "rotated") {
+        throw createAuthError(
+          "Refresh token is no longer valid. Please log in again.",
+          401,
+          "RefreshRevoked",
+        );
+      }
+
+      if (isDroppedResponseRecovery) {
+        logAuthDiagnostic("rotation_dropped_response_recovered", {
+          requestId,
+          status: 200,
+          errorCode: "RotationRecovered",
+          trigger: "retry_attempt_id_match",
+        });
+      }
+
+      const skipPasswordChange = Boolean(rotation.skipPasswordChange);
+      const authUser: AuthUser = {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        phone: user.phone || null,
+        role: user.role,
+        mustChangePassword:
+          Boolean(user.mustChangePassword) && !skipPasswordChange,
+      };
+
+      const accessToken = this.generateToken(authUser, { skipPasswordChange });
+
+      return {
+        token: accessToken,
+        refreshToken: nextRawToken,
+        refreshTokenExpiresAt: nextExpiry,
+        expiresIn: ACCESS_TOKEN_EXPIRES_IN,
+        user: authUser,
+      };
+    };
+
     if (existingToken.revokedAt) {
-      // Distinguish a genuine short-window concurrent rotation conflict from
-      // post-rotation replay reuse. NEVER issue new credentials from a rotated token.
+      // Distinguish a genuine short-window concurrent rotation conflict OR a cryptographically
+      // verified dropped-response retry from post-rotation replay reuse.
       if (existingToken.revokedReason === "ROTATED") {
         const rotatedAgeMs =
           existingToken.revokedAt instanceof Date
             ? Date.now() - existingToken.revokedAt.getTime()
             : Number.MAX_SAFE_INTEGER;
+
+        // Dropped-response recovery: follow active unused successor chain ONLY when caller
+        // presents the exact CSPRNG retryAttemptId whose SHA-256 hash was stored during rotation
+        // and within ROTATION_RETRY_GRACE_MS. Always rotates the live successor atomically.
+        const matchesRetryAttempt =
+          Boolean(attemptIdHash) &&
+          Boolean(existingToken.replacedByTokenHash) &&
+          rotatedAgeMs >= 0 &&
+          rotatedAgeMs <= ROTATION_RETRY_GRACE_MS &&
+          timingSafeEqualHex(attemptIdHash, existingToken.rotationAttemptIdHash);
+
+        if (matchesRetryAttempt) {
+          let candidate: IRefreshToken | null = existingToken;
+          let depth = 0;
+          const MAX_CHAIN_HOPS = 5;
+          while (candidate?.replacedByTokenHash && depth < MAX_CHAIN_HOPS) {
+            depth += 1;
+            let successor: IRefreshToken | null;
+            try {
+              successor = (await RefreshToken.findOne({
+                tokenHash: candidate.replacedByTokenHash,
+              })) as IRefreshToken | null;
+            } catch (dbErr: unknown) {
+              if (isDatabaseError(dbErr)) throw unavailable();
+              throw dbErr;
+            }
+
+            if (!successor) {
+              break;
+            }
+
+            if (!successor.revokedAt) {
+              return issueRotatedFromActiveToken(successor, true);
+            }
+
+            // Continue walking only if the intermediate successor was also rotated by this exact same retryAttemptId
+            const sameRetryHop =
+              successor.revokedReason === "ROTATED" &&
+              Boolean(successor.replacedByTokenHash) &&
+              timingSafeEqualHex(attemptIdHash, successor.rotationAttemptIdHash);
+            if (!sameRetryHop) {
+              break;
+            }
+            candidate = successor;
+          }
+        }
+
         const isConcurrentRotationConflict =
           Boolean(existingToken.replacedByTokenHash) &&
           rotatedAgeMs >= 0 &&
           rotatedAgeMs <= REFRESH_ROTATION_RACE_WINDOW_MS;
 
         if (isConcurrentRotationConflict) {
-          throw createAuthError(
-            "A concurrent session refresh is already in progress. Please retry shortly.",
-            409,
-            "RefreshConflict",
+          throw Object.assign(
+            createAuthError(
+              "A concurrent session refresh is already in progress. Please retry shortly.",
+              409,
+              "RefreshConflict",
+            ),
+            { rotatedAgeMs },
           );
         }
 
-        // Confirmed replay outside the narrow race window: revoke entire session family.
+        // Confirmed replay outside the narrow race window (or without valid retry proof):
+        // revoke entire session family.
         try {
           await RefreshToken.updateMany(
             { familyId: existingToken.familyId, revokedAt: null },
@@ -805,10 +1158,13 @@ export class AuthService {
         } catch {
           // Best-effort family revocation
         }
-        throw createAuthError(
-          "Session has been revoked or superseded. Please log in again.",
-          401,
-          "RefreshReuseDetected",
+        throw Object.assign(
+          createAuthError(
+            "Session has been revoked or superseded. Please log in again.",
+            401,
+            "RefreshReuseDetected",
+          ),
+          { rotatedAgeMs },
         );
       }
 
@@ -819,193 +1175,7 @@ export class AuthService {
       );
     }
 
-    const nowMs = Date.now();
-    const now = new Date(nowMs);
-    if (existingToken.expiresAt.getTime() <= nowMs) {
-      throw createAuthError(
-        "Session has expired. Please log in again.",
-        401,
-        "RefreshExpired",
-      );
-    }
-
-    const { nextExpiry, sessionStartedAt, absoluteExpiresAt, isAbsoluteExpired } =
-      this.resolveRefreshExpiryBounds(existingToken, nowMs);
-    if (isAbsoluteExpired || nextExpiry.getTime() <= nowMs) {
-      throw createAuthError(
-        "Maximum session lifetime exceeded. Please log in again.",
-        401,
-        "RefreshAbsoluteExpired",
-      );
-    }
-
-    let user: IUser | null;
-    try {
-      user = await findUserLeanSafe(existingToken.userId.toString());
-    } catch (dbErr: unknown) {
-      if (isDatabaseError(dbErr)) {
-        const err = new Error(
-          "Database service is temporarily unavailable. Please retry shortly.",
-        ) as Error & {
-          statusCode?: number;
-          errorCode?: string;
-        };
-        err.statusCode = 503;
-        err.errorCode = "DatabaseUnavailable";
-        throw err;
-      }
-      throw dbErr;
-    }
-
-    if (!user) {
-      await RefreshToken.updateMany(
-        { familyId: existingToken.familyId, revokedAt: null },
-        { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
-      ).catch(() => undefined);
-
-      throw createAuthError(
-        "User account no longer exists.",
-        401,
-        "AccountDeactivated",
-      );
-    }
-
-    if (!user.isActive) {
-      await RefreshToken.updateMany(
-        { userId: existingToken.userId, revokedAt: null },
-        { $set: { revokedAt: now, revokedReason: "USER_DEACTIVATED" } },
-      ).catch(() => undefined);
-
-      throw createAuthError(
-        "Account is deactivated. Contact an administrator.",
-        401,
-        "AccountDeactivated",
-      );
-    }
-
-    // Rotate both records in one transaction; never fall back to separate writes.
-    const nextRawToken = crypto.randomBytes(48).toString("base64url");
-    const nextTokenHash = hashRefreshToken(nextRawToken);
-    const unavailable = () =>
-      Object.assign(
-        new Error(
-          "Database service is temporarily unavailable. Please retry shortly.",
-        ),
-        { statusCode: 503, errorCode: "DatabaseUnavailable" },
-      );
-    let rotation: {
-      outcome: "rotated" | "conflict" | "reuse" | "revoked";
-      skipPasswordChange?: boolean;
-    };
-    try {
-      rotation = await withOptionalTransaction(async (session) => {
-        if (!session) throw unavailable();
-        const txNowMs = Date.now();
-        const txNow = new Date(txNowMs);
-        const rotatedOld = await RefreshToken.findOneAndUpdate(
-          { _id: existingToken._id, revokedAt: null, expiresAt: { $gt: txNow } },
-          {
-            $set: {
-              revokedAt: txNow,
-              revokedReason: "ROTATED",
-              replacedByTokenHash: nextTokenHash,
-              lastUsedAt: txNow,
-            },
-          },
-          { new: true, session },
-        );
-        if (!rotatedOld) {
-          const current = await RefreshToken.findById(
-            existingToken._id,
-          ).session(session);
-          if (current?.revokedReason === "ROTATED") {
-            const rotatedAgeMs =
-              current.revokedAt instanceof Date
-                ? txNowMs - current.revokedAt.getTime()
-                : Number.MAX_SAFE_INTEGER;
-            if (
-              Boolean(current.replacedByTokenHash) &&
-              rotatedAgeMs >= 0 &&
-              rotatedAgeMs <= REFRESH_ROTATION_RACE_WINDOW_MS
-            ) {
-              // Concurrent winner already rotated this token; do NOT revoke winning family.
-              return { outcome: "conflict" as const };
-            }
-            await RefreshToken.updateMany(
-              { familyId: existingToken.familyId, revokedAt: null },
-              { $set: { revokedAt: txNow, revokedReason: "REUSE_DETECTED" } },
-              { session },
-            );
-            // Return rather than throw so the reuse revocation transaction commits.
-            return { outcome: "reuse" as const };
-          }
-          return { outcome: "revoked" as const };
-        }
-        const skipPasswordChange = Boolean(rotatedOld.skipPasswordChange);
-        await RefreshToken.create(
-          [
-            {
-              userId: rotatedOld.userId,
-              familyId: rotatedOld.familyId,
-              tokenHash: nextTokenHash,
-              expiresAt: nextExpiry,
-              ...(sessionStartedAt ? { sessionStartedAt } : {}),
-              absoluteExpiresAt,
-              skipPasswordChange,
-              createdByIp: metadata?.ipAddress || null,
-              userAgent: metadata?.userAgent || null,
-            },
-          ],
-          { session },
-        );
-        return { outcome: "rotated" as const, skipPasswordChange };
-      });
-    } catch (error) {
-      if (isDatabaseError(error)) throw unavailable();
-      throw error;
-    }
-    if (rotation.outcome === "conflict") {
-      throw createAuthError(
-        "A concurrent session refresh is already in progress. Please retry shortly.",
-        409,
-        "RefreshConflict",
-      );
-    }
-    if (rotation.outcome === "reuse") {
-      throw createAuthError(
-        "Refresh token reuse detected. Please log in again.",
-        401,
-        "RefreshReuseDetected",
-      );
-    }
-    if (rotation.outcome !== "rotated") {
-      throw createAuthError(
-        "Refresh token is no longer valid. Please log in again.",
-        401,
-        "RefreshRevoked",
-      );
-    }
-    const skipPasswordChange = Boolean(rotation.skipPasswordChange);
-
-    const authUser: AuthUser = {
-      id: user._id.toString(),
-      name: user.name,
-      email: user.email,
-      phone: user.phone || null,
-      role: user.role,
-      mustChangePassword:
-        Boolean(user.mustChangePassword) && !skipPasswordChange,
-    };
-
-    const accessToken = this.generateToken(authUser, { skipPasswordChange });
-
-    return {
-      token: accessToken,
-      refreshToken: nextRawToken,
-      refreshTokenExpiresAt: nextExpiry,
-      expiresIn: ACCESS_TOKEN_EXPIRES_IN,
-      user: authUser,
-    };
+    return issueRotatedFromActiveToken(existingToken, false);
   }
 
   /**

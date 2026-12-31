@@ -226,6 +226,8 @@ interface TeamPerformanceApiData {
   };
   leads?: Array<{
     leadId?: string;
+    currentStage?: string;
+    lastFollowUpOutcome?: string | null;
     isAccessRestricted?: boolean;
     mobile?: string | null;
     canViewWorkflow?: boolean;
@@ -702,9 +704,12 @@ async function runTests(): Promise<void> {
       { outcome: 'NEGOTIATION', stage: 'FOLLOW_UP' },
       { outcome: 'DETAILS_SHARED', stage: 'FOLLOW_UP' },
     ];
+    const extraIds: string[] = [];
     for (let i = 0; i < extraOutcomes.length; i += 1) {
+      const extraId = new Types.ObjectId();
+      extraIds.push(extraId.toString());
       enquiryStore.push({
-        _id: new Types.ObjectId(),
+        _id: extraId,
         name: `Extra Lead ${i + 1}`,
         mobile: `99110000${10 + i}`,
         normalizedMobile: `9199110000${10 + i}`,
@@ -753,16 +758,50 @@ async function runTests(): Promise<void> {
       `/api/v1/team-performance/employees/${rahulId.toString()}/drilldown?period=all&metricType=STAGE_DETAILS_SHARED&page=1&limit=10`,
       adminToken
     );
+    const expectedConnectedIds = [
+      lead1Id.toString(),
+      lead2Id.toString(),
+      extraIds[0], // CONNECTED
+      extraIds[1], // CONNECTED
+      extraIds[3], // NO_ANSWER -> Rule A Connected & Discussed
+      extraIds[4], // SWITCHED_OFF -> Rule A Connected & Discussed
+    ].sort();
+    const expectedDetailsSharedIds = [
+      extraIds[2], // DETAILS_SHARED
+      extraIds[7], // DETAILS_SHARED
+    ].sort();
+    const actualConnectedIds = (connectedDrill.body?.data?.leads || [])
+      .map((l) => l.leadId || '')
+      .sort();
+    const actualDetailsSharedIds = (detailsSharedDrill.body?.data?.leads || [])
+      .map((l) => l.leadId || '')
+      .sort();
+    const noAnswerRow = (connectedDrill.body?.data?.leads || []).find(
+      (l) => l.leadId === extraIds[3]
+    );
+    const switchedOffRow = (connectedDrill.body?.data?.leads || []).find(
+      (l) => l.leadId === extraIds[4]
+    );
     assert(
-      curStages?.connected === 2 &&
+      curStages?.newLead === 4 &&
+        curStages?.connected === 6 &&
         curStages?.detailsShared === 2 &&
-        curStages?.otherOutcomes === 4 &&
+        curStages?.meetingPlan === 2 &&
+        curStages?.negotiation === 1 &&
+        curStages?.dealDone === 1 &&
+        curStages?.otherOutcomes === 0 &&
         curStages?.followUp === undefined &&
         stageSum === 16 &&
-        connectedDrill.body?.data?.pagination?.totalRecords === 2 &&
-        detailsSharedDrill.body?.data?.pagination?.totalRecords === 2,
-      '19. Section E splits Follow-up into Connected/Discuss (2) & Details Shared (2), excludes progressed & historically touched leads (lead1Id, lead2Id) + NO_ANSWER/SWITCHED_OFF into Other Outcomes (4), sum === 16',
-      JSON.stringify({ curStages, stageSum })
+        connectedDrill.body?.data?.pagination?.totalRecords === 6 &&
+        detailsSharedDrill.body?.data?.pagination?.totalRecords === 2 &&
+        JSON.stringify(actualConnectedIds) === JSON.stringify(expectedConnectedIds) &&
+        JSON.stringify(actualDetailsSharedIds) === JSON.stringify(expectedDetailsSharedIds) &&
+        noAnswerRow?.currentStage === 'CONNECTED' &&
+        noAnswerRow?.lastFollowUpOutcome === 'NO_ANSWER' &&
+        switchedOffRow?.currentStage === 'CONNECTED' &&
+        switchedOffRow?.lastFollowUpOutcome === 'SWITCHED_OFF',
+      '19. Section E maps touched/NO_ANSWER/SWITCHED_OFF to Connected & Discussed (6 exact IDs), Details Shared (2 exact IDs), Other Outcomes (0), preserves lastFollowUpOutcome & advanced stages, sum === 16',
+      JSON.stringify({ curStages, stageSum, actualConnectedIds, expectedConnectedIds, actualDetailsSharedIds, expectedDetailsSharedIds, noAnswerRow, switchedOffRow })
     );
 
     for (const [roleName, roleToken] of [

@@ -310,7 +310,7 @@ export function computeNextTransitionAtIso(
   return new Date(earliestMs).toISOString();
 }
 
-export type DashboardDatePeriod = "today" | "week" | "month";
+export type DashboardDatePeriod = "all" | "today" | "week" | "month";
 export type CrmPeriodPreset =
   | DashboardDatePeriod
   | "yesterday"
@@ -353,13 +353,16 @@ export interface CrmPeriodBounds {
 }
 
 /**
- * Normalizes a raw query period string to supported DashboardDatePeriod ('today' | 'week' | 'month').
+ * Normalizes a raw query period string to supported DashboardDatePeriod ('all' | 'today' | 'week' | 'month').
  */
 export function normalizeDashboardDatePeriod(
   raw?: unknown,
 ): DashboardDatePeriod | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim().toLowerCase();
+  if (trimmed === "all" || trimmed === "all_time") {
+    return "all";
+  }
   if (trimmed === "today" || trimmed === "week" || trimmed === "month") {
     return trimmed;
   }
@@ -1980,6 +1983,11 @@ export function resolveManagerPendingSixStage(params: {
   );
 }
 
+import {
+  LeadStageTaskState,
+  resolveCurrentOperationalStage,
+} from "./currentStageResolver.js";
+
 // Dedicated nine-stage classification for overdue pending follow-ups.
 export type ManagerPendingNineStageKey = FollowUpNineCategoryKey;
 
@@ -1988,6 +1996,147 @@ export interface ManagerPendingNineStageDef extends Omit<
   "stageKey"
 > {
   stageKey: ManagerPendingNineStageKey;
+}
+
+/**
+ * Authoritative 7 active Current Stages for Pending, Today's, and Future Follow-up breakdowns.
+ * Excludes untouched New Leads, interaction outcomes (No Answer, Switched Off, Call Back),
+ * generic Follow-up, Deal Done, DNC, and all closed/rejected categories.
+ */
+export type FollowUpActiveCurrentStageKey =
+  | "CONNECTED"
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "NEGOTIATION";
+
+export type FollowUpActiveCurrentStageField =
+  | "connected"
+  | "detailsShared"
+  | "meetingPlanned"
+  | "meetingDone"
+  | "siteVisitPlanned"
+  | "siteVisitDone"
+  | "negotiation";
+
+export interface FollowUpActiveCurrentStageDef {
+  stageKey: FollowUpActiveCurrentStageKey;
+  stageCode:
+    | "CONNECTED"
+    | "DETAILS_SHARED"
+    | "MEETING_PLAN"
+    | "MEETING_DONE"
+    | "SITE_VISIT_PLAN"
+    | "SITE_VISIT_COMPLETED"
+    | "NEGOTIATION";
+  stageLabel: string;
+  shortLabel: string;
+  field: FollowUpActiveCurrentStageField;
+  stageCategory: "CONNECTED" | "DETAILS" | "MEETING" | "SITE_VISIT";
+}
+
+export const FOLLOW_UP_ACTIVE_CURRENT_STAGE_DEFINITIONS: ReadonlyArray<FollowUpActiveCurrentStageDef> =
+  [
+    {
+      stageKey: "CONNECTED",
+      stageCode: "CONNECTED",
+      stageLabel: "Connected & Discussed",
+      shortLabel: "Connected & Discussed",
+      field: "connected",
+      stageCategory: "CONNECTED",
+    },
+    {
+      stageKey: "DETAILS_SHARED",
+      stageCode: "DETAILS_SHARED",
+      stageLabel: "Details Shared",
+      shortLabel: "Details Shared",
+      field: "detailsShared",
+      stageCategory: "DETAILS",
+    },
+    {
+      stageKey: "MEETING_SCHEDULED",
+      stageCode: "MEETING_PLAN",
+      stageLabel: "Meeting Planned",
+      shortLabel: "Meeting Planned",
+      field: "meetingPlanned",
+      stageCategory: "MEETING",
+    },
+    {
+      stageKey: "MEETING_DONE",
+      stageCode: "MEETING_DONE",
+      stageLabel: "Meeting Done",
+      shortLabel: "Meeting Done",
+      field: "meetingDone",
+      stageCategory: "MEETING",
+    },
+    {
+      stageKey: "SITE_VISIT_PLANNED",
+      stageCode: "SITE_VISIT_PLAN",
+      stageLabel: "Site Visit Planned",
+      shortLabel: "Site Visit Planned",
+      field: "siteVisitPlanned",
+      stageCategory: "SITE_VISIT",
+    },
+    {
+      stageKey: "SITE_VISIT_COMPLETED",
+      stageCode: "SITE_VISIT_COMPLETED",
+      stageLabel: "Site Visit Done",
+      shortLabel: "Site Visit Done",
+      field: "siteVisitDone",
+      stageCategory: "SITE_VISIT",
+    },
+    {
+      stageKey: "NEGOTIATION",
+      stageCode: "NEGOTIATION",
+      stageLabel: "Negotiation",
+      shortLabel: "Negotiation",
+      field: "negotiation",
+      stageCategory: "SITE_VISIT",
+    },
+  ];
+
+const ACTIVE_CURRENT_STAGE_BY_CODE = new Map<string, FollowUpActiveCurrentStageDef>(
+  FOLLOW_UP_ACTIVE_CURRENT_STAGE_DEFINITIONS.map((d) => [d.stageCode, d]),
+);
+
+const ACTIVE_CURRENT_STAGE_BY_KEY = new Map<string, FollowUpActiveCurrentStageDef>(
+  FOLLOW_UP_ACTIVE_CURRENT_STAGE_DEFINITIONS.map((d) => [d.stageKey, d]),
+);
+
+export function mapKeyToActiveCurrentStageKey(
+  raw?: string | null,
+): FollowUpActiveCurrentStageKey | null {
+  if (!raw || typeof raw !== "string") return null;
+  const upper = raw.trim().toUpperCase();
+  if (ACTIVE_CURRENT_STAGE_BY_KEY.has(upper)) {
+    return upper as FollowUpActiveCurrentStageKey;
+  }
+  const byCode = ACTIVE_CURRENT_STAGE_BY_CODE.get(upper);
+  return byCode ? byCode.stageKey : null;
+}
+
+/**
+ * Single authoritative Current Stage resolver adapter for Pending, Today's, and Future Follow-ups.
+ * Delegates strictly to `resolveCurrentOperationalStage()` — zero duplicate classification logic.
+ * Returns null for untouched New Leads, Deal Done, DNC, and closed/rejected enquiries.
+ */
+export function resolveActiveFollowUpCurrentStage(
+  lead: any,
+  options?: {
+    isUntouchedNewLead?: boolean;
+    taskState?: LeadStageTaskState;
+  },
+): FollowUpActiveCurrentStageDef | null {
+  const resolved = resolveCurrentOperationalStage(lead, options);
+  if (resolved.parentCategory !== "PIPELINE" || resolved.isRejected) {
+    return null;
+  }
+  if (resolved.stageCode === "NEW_LEAD") {
+    return null;
+  }
+  return ACTIVE_CURRENT_STAGE_BY_CODE.get(resolved.stageCode) || null;
 }
 
 export const MANAGER_PENDING_NINE_STAGE_DEFINITIONS: ReadonlyArray<ManagerPendingNineStageDef> =

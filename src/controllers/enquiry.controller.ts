@@ -1066,6 +1066,22 @@ export class EnquiryController {
             : undefined;
       const currentStage =
         rawStage && rawStage.toUpperCase() !== "ALL" ? rawStage : undefined;
+      const rawPipelineStage =
+        typeof req.query.pipelineStage === "string"
+          ? req.query.pipelineStage.trim()
+          : undefined;
+      const pipelineStage =
+        rawPipelineStage && rawPipelineStage.toUpperCase() !== "ALL"
+          ? rawPipelineStage
+          : undefined;
+      const rawRejectionReason =
+        typeof req.query.rejectionReason === "string"
+          ? req.query.rejectionReason.trim()
+          : undefined;
+      const rejectionReason =
+        rawRejectionReason && rawRejectionReason.toUpperCase() !== "ALL"
+          ? rawRejectionReason
+          : undefined;
       const rawSortBy =
         typeof req.query.sortBy === "string"
           ? req.query.sortBy.trim()
@@ -1155,6 +1171,8 @@ export class EnquiryController {
           importedDateFrom,
           importedDateTo,
           currentStage,
+          ...(pipelineStage ? { pipelineStage } : {}),
+          ...(rejectionReason ? { rejectionReason } : {}),
           sortBy,
           sortOrder,
           sortMode,
@@ -1349,12 +1367,15 @@ export class EnquiryController {
         bucket === "FUTURE" &&
         stageMode === "categories" &&
         req.query.outcomeStageKey !== undefined &&
-        (!outcomeStageKey || outcomeStageKey === "DEAL_DONE")
+        (!outcomeStageKey ||
+          outcomeStageKey === "DEAL_DONE" ||
+          outcomeStageKey === "NO_ANSWER" ||
+          outcomeStageKey === "CALL_BACK_REQUESTED")
       ) {
         return res.status(400).json({
           success: false,
           error: "Validation Error",
-          message: "Invalid outcome stage for Future Follow-ups",
+          message: "Invalid current stage for Future Follow-ups",
         });
       }
       const rawActivityKey =
@@ -1418,8 +1439,6 @@ export class EnquiryController {
         ? rawQuery.stageKey.trim().toUpperCase()
         : "";
     const validStageKeys = new Set([
-      "NO_ANSWER",
-      "CALL_BACK_REQUESTED",
       "CONNECTED",
       "DETAILS_SHARED",
       "MEETING_SCHEDULED",
@@ -1646,6 +1665,9 @@ export class EnquiryController {
         ? parseInt(req.query.limit as string, 10)
         : 20;
       const period = normalizeDashboardDatePeriod(req.query.period);
+      const newLeadsPeriod = normalizeDashboardDatePeriod(
+        req.query.newLeadsPeriod,
+      );
 
       const result = await this.service.getLeadQualificationOverview(req.user, {
         category,
@@ -1656,6 +1678,7 @@ export class EnquiryController {
         page,
         limit,
         period,
+        newLeadsPeriod,
       });
 
       if (!result.success) {

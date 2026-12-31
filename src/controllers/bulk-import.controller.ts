@@ -1,6 +1,12 @@
 import { Request, Response } from 'express';
 import { bulkImportService } from '../services/bulk-import.service.js';
 import { sanitizeErrorMessage } from '../config/db.js';
+import {
+  BULK_UPLOAD_TEMPLATE_CSV_FILENAME,
+  BULK_UPLOAD_TEMPLATE_XLSX_FILENAME,
+  buildBulkUploadTemplateCsv,
+  buildBulkUploadTemplateXlsx,
+} from '../utils/bulkUploadTemplateBuilder.js';
 
 export class BulkImportController {
   /**
@@ -262,56 +268,33 @@ export class BulkImportController {
   }
 
   /**
-   * GET /api/v1/bulk-import/template
-   * Downloads standardized CSV template for bulk lead imports.
+   * GET /api/v1/bulk-import/template?format=xlsx|csv
+   * Downloads standardized styled Excel (.xlsx) or UTF-8 CSV (.csv) template for bulk lead imports.
    */
-  downloadTemplate(_req: Request, res: Response): void {
-    const headers = [
-      'Customer Name',
-      'Contact Number',
-      'Email ID',
-      'Project Name',
-      'Requirement',
-      'Budget Min',
-      'Budget Max',
-      'Description',
-      'Source',
-      'Preferred Contact Method',
-      'Preferred Contact Timing'
-    ];
+  downloadTemplate(req: Request, res: Response): void {
+    const rawFormat = String(req.query.format || 'csv').trim().toLowerCase();
 
-    const sampleRow = [
-      'Rajesh Sharma',
-      '9876543210',
-      'rajesh.sharma@example.com',
-      'Greenfield Heights',
-      '3 BHK Apartment',
-      '5000000',
-      '7500000',
-      'Looking for ready-to-move apartment near tech park',
-      'Online Portal',
-      'CALL',
-      'Evening 5-7 PM'
-    ];
+    if (rawFormat === 'xlsx' || rawFormat === 'excel') {
+      const buffer = buildBulkUploadTemplateXlsx();
+      res.setHeader(
+        'Content-Type',
+        'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+      );
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${BULK_UPLOAD_TEMPLATE_XLSX_FILENAME}"`
+      );
+      res.setHeader('Content-Length', String(buffer.length));
+      res.status(200).send(buffer);
+      return;
+    }
 
-    const sampleRow2 = [
-      'Priya Patel',
-      '9811223344',
-      'priya.patel@example.com',
-      '', // Missing property sample row to demonstrate Unassigned Queue placement
-      'Commercial Retail Shop',
-      '10000000',
-      '15000000',
-      'High footfall retail location inquiry',
-      'Exhibition',
-      'WHATSAPP',
-      'Morning 10-12 AM'
-    ];
-
-    const csvContent = [headers.join(','), sampleRow.join(','), sampleRow2.join(',')].join('\r\n');
-
+    const csvContent = buildBulkUploadTemplateCsv();
     res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="neuways-lead-import-template.csv"');
+    res.setHeader(
+      'Content-Disposition',
+      `attachment; filename="${BULK_UPLOAD_TEMPLATE_CSV_FILENAME}"`
+    );
     res.status(200).send(csvContent);
   }
 }

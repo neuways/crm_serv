@@ -23,7 +23,16 @@ import {
   getZonedDateTimeParts,
   zonedDateTimeToUtcDate,
 } from '../utils/followUpSchedule.js';
-import { isQualifyingFollowUpTaskForNewLeads } from '../utils/newLeadEligibility.js';
+import {
+  isEnquiryDocEligibleForNewLeads,
+  isQualifyingFollowUpActivityForNewLeads,
+  isQualifyingFollowUpTaskForNewLeads,
+} from '../utils/newLeadEligibility.js';
+import {
+  LeadStageTaskState,
+  buildStageTaskStateMap,
+  resolveCurrentOperationalStage,
+} from '../utils/currentStageResolver.js';
 import {
   AllLeadsExcelRow,
   LeadExportStatus,
@@ -134,6 +143,9 @@ const ENQUIRY_EXPORT_PROJECTION = [
   'nextFollowUpDate',
   'nextFollowUpTime',
   'nextFollowUpAt',
+  'qualification',
+  'journeyProgress',
+  'journeyMilestones',
   'meetingPlan',
   'siteVisitPlan',
   'dealDone',
@@ -432,47 +444,49 @@ export function resolveAuthoritativeLeadStatus(enquiry: any): LeadExportStatus {
 }
 
 /**
- * Resolves authoritative human-readable Current Stage.
+ * Resolves authoritative human-readable Current Stage strictly by delegating to
+ * the single CRM operational stage resolver (`src/utils/currentStageResolver.ts`).
+ *
+ * Guarantees exact Website === Excel parity:
+ * - Never outputs generic "Follow-up", "Meeting Completed", or "Site Visit Completed".
+ * - Preserves exact 9 sales stages (mapping NEW_LEAD -> "New Lead" for Excel readability).
+ * - Displays specific rejection reasons (Junk, Not Interested, Deal Lost, Booked Other,
+ *   Booked by Someone), falling back to "Rejected" only for legacy records without a reason.
  */
 export function resolveAuthoritativeCurrentStage(
   enquiry: any,
   hasFollowUpHistory = false,
+  options?: {
+    isUntouchedNewLead?: boolean;
+    taskState?: LeadStageTaskState;
+  },
 ): string {
-  if (enquiry?.isDoNotContact === true) {
-    return 'Do Not Contact';
-  }
-  if (isDealDoneDoc(enquiry)) {
-    return 'Deal Done';
-  }
-  const status = resolveAuthoritativeLeadStatus(enquiry);
-  if (status === 'DEAL LOST') return 'Deal Lost';
-  if (status === 'JUNK') return 'Junk';
-  if (status === 'BOOKED OUTSIDE') return 'Booked Outside';
-  if (status === 'REJECTED') return 'Rejected';
-  if (status === 'INACTIVE') return 'Inactive';
+  const isUntouchedNewLead =
+    options?.isUntouchedNewLead ??
+    (!hasFollowUpHistory &&
+      isEnquiryDocEligibleForNewLeads(enquiry, {
+        isUnconfirmedAutomation: isUnconfirmedAutomationEnquiryDoc,
+      }));
 
-  const lastOutcome = String(enquiry?.lastFollowUpOutcome || '').trim().toUpperCase();
-  if (lastOutcome === 'NEGOTIATION') return 'Negotiation';
+  const resolved = resolveCurrentOperationalStage(enquiry, {
+    isUntouchedNewLead,
+    taskState: options?.taskState,
+  });
 
-  const rawStage = String(enquiry?.currentStage || '').trim().toUpperCase();
-  if (rawStage === 'SITE_VISIT_PLAN' || rawStage === '03. SITE VISIT PLAN') {
-    if (enquiry?.siteVisitPlan?.isCompleted || enquiry?.siteVisitPlan?.status === 'COMPLETED') {
-      return 'Site Visit Completed';
-    }
-    return 'Site Visit Planned';
+  if (
+    enquiry?.isActive === false &&
+    resolved.stageCode !== 'DEAL_DONE' &&
+    resolved.stageCode !== 'DNC' &&
+    !resolved.isRejected
+  ) {
+    return 'Inactive';
   }
-  if (rawStage === 'MEETING_PLAN' || rawStage === '02. MEETING PLAN') {
-    if (enquiry?.meetingPlan?.isCompleted || enquiry?.meetingPlan?.status === 'COMPLETED') {
-      return 'Meeting Completed';
-    }
-    return 'Meeting Planned';
+
+  if (resolved.stageCode === 'NEW_LEAD') {
+    return 'New Lead';
   }
-  if (lastOutcome === 'SITE_VISIT_COMPLETED') return 'Site Visit Completed';
-  if (lastOutcome === 'SITE_VISIT_PLANNED') return 'Site Visit Planned';
-  if (lastOutcome === 'MEETING_DONE') return 'Meeting Completed';
-  if (lastOutcome === 'MEETING_SCHEDULED') return 'Meeting Planned';
-  if (!lastOutcome && !enquiry?.lastFollowUpAt && !hasFollowUpHistory) return 'New Lead';
-  return 'Follow-up';
+
+  return resolved.displayLabel;
 }
 
 function formatPlanDateLabel(
@@ -801,6 +815,20 @@ export function buildLeadExportRows(params: {
   } = params;
   const shouldMaskMobile = actorRole === 'SALES';
   const seenIds = new Set<string>();
+  const enquiryById = new Map<string, any>();
+  const stageTasksFlat: any[] = [];
+  for (const enq of enquiries) {
+    const eid = toIdString(enq?._id ?? enq?.id);
+    if (!eid || enquiryById.has(eid)) continue;
+    enquiryById.set(eid, enq);
+    for (const task of tasksByEnquiry.get(eid) || []) {
+      const purpose = String(task?.purpose || '').trim().toUpperCase();
+      if (purpose === 'MEETING' || purpose === 'SITE_VISIT') {
+        stageTasksFlat.push(task);
+      }
+    }
+  }
+  const stageTaskStateByLead = buildStageTaskStateMap(stageTasksFlat, enquiryById);
   const rows: AllLeadsExcelRow[] = [];
 
   for (const enq of enquiries) {
@@ -881,32 +909,23 @@ export function buildLeadExportRows(params: {
         : null;
 
     const leadStatus = resolveAuthoritativeLeadStatus(enq);
+    const hasQualifyingActivity = acts.some(isQualifyingFollowUpActivityForNewLeads);
+    const hasQualifyingTask = tasks.some(isQualifyingFollowUpTaskForNewLeads);
+    const isUntouchedNewLead =
+      isEnquiryDocEligibleForNewLeads(enq, {
+        isUnconfirmedAutomation: isUnconfirmedAutomationEnquiryDoc,
+      }) &&
+      !hasQualifyingActivity &&
+      !hasQualifyingTask;
     const hasFollowUpHistory =
+      hasQualifyingActivity ||
+      hasQualifyingTask ||
       snap.totalFollowUpCount > 0 ||
-      Boolean(snap.lastFollowUpAt) ||
-      tasks.some(isQualifyingFollowUpTaskForNewLeads) ||
-      enq.qualification?.isQualified === true ||
-      (typeof enq.journeyProgress === 'number' && enq.journeyProgress > 0) ||
-      (Array.isArray(enq.journeyMilestones) && enq.journeyMilestones.length > 0) ||
-      Boolean(
-        enq.meetingPlan?.meetingDate ||
-          enq.meetingPlan?.isCompleted === true ||
-          enq.meetingPlan?.isCancelled === true ||
-          enq.meetingPlan?.status,
-      ) ||
-      Boolean(
-        enq.siteVisitPlan?.siteVisitDate ||
-          enq.siteVisitPlan?.isCompleted === true ||
-          enq.siteVisitPlan?.isCancelled === true ||
-          enq.siteVisitPlan?.status,
-      ) ||
-      Boolean(
-        enq.negotiation?.updatedAt ||
-          enq.negotiation?.quotedPrice != null ||
-          enq.negotiation?.customerOfferedPrice != null ||
-          enq.negotiation?.finalNegotiatedAmount != null,
-      );
-    const currentStage = resolveAuthoritativeCurrentStage(enq, hasFollowUpHistory);
+      Boolean(snap.lastFollowUpAt);
+    const currentStage = resolveAuthoritativeCurrentStage(enq, hasFollowUpHistory, {
+      isUntouchedNewLead,
+      taskState: stageTaskStateByLead.get(eid),
+    });
     const lastUpdatedBy =
       snap.lastUpdatedBy ||
       (assignedByName !== 'Unassigned' && assignedByName !== 'Not Recorded'

@@ -417,20 +417,82 @@ const run = async () => {
       assert.equal(b.outcomes.DETAILS_SHARED, 1);
     });
 
-    await test('05. Excel export has exact 23 columns, numeric totals, formula neutralization, zero PII & strict RBAC', async () => {
+    await test('05. Excel export has unified 21-col Team Performance & preserved 23-col Historical Activity sheets, numeric totals, formula neutralization, zero PII & strict RBAC', async () => {
       const exp = await reqBuffer('/api/v1/marketing-manager/team-performance/export?period=month', mmToken);
       assert.equal(exp.status, 200);
       const wb = xlsx.read(exp.buf, { type: 'buffer' });
-      const ws = wb.Sheets['Team Performance'];
-      const aoa: any[][] = xlsx.utils.sheet_to_json(ws, { header: 1, defval: '' });
-      assert.equal(aoa[3].length, 23);
-      assert.equal(aoa[3][4], 'New Leads');
-      const formulaRow = aoa.find((row) => String(row[1] || '').includes('HYPERLINK'));
-      assert.ok(formulaRow && String(formulaRow[1]).startsWith("'="));
-      const dumped = JSON.stringify(aoa);
-      assert.equal(dumped.includes('9666666666'), false);
-      assert.equal(dumped.includes('agenta.secret@rec.test'), false);
+      assert.deepEqual(wb.SheetNames, ['Team Performance', 'Historical Activity']);
 
+      // Sheet 1: Unified 21-column matrix matching approved UI table
+      const wsUnified = wb.Sheets['Team Performance'];
+      assert.ok(wsUnified, 'Team Performance sheet must exist');
+      const aoaUnified: any[][] = xlsx.utils.sheet_to_json(wsUnified, { header: 1, defval: '' });
+      const expectedUnifiedHeaders = [
+        'Sr. No.',
+        'Employee Name',
+        'Role',
+        'Assigned Leads',
+        'New Leads',
+        'Pending Leads',
+        "Today's Leads",
+        'Future Leads',
+        'Connected & Discussed',
+        'Details Shared',
+        'Meeting Planned',
+        'Site Visit Planned',
+        'Meeting Done',
+        'Site Visit Done',
+        'Negotiation',
+        'Deal Done',
+        'Not Interested',
+        'Deal Lost',
+        'Junk',
+        'Booked Other',
+        'Booked by Someone',
+      ];
+      assert.equal(aoaUnified[3].length, 21);
+      assert.deepEqual(aoaUnified[3], expectedUnifiedHeaders);
+      assert.ok(wsUnified['!autofilter'], 'Sheet 1 enables Excel autofilter');
+      const unifiedTotalRow = aoaUnified.find((row) => row[1] === 'Organization Total');
+      assert.ok(unifiedTotalRow, 'Sheet 1 includes Organization Total row');
+      for (let colIdx = 3; colIdx < 21; colIdx++) {
+        assert.equal(typeof unifiedTotalRow[colIdx], 'number', `Sheet 1 total column ${colIdx} must be numeric`);
+      }
+      const unifiedFormulaRow = aoaUnified.find((row) => String(row[1] || '').includes('HYPERLINK'));
+      assert.ok(unifiedFormulaRow && String(unifiedFormulaRow[1]).startsWith("'="), 'Sheet 1 neutralizes formula injection');
+      const unifiedDumped = JSON.stringify(aoaUnified);
+      assert.equal(unifiedDumped.includes('9666666666'), false);
+      assert.equal(unifiedDumped.includes('agenta.secret@rec.test'), false);
+
+      // Sheet 2: Preserved 23-column historical activity outcomes export contract
+      const wsHist = wb.Sheets['Historical Activity'];
+      assert.ok(wsHist, 'Historical Activity sheet must exist');
+      const aoaHist: any[][] = xlsx.utils.sheet_to_json(wsHist, { header: 1, defval: '' });
+      const expectedHistHeaders = [
+        'Sr. No.',
+        'Employee Name',
+        'Employee Role',
+        'Total Assigned Leads',
+        'New Leads',
+        'Pending Follow-ups',
+        "Today's Follow-ups",
+        'Future Follow-ups',
+        ...MM_OUTCOME_COLUMNS.map((c) => c.label),
+      ];
+      assert.equal(aoaHist[3].length, 23);
+      assert.deepEqual(aoaHist[3], expectedHistHeaders);
+      const histTotalRow = aoaHist.find((row) => row[1] === 'Organization Total');
+      assert.ok(histTotalRow, 'Sheet 2 includes Organization Total row');
+      for (let colIdx = 3; colIdx < 23; colIdx++) {
+        assert.equal(typeof histTotalRow[colIdx], 'number', `Sheet 2 total column ${colIdx} must be numeric`);
+      }
+      const histFormulaRow = aoaHist.find((row) => String(row[1] || '').includes('HYPERLINK'));
+      assert.ok(histFormulaRow && String(histFormulaRow[1]).startsWith("'="), 'Sheet 2 neutralizes formula injection');
+      const histDumped = JSON.stringify(aoaHist);
+      assert.equal(histDumped.includes('9666666666'), false);
+      assert.equal(histDumped.includes('agenta.secret@rec.test'), false);
+
+      // Strict RBAC checks
       assert.equal((await reqBuffer('/api/v1/marketing-manager/team-performance/export', adminToken)).status, 403);
       assert.equal((await reqBuffer('/api/v1/marketing-manager/team-performance/export', salesToken)).status, 403);
       assert.equal((await reqBuffer('/api/v1/marketing-manager/team-performance/export', mgrToken)).status, 403);

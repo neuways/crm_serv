@@ -28,6 +28,7 @@ import {
   classifyFollowUpBucket,
   CrmPeriodBounds,
   CrmPeriodPreset,
+  extractScheduleDateKey,
   normalizeReportPeriod,
   resolveCrmCalendarPeriodBounds,
 } from '../utils/followUpSchedule.js';
@@ -150,6 +151,7 @@ export interface StageBreakdownMetricsDto {
     junk: number;
     rejected: number;
     bookedOutside: number;
+    bookedBySomeone: number;
     dnc: number;
     otherOutcomes: number;
   };
@@ -182,6 +184,26 @@ export interface TeamPerformanceEmployeeRowDto {
   followUpLeads: number;
   updatedLeads: number;
   pendingFollowUps: number;
+  todaysFollowUps: number;
+  futureFollowUps: number;
+  connected: number;
+  detailsShared: number;
+  meetingPlanned: number;
+  siteVisitPlanned: number;
+  meetingDone: number;
+  siteVisitDone: number;
+  dealDoneCurrent: number;
+  rejected: number;
+  dncCount: number;
+  otherExcludedCount: number;
+  rejectedBreakdown: {
+    junk: number;
+    notInterested: number;
+    dealLost: number;
+    bookedOther: number;
+    bookedBySomeone: number;
+    legacyRejected: number;
+  };
   meetingScheduled: number;
   siteVisitScheduled: number;
   negotiation: number;
@@ -251,7 +273,12 @@ export interface DrilldownLeadRowDto {
   assignedToName: string;
   assignmentDate: string | null;
   currentStage: string;
+  currentStageLabel?: string;
+  parentCategory?: 'PIPELINE' | 'WON' | 'REJECTED' | 'DNC';
+  isRejected?: boolean;
+  rejectionReasonCode?: string | null;
   leadStatus: string;
+  statusLabel?: string;
   lastFollowUpAt: string | null;
   lastFollowUpOutcome: string | null;
   lastUpdatedByName: string | null;
@@ -468,6 +495,7 @@ const emptyStageMetrics = (): StageBreakdownMetricsDto => ({
     junk: 0,
     rejected: 0,
     bookedOutside: 0,
+    bookedBySomeone: 0,
     dnc: 0,
     otherOutcomes: 0,
   },
@@ -1306,6 +1334,8 @@ export class TeamPerformanceService {
       let eligibleCohortCount = 0;
       let dealDoneCount = 0;
       let dealLostCount = 0;
+      let outstandingMeetingCount = 0;
+      let outstandingSiteVisitCount = 0;
 
       // Group pending/today/future follow-up schedule buckets
       const activeTaskByLeadId = new Map<
@@ -1323,9 +1353,7 @@ export class TeamPerformanceService {
           if (linkedLead && isTerminalOrRejectedLead(linkedLead)) continue;
           const bucket = classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, timeZone);
           if (!bucket) continue;
-          const dateKey = t.followUpDate
-            ? new Date(t.followUpDate).toISOString().slice(0, 10)
-            : '';
+          const dateKey = extractScheduleDateKey(t.followUpDate, timeZone) || '';
           const existing = activeTaskByLeadId.get(eid);
           // Prioritize PENDING > TODAY > FUTURE if multiple active tasks somehow exist
           if (
@@ -1421,8 +1449,8 @@ export class TeamPerformanceService {
             );
             if (fallbackBucket === 'PENDING') {
               snapshot.followUpAndActivity.pendingFollowUps += 1;
-              const dStr = new Date(lead.nextFollowUpDate).toISOString().slice(0, 10);
-              if (dStr < todayKey) {
+              const dStr = extractScheduleDateKey(lead.nextFollowUpDate, timeZone) || '';
+              if (dStr && dStr < todayKey) {
                 snapshot.followUpAndActivity.overdueFollowUps += 1;
               }
             } else if (fallbackBucket === 'TODAY') {
@@ -1433,13 +1461,28 @@ export class TeamPerformanceService {
           }
         }
 
-        // Mutually exclusive current stage breakdown
-        const stageBucket = classifyCurrentStageBucket(
-          lead,
-          isUntouchedNew,
-          stageTaskStateByLeadId.get(lid),
-        );
-        snapshot.stageBreakdown.currentStages[stageBucket] += 1;
+        // Mutually exclusive current stage breakdown + independent outstanding appointment counts
+        const resolvedStage = resolveCurrentOperationalStage(lead, {
+          isUntouchedNewLead: isUntouchedNew,
+          taskState: stageTaskStateByLeadId.get(lid),
+        });
+        snapshot.stageBreakdown.currentStages[resolvedStage.bucket] += 1;
+        // Track individual rejection reasons within the Rejected parent category (without double-counting inventory)
+        if (resolvedStage.isRejected) {
+          if (resolvedStage.rejectionReasonCode === 'DEAL_LOST') {
+            snapshot.stageBreakdown.currentStages.dealLost += 1;
+          } else if (resolvedStage.rejectionReasonCode === 'JUNK') {
+            snapshot.stageBreakdown.currentStages.junk += 1;
+          } else if (resolvedStage.rejectionReasonCode === 'NOT_INTERESTED') {
+            snapshot.stageBreakdown.currentStages.notInterested += 1;
+          } else if (resolvedStage.rejectionReasonCode === 'BOOKED_OTHER') {
+            snapshot.stageBreakdown.currentStages.bookedOutside += 1;
+          } else if (resolvedStage.rejectionReasonCode === 'BOOKED_BY_SOMEONE') {
+            snapshot.stageBreakdown.currentStages.bookedBySomeone += 1;
+          }
+        }
+        if (resolvedStage.isOutstandingMeeting) outstandingMeetingCount += 1;
+        if (resolvedStage.isOutstandingSiteVisit) outstandingSiteVisitCount += 1;
         snapshot.stageBreakdown.currentInventoryTotal += 1;
 
         // Deal Done / Deal Lost / Conversion Eligible cohort (period-aware)
@@ -1597,13 +1640,11 @@ export class TeamPerformanceService {
 
       snapshot.followUpAndActivity.uniqueLeadsFollowedUp = followedUpLeadIds.size;
       snapshot.followUpAndActivity.leadsUpdated = updatedLeadIds.size;
-      // Current outstanding scheduled meetings / site visits reconcile strictly with
-      // currentStages (unique eligible active leads), while historicalMilestones preserve
-      // historical period activity counts without corruption.
-      snapshot.followUpAndActivity.meetingScheduled =
-        snapshot.stageBreakdown.currentStages.meetingPlan;
-      snapshot.followUpAndActivity.siteVisitPlanned =
-        snapshot.stageBreakdown.currentStages.siteVisitPlan;
+      // Current outstanding scheduled meetings / site visits are independent from
+      // currentStages.meetingPlan / siteVisitPlan (cancelled appointments keep stage
+      // but are strictly excluded from outstanding counts) and from historicalMilestones.
+      snapshot.followUpAndActivity.meetingScheduled = outstandingMeetingCount;
+      snapshot.followUpAndActivity.siteVisitPlanned = outstandingSiteVisitCount;
 
       // Historical milestones reached across unique leads
       snapshot.stageBreakdown.historicalMilestones = {
@@ -1657,6 +1698,11 @@ export class TeamPerformanceService {
     const tl =
       chain.teamLeader && chain.teamLeader.id !== node.id ? chain.teamLeader : null;
 
+    const cs = snapshot.stageBreakdown.currentStages;
+    const knownRejectedReasons =
+      cs.junk + cs.notInterested + cs.dealLost + cs.bookedOutside + cs.bookedBySomeone;
+    const legacyRejected = Math.max(0, cs.rejected - knownRejectedReasons);
+
     return {
       employeeId: node.id,
       employeeCode: formatEmployeeCode(node.id),
@@ -1670,16 +1716,33 @@ export class TeamPerformanceService {
       reportingTeamLeaderName: tl?.name || null,
       totalCurrentlyAssignedLeads: snapshot.attributionMetrics.totalCurrentlyAssignedLeads,
       selfCreatedLeads: snapshot.attributionMetrics.totalLeadsCreatedByEmployee,
-      newLeads: snapshot.stageBreakdown.currentStages.newLead,
-      followUpLeads:
-        snapshot.stageBreakdown.currentStages.connected +
-        snapshot.stageBreakdown.currentStages.detailsShared +
-        snapshot.stageBreakdown.currentStages.otherOutcomes,
+      newLeads: cs.newLead,
+      followUpLeads: cs.connected + cs.detailsShared + cs.otherOutcomes,
       updatedLeads: snapshot.followUpAndActivity.leadsUpdated,
       pendingFollowUps: snapshot.followUpAndActivity.pendingFollowUps,
-      meetingScheduled: snapshot.stageBreakdown.currentStages.meetingPlan,
-      siteVisitScheduled: snapshot.stageBreakdown.currentStages.siteVisitPlan,
-      negotiation: snapshot.stageBreakdown.currentStages.negotiation,
+      todaysFollowUps: snapshot.followUpAndActivity.todaysFollowUps,
+      futureFollowUps: snapshot.followUpAndActivity.futureFollowUps,
+      connected: cs.connected,
+      detailsShared: cs.detailsShared,
+      meetingPlanned: cs.meetingPlan,
+      siteVisitPlanned: cs.siteVisitPlan,
+      meetingDone: cs.meetingDone,
+      siteVisitDone: cs.siteVisitCompleted,
+      dealDoneCurrent: cs.dealDone,
+      rejected: cs.rejected,
+      dncCount: cs.dnc,
+      otherExcludedCount: cs.otherOutcomes,
+      rejectedBreakdown: {
+        junk: cs.junk,
+        notInterested: cs.notInterested,
+        dealLost: cs.dealLost,
+        bookedOther: cs.bookedOutside,
+        bookedBySomeone: cs.bookedBySomeone,
+        legacyRejected,
+      },
+      meetingScheduled: cs.meetingPlan,
+      siteVisitScheduled: cs.siteVisitPlan,
+      negotiation: cs.negotiation,
       dealDone: snapshot.performanceSummary.dealDone,
       dealLost: snapshot.performanceSummary.dealLost,
       conversionRate: snapshot.performanceSummary.conversionRate,
@@ -2349,7 +2412,11 @@ export class TeamPerformanceService {
           status: { $in: ['PENDING', 'IN_PROGRESS', 'RESCHEDULED'] },
         });
 
-        const seenTaskLeadIds = new Set<string>();
+        // Deduplicate with PENDING > TODAY > FUTURE priority (exact parity with assembleGroupSnapshots)
+        const bestTaskByLead = new Map<
+          string,
+          { bucket: 'PENDING' | 'TODAY' | 'FUTURE'; isOverduePriorDay: boolean }
+        >();
         const activeLeadIds = new Set(
           ownedLeads.filter((l: any) => !isTerminalOrRejectedLead(l)).map((l: any) => toIdStr(l._id) || '')
         );
@@ -2357,27 +2424,41 @@ export class TeamPerformanceService {
         for (const t of activeTasks) {
           const eid = toIdStr(t.enquiryId);
           if (!eid || !activeLeadIds.has(eid)) continue;
-          seenTaskLeadIds.add(eid);
           const b = classifyFollowUpBucket(t.followUpDate, t.followUpTime, now, bounds.timeZone);
-          if (b === 'PENDING') {
+          if (!b) continue;
+          const dStr = extractScheduleDateKey(t.followUpDate, bounds.timeZone) || '';
+          const existing = bestTaskByLead.get(eid);
+          if (
+            !existing ||
+            (existing.bucket !== 'PENDING' && b === 'PENDING') ||
+            (existing.bucket === 'FUTURE' && b === 'TODAY')
+          ) {
+            bestTaskByLead.set(eid, {
+              bucket: b,
+              isOverduePriorDay: b === 'PENDING' && Boolean(dStr && dStr < bounds.todayKey),
+            });
+          }
+        }
+
+        for (const [eid, entry] of bestTaskByLead.entries()) {
+          if (entry.bucket === 'PENDING') {
             pendingBucketLeadIds.add(eid);
-            const dStr = t.followUpDate ? new Date(t.followUpDate).toISOString().slice(0, 10) : '';
-            if (dStr && dStr < bounds.todayKey) overdueBucketLeadIds.add(eid);
-          } else if (b === 'TODAY') {
+            if (entry.isOverduePriorDay) overdueBucketLeadIds.add(eid);
+          } else if (entry.bucket === 'TODAY') {
             todayBucketLeadIds.add(eid);
-          } else if (b === 'FUTURE') {
+          } else if (entry.bucket === 'FUTURE') {
             futureBucketLeadIds.add(eid);
           }
         }
 
         for (const l of ownedLeads) {
           const eid = toIdStr(l._id) || '';
-          if (isTerminalOrRejectedLead(l) || seenTaskLeadIds.has(eid) || !l.nextFollowUpDate) continue;
+          if (isTerminalOrRejectedLead(l) || bestTaskByLead.has(eid) || !l.nextFollowUpDate) continue;
           const b = classifyFollowUpBucket(l.nextFollowUpDate, l.nextFollowUpTime, now, bounds.timeZone);
           if (b === 'PENDING') {
             pendingBucketLeadIds.add(eid);
-            const dStr = new Date(l.nextFollowUpDate).toISOString().slice(0, 10);
-            if (dStr < bounds.todayKey) overdueBucketLeadIds.add(eid);
+            const dStr = extractScheduleDateKey(l.nextFollowUpDate, bounds.timeZone) || '';
+            if (dStr && dStr < bounds.todayKey) overdueBucketLeadIds.add(eid);
           } else if (b === 'TODAY') {
             todayBucketLeadIds.add(eid);
           } else if (b === 'FUTURE') {
@@ -2428,26 +2509,34 @@ export class TeamPerformanceService {
         }
 
         if (metricType === 'OUTCOME_MEETING_SCHEDULED') {
-          return (
-            classifyCurrentStageBucket(
-              lead,
-              newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
-              ownedStageTaskState.get(lid),
-            ) === 'meetingPlan'
-          );
+          return resolveCurrentOperationalStage(lead, {
+            isUntouchedNewLead: newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
+            taskState: ownedStageTaskState.get(lid),
+          }).isOutstandingMeeting;
         }
         if (metricType === 'OUTCOME_SITE_VISIT_PLANNED') {
-          return (
-            classifyCurrentStageBucket(
-              lead,
-              newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
-              ownedStageTaskState.get(lid),
-            ) === 'siteVisitPlan'
-          );
+          return resolveCurrentOperationalStage(lead, {
+            isUntouchedNewLead: newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
+            taskState: ownedStageTaskState.get(lid),
+          }).isOutstandingSiteVisit;
         }
 
         if (metricType.startsWith('STAGE_')) {
           const targetBucketKey = metricType.replace('STAGE_', '');
+          const resolved = resolveCurrentOperationalStage(lead, {
+            isUntouchedNewLead: newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
+            taskState: ownedStageTaskState.get(lid),
+          });
+          if (targetBucketKey === 'REJECTED') return resolved.isRejected;
+          if (targetBucketKey === 'DEAL_LOST') return resolved.stageCode === 'DEAL_LOST';
+          if (targetBucketKey === 'JUNK') return resolved.stageCode === 'JUNK';
+          if (targetBucketKey === 'NOT_INTERESTED') return resolved.stageCode === 'NOT_INTERESTED';
+          if (targetBucketKey === 'BOOKED_OTHER' || targetBucketKey === 'BOOKED_OUTER_SIDE') {
+            return resolved.stageCode === 'BOOKED_OTHER';
+          }
+          if (targetBucketKey === 'BOOKED_BY_SOMEONE') {
+            return resolved.stageCode === 'BOOKED_BY_SOMEONE';
+          }
           const stageMap: Record<string, keyof StageBreakdownMetricsDto['currentStages']> = {
             NEW_LEAD: 'newLead',
             CONNECTED: 'connected',
@@ -2458,24 +2547,13 @@ export class TeamPerformanceService {
             SITE_VISIT_COMPLETED: 'siteVisitCompleted',
             NEGOTIATION: 'negotiation',
             DEAL_DONE: 'dealDone',
-            DEAL_LOST: 'dealLost',
-            NOT_INTERESTED: 'rejected',
-            JUNK: 'junk',
-            REJECTED: 'rejected',
-            BOOKED_OUTER_SIDE: 'bookedOutside',
             DNC: 'dnc',
             OTHER_OUTCOMES: 'otherOutcomes',
             OTHER: 'otherOutcomes',
           };
           const expected = stageMap[targetBucketKey];
           if (!expected) return false;
-          return (
-            classifyCurrentStageBucket(
-              lead,
-              newLeadEligibleIds ? newLeadEligibleIds.has(lid) : undefined,
-              ownedStageTaskState.get(lid),
-            ) === expected
-          );
+          return resolved.bucket === expected;
         }
 
         return false;
@@ -2518,11 +2596,11 @@ export class TeamPerformanceService {
     let rows: DrilldownLeadRowDto[] = dedupedMatchedLeads.map((lead: any) => {
       const lid = toIdStr(lead._id) || '';
       const taskState = matchedStageTaskState.get(lid);
-      const effectiveStage = resolveEffectiveCurrentStageDisplay(
-        lead,
-        matchedNewLeadEligibleIds.has(lid),
+      const resolvedStage = resolveCurrentOperationalStage(lead, {
+        isUntouchedNewLead: matchedNewLeadEligibleIds.has(lid),
         taskState,
-      );
+      });
+      const effectiveStage = resolvedStage.stageCode;
       const effectiveNextDate =
         lead.nextFollowUpDate ||
         taskState?.activeMeetingTask?.followUpDate ||
@@ -2575,7 +2653,12 @@ export class TeamPerformanceService {
         assignedToName: ownerName,
         assignmentDate: assignDate && !isNaN(assignDate.getTime()) ? assignDate.toISOString() : null,
         currentStage: effectiveStage,
+        currentStageLabel: resolvedStage.displayLabel,
+        parentCategory: resolvedStage.parentCategory,
+        isRejected: resolvedStage.isRejected,
+        rejectionReasonCode: resolvedStage.rejectionReasonCode,
         leadStatus: lead.status || 'ACTIVE',
+        statusLabel: resolvedStage.statusLabel,
         lastFollowUpAt: lead.lastFollowUpAt ? new Date(lead.lastFollowUpAt).toISOString() : null,
         lastFollowUpOutcome: lead.lastFollowUpOutcome || null,
         lastUpdatedByName: latestAct?.performedByName || null,
@@ -2628,7 +2711,12 @@ export class TeamPerformanceService {
     }
 
     if (stageFilter && stageFilter !== 'ALL') {
-      rows = rows.filter((r) => r.currentStage.toUpperCase() === stageFilter);
+      const normalizedFilter = stageFilter === 'BOOKED_OUTER_SIDE' ? 'BOOKED_OTHER' : stageFilter;
+      if (normalizedFilter === 'REJECTED') {
+        rows = rows.filter((r) => r.isRejected === true || r.parentCategory === 'REJECTED');
+      } else {
+        rows = rows.filter((r) => r.currentStage.toUpperCase() === normalizedFilter);
+      }
     }
 
     rows.sort((a, b) => {

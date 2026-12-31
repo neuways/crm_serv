@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Request, Response } from 'express';
 import { z } from 'zod';
 import {
@@ -8,7 +9,9 @@ import {
   getAuthCookieOptions,
   getRefreshCookieOptions,
   getClearCookieOptions,
-  getClearRefreshCookieOptions
+  getClearRefreshCookieOptions,
+  logAuthDiagnostic,
+  normalizeRetryAttemptId,
 } from '../services/auth.service.js';
 import { isAllowedOrigin, extractRefererOrigin, parseCookies } from '../middlewares/auth.middleware.js';
 import { isDatabaseError, sanitizeErrorMessage } from '../config/db.js';
@@ -44,6 +47,17 @@ export const changePasswordSchema = z.object({
 
 export class AuthController {
   constructor(private service: AuthService = authService) {}
+
+  private getCorrelationId(req: Request): string {
+    const incoming = req.headers['x-request-id'];
+    if (typeof incoming === 'string') {
+      const trimmed = incoming.trim();
+      if (/^[A-Za-z0-9._:-]{6,80}$/.test(trimmed)) {
+        return trimmed;
+      }
+    }
+    return crypto.randomUUID();
+  }
 
   private getSessionMetadata(req: Request): SessionMetadata {
     const userAgent = typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'].slice(0, 300) : null;
@@ -260,6 +274,12 @@ export class AuthController {
       }
 
       this.clearSessionCookies(req, res);
+      logAuthDiagnostic('password_change_reauth_required', {
+        requestId: this.getCorrelationId(req),
+        status: 200,
+        errorCode: 'SessionReissueFailed',
+        trigger: 'password_change',
+      });
       return res.status(200).json({
         success: true,
         message: 'Password updated successfully. Please sign in again with your new password.',
@@ -367,9 +387,16 @@ export class AuthController {
    * HTTP POST handler for rotating refresh tokens and issuing a fresh access token (/auth/refresh).
    */
   refresh = async (req: Request, res: Response): Promise<Response> => {
+    const requestId = this.getCorrelationId(req);
     try {
       const origin = req.headers.origin || extractRefererOrigin(req.headers.referer);
       if (origin && !isAllowedOrigin(origin)) {
+        logAuthDiagnostic('refresh_csrf_forbidden', {
+          requestId,
+          status: 403,
+          errorCode: 'CsrfForbidden',
+          trigger: 'invalid_origin',
+        });
         return res.status(403).json({
           success: false,
           error: 'Forbidden',
@@ -381,14 +408,25 @@ export class AuthController {
       const rawRefreshToken = cookies[REFRESH_COOKIE_NAME];
 
       if (!rawRefreshToken) {
+        logAuthDiagnostic('refresh_failed', {
+          requestId,
+          status: 401,
+          errorCode: 'RefreshMissing',
+          trigger: 'missing_refresh_cookie',
+        });
         return res.status(401).json({
           success: false,
-          error: 'Unauthorized',
+          error: 'RefreshMissing',
           message: 'Refresh session not found.'
         });
       }
 
-      const result = await this.service.refreshSession(rawRefreshToken, this.getSessionMetadata(req));
+      const retryAttemptId = normalizeRetryAttemptId(req.body?.retryAttemptId);
+      const result = await this.service.refreshSession(
+        rawRefreshToken,
+        this.getSessionMetadata(req),
+        { retryAttemptId, requestId },
+      );
       this.setSessionCookies(req, res, result.token, result.refreshToken, result.refreshTokenExpiresAt);
 
       return res.status(200).json({
@@ -401,8 +439,15 @@ export class AuthController {
         }
       });
     } catch (err: unknown) {
-      const typedErr = err as Error & { statusCode?: number; errorCode?: string };
+      const typedErr = err as Error & { statusCode?: number; errorCode?: string; rotatedAgeMs?: number };
       if (typedErr.statusCode === 409) {
+        logAuthDiagnostic('refresh_conflict', {
+          requestId,
+          status: 409,
+          errorCode: typedErr.errorCode || 'RefreshConflict',
+          trigger: 'concurrent_rotation',
+          rotatedAgeMs: typedErr.rotatedAgeMs,
+        });
         // Recoverable concurrent rotation conflict: DO NOT clear cookies belonging
         // to the winning concurrent refresh request.
         return res.status(409).json({
@@ -413,15 +458,43 @@ export class AuthController {
       }
 
       if (typedErr.statusCode === 401) {
+        const errorCode = typedErr.errorCode || 'Unauthorized';
+        const diagnosticEvent =
+          errorCode === 'RefreshReuseDetected'
+            ? 'REUSE_DETECTED'
+            : errorCode === 'RefreshRevoked'
+              ? 'SessionRevoked'
+              : errorCode === 'RefreshExpired'
+                ? 'RefreshExpired'
+                : errorCode === 'RefreshAbsoluteExpired'
+                  ? 'RefreshAbsoluteExpired'
+                  : errorCode === 'AccountDeactivated'
+                    ? 'AccountDeactivated'
+                    : errorCode === 'RefreshMissing'
+                      ? 'RefreshMissing'
+                      : 'refresh_unauthorized';
+        logAuthDiagnostic(diagnosticEvent, {
+          requestId,
+          status: 401,
+          errorCode,
+          trigger: 'refresh_rejected',
+          rotatedAgeMs: typedErr.rotatedAgeMs,
+        });
         this.clearSessionCookies(req, res);
         return res.status(401).json({
           success: false,
-          error: typedErr.errorCode || 'Unauthorized',
+          error: errorCode,
           message: typedErr.message || 'Session has expired or been revoked.'
         });
       }
 
       if (typedErr.statusCode === 503 || isDatabaseError(err)) {
+        logAuthDiagnostic('DatabaseUnavailable', {
+          requestId,
+          status: 503,
+          errorCode: 'DatabaseUnavailable',
+          trigger: 'database_unavailable',
+        });
         return res.status(503).json({
           success: false,
           error: 'DatabaseUnavailable',
@@ -429,6 +502,12 @@ export class AuthController {
         });
       }
 
+      logAuthDiagnostic('refresh_unexpected_error', {
+        requestId,
+        status: 500,
+        errorCode: 'InternalServerError',
+        trigger: 'unexpected_error',
+      });
       console.error('[AuthController] Unexpected refresh error:', sanitizeErrorMessage(err));
       return res.status(500).json({
         success: false,
@@ -484,6 +563,12 @@ export class AuthController {
 
     await this.service.revokeRefreshTokenByRaw(cookies[REFRESH_COOKIE_NAME], 'LOGOUT').catch(() => undefined);
     this.clearSessionCookies(req, res);
+    logAuthDiagnostic('manual_logout', {
+      requestId: this.getCorrelationId(req),
+      status: 200,
+      errorCode: 'ManualLogout',
+      trigger: 'explicit_logout',
+    });
     return res.status(200).json({
       success: true,
       message: 'Logged out successfully.'

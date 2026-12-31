@@ -384,16 +384,21 @@ async function runTests() {
     const hm = details.personal.stageBreakdown.historicalMilestones;
 
     check(
-      fu.meetingScheduled === 3 && st.meetingPlan === 3,
-      `01. Current Meeting Scheduled count is 3 unique valid leads (got fu=${fu.meetingScheduled}, stage=${st.meetingPlan})`,
+      fu.meetingScheduled === 3 && st.meetingPlan === 4,
+      `01. Current Meeting Scheduled outstanding=3, Meeting Planned stage=4 incl. cancelled (got fu=${fu.meetingScheduled}, stage=${st.meetingPlan})`,
     );
     check(
       fu.siteVisitPlanned === 1 && st.siteVisitPlan === 1,
       `02. Current Site Visit Planned count is 1 unique valid lead (got fu=${fu.siteVisitPlanned}, stage=${st.siteVisitPlan})`,
     );
     check(
-      st.meetingDone === 1 && st.negotiation === 1 && st.dealDone === 1 && st.dealLost === 1 && st.rejected === 2 && st.notInterested === 0,
-      `03. Mutually exclusive current stages resolve completed/negotiation/dealDone/dealLost/rejected accurately with NOT_INTERESTED merged into REJECTED (got ${JSON.stringify(st)})`,
+      st.meetingDone === 1 &&
+        st.negotiation === 1 &&
+        st.dealDone === 1 &&
+        st.dealLost === 1 &&
+        st.notInterested === 1 &&
+        st.rejected === 3,
+      `03. Mutually exclusive current stages count Rejected parent=3 (NOT_INTERESTED=1, DEAL_LOST=1, legacy=1) without double-counting (got ${JSON.stringify(st)})`,
     );
     check(
       hm.meetingScheduled === 9 && fu.totalFollowUpActivities === 10,
@@ -429,12 +434,13 @@ async function runTests() {
       { period: 'month', metricType: 'OUTCOME_SITE_VISIT_PLANNED', page: 1, limit: 10 },
     );
     check(
-      drillStageMeeting.pagination.total === 3 &&
-        JSON.stringify(drillStageMeeting.leads.map((l) => l.leadId).sort()) === JSON.stringify(expectedMeetingIds) &&
+      drillStageMeeting.pagination.total === 4 &&
+        expectedMeetingIds.every((id) => drillStageMeeting.leads.some((l) => l.leadId === id)) &&
+        drillStageMeeting.leads.some((l) => l.leadId === mCancelled._id.toString()) &&
         drillSv.pagination.total === 1 &&
         drillSv.leads[0].leadId === svValidStaleStage._id.toString() &&
         drillSv.leads[0].currentStage === 'SITE_VISIT_PLAN',
-      '07. STAGE_MEETING_PLAN and OUTCOME_SITE_VISIT_PLANNED reconcile identically with stale FOLLOW_UP resolved',
+      '07. STAGE_MEETING_PLAN includes cancelled (4 per Rule E) while OUTCOME_SITE_VISIT_PLANNED reconciles identically (1)',
     );
 
     // 4. Historical milestone drill-down preserves all 9 leads with ACCURATE resolved currentStage!
@@ -447,12 +453,13 @@ async function runTests() {
     check(
       drillMilestone.pagination.total === 9 &&
         stageByLead.get(mValidStaleStage._id.toString()) === 'MEETING_PLAN' &&
+        stageByLead.get(mCancelled._id.toString()) === 'MEETING_PLAN' &&
         stageByLead.get(mCompleted._id.toString()) === 'MEETING_DONE' &&
-        stageByLead.get(mRejected._id.toString()) === 'REJECTED' &&
+        stageByLead.get(mRejected._id.toString()) === 'NOT_INTERESTED' &&
         stageByLead.get(mDealDone._id.toString()) === 'DEAL_DONE' &&
         stageByLead.get(mDealLost._id.toString()) === 'DEAL_LOST' &&
         stageByLead.get(mHistoricalOnly._id.toString()) === 'CONNECTED',
-      '08. Historical milestone drill-down preserves all 9 leads while resolving exact currentStage for each',
+      '08. Historical milestone drill-down preserves all 9 leads while resolving exact currentStage (specific rejection reason + Rule E)',
     );
 
     // 5. Pagination AFTER stage filtering
@@ -475,17 +482,19 @@ async function runTests() {
       '09. Stage filtering and deduplication execute BEFORE pagination (total=3, p1=2, p2=1 distinct)',
     );
 
-    // 6. Legacy CLOSED without closureType resolves to REJECTED
+    // 6. Legacy CLOSED without closureType resolves to REJECTED; stage=REJECTED matches all 3 rejected leads
     const drillClosed = await teamPerformanceService.getEmployeeDrilldown(
       adminActor,
       agentId.toString(),
       { period: 'month', metricType: 'CLOSED_LEADS', stage: 'REJECTED', page: 1, limit: 10 },
     );
     check(
-      drillClosed.pagination.total === 2 &&
+      drillClosed.pagination.total === 3 &&
         drillClosed.leads.some((l) => l.leadId === mClosedLegacyNoType._id.toString()) &&
-        drillClosed.leads.some((l) => l.leadId === mRejected._id.toString()),
-      '10. CLOSED lead without closureType resolves to REJECTED and matches stage=REJECTED filter',
+        drillClosed.leads.some((l) => l.leadId === mRejected._id.toString()) &&
+        drillClosed.leads.some((l) => l.leadId === mDealLost._id.toString()) &&
+        drillClosed.leads.every((l) => l.isRejected === true && l.parentCategory === 'REJECTED'),
+      '10. stage=REJECTED matches all 3 rejected leads (legacy REJECTED, NOT_INTERESTED, DEAL_LOST)',
     );
 
     // 7. History timeline preserved
@@ -664,12 +673,12 @@ async function runTests() {
     );
     check(
       nineDetails.personal.followUpAndActivity.meetingScheduled === 2 &&
-        nineDetails.personal.stageBreakdown.currentStages.meetingPlan === 2 &&
+        nineDetails.personal.stageBreakdown.currentStages.meetingPlan === 3 &&
         nineDetails.personal.stageBreakdown.historicalMilestones.meetingScheduled === 9 &&
         nineDrillCurrent.pagination.total === 2 &&
         JSON.stringify(nineDrillCurrent.leads.map((l) => l.leadId).sort()) === JSON.stringify(expectedTwoIds) &&
         nineDrillCurrent.leads.every((l) => l.currentStage === 'MEETING_PLAN' && l.matchedActivityCount === undefined),
-      '14. 9-lead fixture: Current Meeting Scheduled = 2 (incl. reminder NO_ANSWER with active task), historical = 9',
+      '14. 9-lead fixture: Current Meeting Scheduled outstanding = 2, Meeting Planned stage = 3 (incl. cancelled), historical = 9',
     );
 
     const nineDrillMilestone = await teamPerformanceService.getEmployeeDrilldown(
@@ -682,13 +691,14 @@ async function runTests() {
       nineDrillMilestone.pagination.total === 9 &&
         nineTpStage.get(fValid1._id.toString()) === 'MEETING_PLAN' &&
         nineTpStage.get(fValid2Reminder._id.toString()) === 'MEETING_PLAN' &&
-        nineTpStage.get(fRejected1._id.toString()) === 'REJECTED' &&
+        nineTpStage.get(fCancelled._id.toString()) === 'MEETING_PLAN' &&
+        nineTpStage.get(fRejected1._id.toString()) === 'NOT_INTERESTED' &&
         nineTpStage.get(fRejected2._id.toString()) === 'REJECTED' &&
         nineTpStage.get(fCompleted._id.toString()) === 'MEETING_DONE' &&
-        nineTpStage.get(fCallbackReplaced._id.toString()) === 'CALL_BACK_REQUESTED' &&
-        nineTpStage.get(fNoAnswerRetry._id.toString()) === 'NO_ANSWER' &&
+        nineTpStage.get(fCallbackReplaced._id.toString()) === 'CONNECTED' &&
+        nineTpStage.get(fNoAnswerRetry._id.toString()) === 'CONNECTED' &&
         nineTpStage.get(fDealDone._id.toString()) === 'DEAL_DONE',
-      '15. 9-lead fixture: Team Performance milestone resolves exact live stages (NOT_INTERESTED merged to REJECTED, CALL_BACK_REQUESTED & NO_ANSWER preserved)',
+      '15. 9-lead fixture: Rule A/D/E resolve exact stages (NOT_INTERESTED, legacy REJECTED, cancelled MEETING_PLAN, callback/no-answer -> CONNECTED)',
     );
 
     // Marketing Manager: Team Performance Matrix live current stages vs historical outcomes
@@ -706,15 +716,16 @@ async function runTests() {
     check(
       Boolean(mmAgentRow) &&
         mmAgentRow!.currentStages.meetingScheduled === 2 &&
+        mmAgentRow!.currentStages.meetingPlan === 3 &&
         mmMatrix.grandTotal.currentStages.meetingScheduled === 2 &&
         mmDashSummary.currentMeetingScheduled === 2 &&
         mmAgentRow!.outcomes.MEETING_SCHEDULED === 9 &&
         mmAgentRow!.currentStages.rejected === 2 &&
+        mmAgentRow!.currentStages.notInterested === 1 &&
         mmAgentRow!.currentStages.meetingDone === 1 &&
-        mmAgentRow!.currentStages.callBackRequested === 1 &&
-        mmAgentRow!.currentStages.noAnswer === 1 &&
+        mmAgentRow!.currentStages.connected === 2 &&
         mmAgentRow!.currentStages.dealDone === 1,
-      '16. Marketing Manager live currentStages.meetingScheduled=2 (grandTotal=2, dashboard=2), rejected=2 (merged), historical outcomes.MEETING_SCHEDULED=9',
+      '16. Marketing Manager live meetingScheduled=2, meetingPlan=3 (Rule E), rejected=2 (notInterested=1), connected=2 (Rule A), historical=9',
     );
 
     // Marketing Manager CURRENT_MEETING_SCHEDULED drill-down (employee, TEAM_TOTAL & ALL)
@@ -764,7 +775,7 @@ async function runTests() {
       '17. MM CURRENT_MEETING_SCHEDULED drill-down (employee, team, org) = 2 exact unique IDs, 0 rejected/closed, 0 duplicates, masked PII',
     );
 
-    // Equivalent MM CURRENT_REJECTED, CURRENT_CALL_BACK_REQUESTED, CURRENT_NO_ANSWER drill-downs match counts
+    // Equivalent MM CURRENT_REJECTED, CURRENT_NOT_INTERESTED, CURRENT_CONNECTED, CURRENT_MEETING_PLAN drill-downs
     const mmCurRejected = await marketingManagerService.getStageDrilldown(mmActor, {
       employeeId: agentId.toString(),
       metric: 'CURRENT_REJECTED',
@@ -772,16 +783,23 @@ async function runTests() {
       startDate: '2026-12-25',
       endDate: '2026-12-30',
     });
-    const mmCurCb = await marketingManagerService.getStageDrilldown(mmActor, {
+    const mmCurNotInt = await marketingManagerService.getStageDrilldown(mmActor, {
       employeeId: agentId.toString(),
-      metric: 'CURRENT_CALL_BACK_REQUESTED',
+      metric: 'CURRENT_NOT_INTERESTED',
       period: 'custom',
       startDate: '2026-12-25',
       endDate: '2026-12-30',
     });
-    const mmCurNa = await marketingManagerService.getStageDrilldown(mmActor, {
+    const mmCurConnected = await marketingManagerService.getStageDrilldown(mmActor, {
       employeeId: agentId.toString(),
-      metric: 'CURRENT_NO_ANSWER',
+      metric: 'CURRENT_CONNECTED',
+      period: 'custom',
+      startDate: '2026-12-25',
+      endDate: '2026-12-30',
+    });
+    const mmCurMeetingPlan = await marketingManagerService.getStageDrilldown(mmActor, {
+      employeeId: agentId.toString(),
+      metric: 'CURRENT_MEETING_PLAN',
       period: 'custom',
       startDate: '2026-12-25',
       endDate: '2026-12-30',
@@ -791,12 +809,15 @@ async function runTests() {
     check(
       mmCurRejected.total === 2 &&
         JSON.stringify(mmCurRejectedIds) === JSON.stringify(expectedRejectedIds) &&
-        mmCurRejected.rows.every((r) => r.currentStage === 'REJECTED') &&
-        mmCurCb.total === 1 &&
-        mmCurCb.rows[0].id === fCallbackReplaced._id.toString() &&
-        mmCurNa.total === 1 &&
-        mmCurNa.rows[0].id === fNoAnswerRetry._id.toString(),
-      '18. MM CURRENT_REJECTED (merged=2), CURRENT_CALL_BACK_REQUESTED (1), and CURRENT_NO_ANSWER (1) drill-downs reconcile 1:1 with live counts',
+        mmCurRejected.rows.every((r) => r.isRejected === true) &&
+        mmCurNotInt.total === 1 &&
+        mmCurNotInt.rows[0].id === fRejected1._id.toString() &&
+        mmCurNotInt.rows[0].currentStage === 'NOT_INTERESTED' &&
+        mmCurConnected.total === 2 &&
+        mmCurConnected.rows.some((r) => r.id === fCallbackReplaced._id.toString() && r.lastFollowUpOutcome === 'CALL_BACK_REQUESTED') &&
+        mmCurConnected.rows.some((r) => r.id === fNoAnswerRetry._id.toString() && r.lastFollowUpOutcome === 'NO_ANSWER') &&
+        mmCurMeetingPlan.total === 3,
+      '18. MM CURRENT_REJECTED (2), CURRENT_NOT_INTERESTED (1), CURRENT_CONNECTED (2, Rule A), and CURRENT_MEETING_PLAN (3, Rule E) reconcile 1:1',
     );
 
     // Historical Marketing Manager Stage Drilldown: preserved separately (9) with resolved live currentStage!
@@ -816,13 +837,14 @@ async function runTests() {
         mmStageDrill.rows.every((r) => r.mobile === '**********' && r.email === '****') &&
         mmStageById.get(fValid1._id.toString()) === 'MEETING_PLAN' &&
         mmStageById.get(fValid2Reminder._id.toString()) === 'MEETING_PLAN' &&
-        mmStageById.get(fRejected1._id.toString()) === 'REJECTED' &&
+        mmStageById.get(fCancelled._id.toString()) === 'MEETING_PLAN' &&
+        mmStageById.get(fRejected1._id.toString()) === 'NOT_INTERESTED' &&
         mmStageById.get(fRejected2._id.toString()) === 'REJECTED' &&
         mmStageById.get(fCompleted._id.toString()) === 'MEETING_DONE' &&
-        mmStageById.get(fCallbackReplaced._id.toString()) === 'CALL_BACK_REQUESTED' &&
-        mmStageById.get(fNoAnswerRetry._id.toString()) === 'NO_ANSWER' &&
+        mmStageById.get(fCallbackReplaced._id.toString()) === 'CONNECTED' &&
+        mmStageById.get(fNoAnswerRetry._id.toString()) === 'CONNECTED' &&
         mmStageById.get(fDealDone._id.toString()) === 'DEAL_DONE',
-      '19. MM historical MEETING_SCHEDULED drill-down stays 9 (isOutcomeDrilldown=true), masks PII, and resolves NOT_INTERESTED/CLOSED to REJECTED',
+      '19. MM historical MEETING_SCHEDULED drill-down stays 9 (isOutcomeDrilldown=true), masks PII, and resolves exact live stages',
     );
 
     // Equivalent MM CURRENT_SITE_VISIT_PLANNED counter & drill-down verification (Sub-suite A fixture)
@@ -884,11 +906,11 @@ async function runTests() {
     const mmWlById = new Map(mmWorkloadFuture.rows.map((r) => [r.id, r]));
     check(
       mmWlById.get(fValid1._id.toString())?.currentStage === 'MEETING_PLAN' &&
-        mmWlById.get(fValid1._id.toString())?.currentStageLabel === 'Meeting Scheduled' &&
+        mmWlById.get(fValid1._id.toString())?.currentStageLabel === 'Meeting Planned' &&
         mmWlById.get(fValid2Reminder._id.toString())?.currentStage === 'MEETING_PLAN' &&
-        mmWlById.get(fCallbackReplaced._id.toString())?.currentStage === 'CALL_BACK_REQUESTED' &&
-        mmWlById.get(fNoAnswerRetry._id.toString())?.currentStage === 'NO_ANSWER',
-      '21. Marketing Manager workload details resolve live currentStage & label (Meeting Scheduled / Call Back Requested / No Answer)',
+        mmWlById.get(fCallbackReplaced._id.toString())?.currentStage === 'CONNECTED' &&
+        mmWlById.get(fNoAnswerRetry._id.toString())?.currentStage === 'CONNECTED',
+      '21. Marketing Manager workload details resolve live currentStage & label (Meeting Planned / Connected & Discussed)',
     );
 
     // =========================================================================
@@ -1008,15 +1030,16 @@ async function runTests() {
       });
       check(
         det.personal.followUpAndActivity.meetingScheduled === 2 &&
+          det.personal.stageBreakdown.currentStages.meetingPlan === 3 &&
           det.personal.stageBreakdown.currentStages.rejected === 2 &&
-          det.personal.stageBreakdown.currentStages.notInterested === 0 &&
+          det.personal.stageBreakdown.currentStages.notInterested === 2 &&
           det.personal.followUpAndActivity.notInterested === 2 &&
           meetDrill.pagination.total === 2 &&
           JSON.stringify(meetDrill.leads.map((l) => l.leadId).sort()) === JSON.stringify(expectedSubCMeetings) &&
           rejDrill.pagination.total === 2 &&
           JSON.stringify(rejDrill.leads.map((l) => l.leadId).sort()) === JSON.stringify(expectedSubCRejected) &&
-          rejDrill.leads.every((l) => l.currentStage === 'REJECTED'),
-        `22-${roleName}. NOT_INTERESTED merges to REJECTED (2), historical NOT_INTERESTED=2 preserved, meetings=2 (overdue+future, excl. CALL/cancelled/NI)`,
+          rejDrill.leads.every((l) => l.currentStage === 'NOT_INTERESTED' && l.isRejected === true && l.parentCategory === 'REJECTED'),
+        `22-${roleName}. NOT_INTERESTED rolls into REJECTED parent (2) with visible reason=NOT_INTERESTED, meetings outstanding=2 (stage=3 incl. cancelled)`,
       );
     }
 
@@ -1058,15 +1081,18 @@ async function runTests() {
     });
     check(
       mmSubCRow.currentStages.meetingScheduled === 2 &&
+        mmSubCRow.currentStages.meetingPlan === 3 &&
         mmSubCRow.currentStages.rejected === 2 &&
+        mmSubCRow.currentStages.notInterested === 2 &&
         mmSubCRow.outcomes.NOT_INTERESTED === 2 &&
         mmSubCMeet.total === 2 &&
         JSON.stringify(mmSubCMeet.rows.map((r) => r.id).sort()) === JSON.stringify(expectedSubCMeetings) &&
         mmSubCRej.total === 2 &&
         mmSubCRejAlias.total === 2 &&
         JSON.stringify(mmSubCRej.rows.map((r) => r.id).sort()) === JSON.stringify(expectedSubCRejected) &&
+        mmSubCRejAlias.rows.every((r) => r.currentStage === 'NOT_INTERESTED' && r.isRejected === true) &&
         !mmSubCFuture.rows.some((r) => r.id === niActiveLead._id.toString() || r.id === niClosedLead._id.toString()),
-      '23. MARKETING_MANAGER: NOT_INTERESTED merged to REJECTED (2), excluded from workload, CURRENT_MEETING_SCHEDULED=2 (overdue+future), historical NOT_INTERESTED=2 preserved',
+      '23. MARKETING_MANAGER: NOT_INTERESTED inside REJECTED parent (2), excluded from workload, CURRENT_MEETING_SCHEDULED=2, historical NOT_INTERESTED=2 preserved',
     );
 
     console.log(`\n=========================================================================`);

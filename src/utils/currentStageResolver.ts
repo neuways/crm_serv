@@ -31,24 +31,30 @@ export type CanonicalStageBucket =
 
 export type CanonicalOperationalStageCode =
   | 'NEW_LEAD'
-  | 'FOLLOW_UP'
-  | 'NO_ANSWER'
-  | 'SWITCHED_OFF'
-  | 'CALL_BACK_REQUESTED'
   | 'CONNECTED'
   | 'DETAILS_SHARED'
   | 'MEETING_PLAN'
-  | 'MEETING_DONE'
   | 'SITE_VISIT_PLAN'
+  | 'MEETING_DONE'
   | 'SITE_VISIT_COMPLETED'
   | 'NEGOTIATION'
   | 'DEAL_DONE'
-  | 'DEAL_LOST'
-  | 'NOT_INTERESTED'
   | 'JUNK'
+  | 'NOT_INTERESTED'
+  | 'DEAL_LOST'
+  | 'BOOKED_OTHER'
+  | 'BOOKED_BY_SOMEONE'
   | 'REJECTED'
-  | 'BOOKED_OUTER_SIDE'
   | 'DNC';
+
+export type CanonicalRejectionReasonCode =
+  | 'JUNK'
+  | 'NOT_INTERESTED'
+  | 'DEAL_LOST'
+  | 'BOOKED_OTHER'
+  | 'BOOKED_BY_SOMEONE';
+
+export type CanonicalParentCategory = 'PIPELINE' | 'WON' | 'REJECTED' | 'DNC';
 
 export type CanonicalMmStageKey =
   | 'NEW_NO_INTERACTION'
@@ -80,8 +86,27 @@ export interface ResolvedOperationalStage {
   stageCode: CanonicalOperationalStageCode;
   displayLabel: string;
   mmStageKey: CanonicalMmStageKey;
+  parentCategory: CanonicalParentCategory;
+  isRejected: boolean;
+  rejectionReasonCode: CanonicalRejectionReasonCode | null;
+  statusLabel: 'Active' | 'Deal Done' | 'Rejected' | 'DNC';
   isOutstandingMeeting: boolean;
   isOutstandingSiteVisit: boolean;
+}
+
+export const REJECTED_STAGE_CODES = new Set<string>([
+  'JUNK',
+  'NOT_INTERESTED',
+  'DEAL_LOST',
+  'BOOKED_OTHER',
+  'BOOKED_BY_SOMEONE',
+  'BOOKED_OUTER_SIDE',
+  'REJECTED',
+]);
+
+export function isRejectedStageCode(code?: string | null): boolean {
+  const normalized = String(code || '').trim().toUpperCase().replace(/\s+/g, '_');
+  return REJECTED_STAGE_CODES.has(normalized);
 }
 
 export const ACTIVE_FOLLOW_UP_TASK_STATUSES = new Set([
@@ -264,6 +289,62 @@ function normalizeOutcomeUpper(raw?: unknown): string {
   return typeof raw === 'string' ? raw.trim().toUpperCase() : '';
 }
 
+function hasJourneyMilestone(lead: any, key: string): boolean {
+  if (!Array.isArray(lead?.journeyMilestones)) return false;
+  return lead.journeyMilestones.some(
+    (m: any) => String(m?.key || '').trim().toUpperCase() === key
+  );
+}
+
+function hasNegotiationData(lead: any): boolean {
+  const neg = lead?.negotiation;
+  if (!neg || typeof neg !== 'object') return false;
+  return Boolean(
+    neg.updatedAt ||
+      (neg.quotedPrice !== undefined && neg.quotedPrice !== null) ||
+      (neg.customerOfferedPrice !== undefined && neg.customerOfferedPrice !== null) ||
+      (neg.finalNegotiatedAmount !== undefined && neg.finalNegotiatedAmount !== null)
+  );
+}
+
+function hasStageSiteVisitEvidence(lead: any, taskState?: LeadStageTaskState): boolean {
+  if (taskState?.activeSiteVisitTask) return true;
+  if (isMilestoneCompleted(lead?.siteVisitPlan)) return false;
+  if (isMilestoneCancelled(lead?.siteVisitPlan)) return true; // Rule E: cancelled keeps stage
+  if (
+    lead?.siteVisitPlan &&
+    (lead.siteVisitPlan.siteVisitDate ||
+      lead.siteVisitPlan.visitDate ||
+      lead.siteVisitPlan.status === 'SCHEDULED')
+  ) {
+    return true;
+  }
+  const outcome = normalizeOutcomeUpper(lead?.lastFollowUpOutcome);
+  return (
+    lead?.currentStage === 'SITE_VISIT_PLAN' ||
+    outcome === 'SITE_VISIT_PLANNED' ||
+    hasJourneyMilestone(lead, 'SITE_VISIT_PLANNED')
+  );
+}
+
+function hasStageMeetingEvidence(lead: any, taskState?: LeadStageTaskState): boolean {
+  if (taskState?.activeMeetingTask) return true;
+  if (isMilestoneCompleted(lead?.meetingPlan)) return false;
+  if (isMilestoneCancelled(lead?.meetingPlan)) return true; // Rule E: cancelled keeps stage
+  if (
+    lead?.meetingPlan &&
+    (lead.meetingPlan.meetingDate || lead.meetingPlan.status === 'SCHEDULED')
+  ) {
+    return true;
+  }
+  const outcome = normalizeOutcomeUpper(lead?.lastFollowUpOutcome);
+  return (
+    lead?.currentStage === 'MEETING_PLAN' ||
+    outcome === 'MEETING_SCHEDULED' ||
+    hasJourneyMilestone(lead, 'MEETING_SCHEDULED')
+  );
+}
+
 function hasValidActiveSiteVisit(lead: any, taskState?: LeadStageTaskState): boolean {
   if (taskState?.activeSiteVisitTask) return true;
   if (taskState?.hasAnySiteVisitTask) return false;
@@ -301,30 +382,140 @@ function hasValidActiveMeeting(lead: any, taskState?: LeadStageTaskState): boole
 }
 
 export const STAGE_DISPLAY_LABELS: Record<CanonicalOperationalStageCode, string> = {
-  NEW_LEAD: 'New Lead',
-  FOLLOW_UP: 'Follow-up',
-  NO_ANSWER: 'No Answer',
-  SWITCHED_OFF: 'Switched Off',
-  CALL_BACK_REQUESTED: 'Call Back Requested',
+  NEW_LEAD: 'New',
   CONNECTED: 'Connected & Discussed',
   DETAILS_SHARED: 'Details Shared',
-  MEETING_PLAN: 'Meeting Scheduled',
-  MEETING_DONE: 'Meeting Done',
+  MEETING_PLAN: 'Meeting Planned',
   SITE_VISIT_PLAN: 'Site Visit Planned',
+  MEETING_DONE: 'Meeting Done',
   SITE_VISIT_COMPLETED: 'Site Visit Done',
   NEGOTIATION: 'Negotiation',
   DEAL_DONE: 'Deal Done',
-  DEAL_LOST: 'Deal Lost',
-  NOT_INTERESTED: 'Not Interested',
   JUNK: 'Junk',
+  NOT_INTERESTED: 'Not Interested',
+  DEAL_LOST: 'Deal Lost',
+  BOOKED_OTHER: 'Booked Other',
+  BOOKED_BY_SOMEONE: 'Booked by Someone',
   REJECTED: 'Rejected',
-  BOOKED_OUTER_SIDE: 'Booked in Outer Side',
   DNC: 'Do Not Contact',
 };
+
+function resolveRejectedReasonStage(lead: any): ResolvedOperationalStage {
+  const outcome = normalizeOutcomeUpper(lead?.lastFollowUpOutcome);
+  const ct = normalizeOutcomeUpper(lead?.rejection?.closureType);
+  const reason = String(lead?.rejection?.reason || '').trim();
+
+  // 1. Deal Lost
+  if (ct === 'DEAL_LOST' || outcome === 'DEAL_LOST') {
+    return {
+      bucket: 'rejected',
+      stageCode: 'DEAL_LOST',
+      displayLabel: STAGE_DISPLAY_LABELS.DEAL_LOST,
+      mmStageKey: 'DEAL_LOST',
+      parentCategory: 'REJECTED',
+      isRejected: true,
+      rejectionReasonCode: 'DEAL_LOST',
+      statusLabel: 'Rejected',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+  // 2. Junk
+  if (ct === 'JUNK' || outcome === 'JUNK' || /\bjunk\b/i.test(reason)) {
+    return {
+      bucket: 'rejected',
+      stageCode: 'JUNK',
+      displayLabel: STAGE_DISPLAY_LABELS.JUNK,
+      mmStageKey: 'JUNK',
+      parentCategory: 'REJECTED',
+      isRejected: true,
+      rejectionReasonCode: 'JUNK',
+      statusLabel: 'Rejected',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+  // 3. Booked by Someone (explicit closureType or reason match — never invent historical reasons)
+  if (
+    ct === 'BOOKED_BY_SOMEONE' ||
+    /booked\s*by\s*someone|external\s*broker/i.test(reason)
+  ) {
+    return {
+      bucket: 'rejected',
+      stageCode: 'BOOKED_BY_SOMEONE',
+      displayLabel: STAGE_DISPLAY_LABELS.BOOKED_BY_SOMEONE,
+      mmStageKey: 'BOOKED_OUTER_SIDE',
+      parentCategory: 'REJECTED',
+      isRejected: true,
+      rejectionReasonCode: 'BOOKED_BY_SOMEONE',
+      statusLabel: 'Rejected',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+  // 4. Booked Other
+  if (
+    ct === 'BOOKED_OTHER' ||
+    ct === 'BOOKED_OUTER_SIDE' ||
+    outcome === 'BOOKED_OTHER' ||
+    outcome === 'BOOKED_OUTER_SIDE' ||
+    /booked\s*other|booked\s*in\s*outer\s*side|another\s*builder/i.test(reason)
+  ) {
+    return {
+      bucket: 'rejected',
+      stageCode: 'BOOKED_OTHER',
+      displayLabel: STAGE_DISPLAY_LABELS.BOOKED_OTHER,
+      mmStageKey: 'BOOKED_OUTER_SIDE',
+      parentCategory: 'REJECTED',
+      isRejected: true,
+      rejectionReasonCode: 'BOOKED_OTHER',
+      statusLabel: 'Rejected',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+  // 5. Not Interested
+  if (outcome === 'NOT_INTERESTED' || /not\s*interested/i.test(reason)) {
+    return {
+      bucket: 'rejected',
+      stageCode: 'NOT_INTERESTED',
+      displayLabel: STAGE_DISPLAY_LABELS.NOT_INTERESTED,
+      mmStageKey: 'NOT_INTERESTED',
+      parentCategory: 'REJECTED',
+      isRejected: true,
+      rejectionReasonCode: 'NOT_INTERESTED',
+      statusLabel: 'Rejected',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+  // Legacy fallback without reliable specific rejection reason
+  return {
+    bucket: 'rejected',
+    stageCode: 'REJECTED',
+    displayLabel: STAGE_DISPLAY_LABELS.REJECTED,
+    mmStageKey: 'NOT_INTERESTED',
+    parentCategory: 'REJECTED',
+    isRejected: true,
+    rejectionReasonCode: null,
+    statusLabel: 'Rejected',
+    isOutstandingMeeting: false,
+    isOutstandingSiteVisit: false,
+  };
+}
 
 /**
  * Resolves the authoritative current operational stage of an enquiry across ALL roles
  * (ADMIN, MANAGER, TEAM_LEADER, SALES, MARKETING_MANAGER).
+ *
+ * Strictly enforces:
+ *  - Exactly 9 Current Sales Stages (New, Connected & Discussed, Details Shared,
+ *    Meeting Planned, Site Visit Planned, Meeting Done, Site Visit Done, Negotiation, Deal Done)
+ *  - Rejected parent category with 5 specific visible reasons (Junk, Not Interested,
+ *    Deal Lost, Booked Other, Booked by Someone) + legacy Rejected fallback
+ *  - Rule A: NEW + NO_ANSWER/SWITCHED_OFF/CALL_BACK_REQUESTED -> Connected & Discussed
+ *  - Rule B: Unsuccessful calls never downgrade advanced stages
+ *  - Rule E: Cancelled appointments preserve stage while excluding from outstanding counts
  */
 export function resolveCurrentOperationalStage(
   lead: any,
@@ -347,6 +538,10 @@ export function resolveCurrentOperationalStage(
       stageCode: 'DEAL_DONE',
       displayLabel: STAGE_DISPLAY_LABELS.DEAL_DONE,
       mmStageKey: 'DEAL_DONE',
+      parentCategory: 'WON',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Deal Done',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
@@ -359,12 +554,16 @@ export function resolveCurrentOperationalStage(
       stageCode: 'DNC',
       displayLabel: STAGE_DISPLAY_LABELS.DNC,
       mmStageKey: 'NOT_INTERESTED',
+      parentCategory: 'DNC',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'DNC',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
   }
 
-  // 3. Terminal Closed / Deal Lost / Junk / Outer Side / Rejected (NOT_INTERESTED merged into REJECTED)
+  // 3. Rejected Parent Category (Rule D — all 5 specific reasons + legacy fallback)
   const isClosedOrRejected =
     lead?.status === 'CLOSED' ||
     Boolean(lead?.rejection?.closureType) ||
@@ -374,115 +573,121 @@ export function resolveCurrentOperationalStage(
     outcome === 'JUNK' ||
     outcome === 'BOOKED_OUTER_SIDE';
   if (isClosedOrRejected) {
-    const ct = normalizeOutcomeUpper(lead?.rejection?.closureType);
-    if (ct === 'DEAL_LOST' || outcome === 'DEAL_LOST') {
-      return {
-        bucket: 'dealLost',
-        stageCode: 'DEAL_LOST',
-        displayLabel: STAGE_DISPLAY_LABELS.DEAL_LOST,
-        mmStageKey: 'DEAL_LOST',
-        isOutstandingMeeting: false,
-        isOutstandingSiteVisit: false,
-      };
-    }
-    if (ct === 'JUNK' || outcome === 'JUNK') {
-      return {
-        bucket: 'junk',
-        stageCode: 'JUNK',
-        displayLabel: STAGE_DISPLAY_LABELS.JUNK,
-        mmStageKey: 'JUNK',
-        isOutstandingMeeting: false,
-        isOutstandingSiteVisit: false,
-      };
-    }
-    if (ct === 'BOOKED_OUTER_SIDE' || outcome === 'BOOKED_OUTER_SIDE') {
-      return {
-        bucket: 'bookedOutside',
-        stageCode: 'BOOKED_OUTER_SIDE',
-        displayLabel: STAGE_DISPLAY_LABELS.BOOKED_OUTER_SIDE,
-        mmStageKey: 'BOOKED_OUTER_SIDE',
-        isOutstandingMeeting: false,
-        isOutstandingSiteVisit: false,
-      };
-    }
-    // Approved CRM rule: NOT_INTERESTED -> REJECTED, REJECTED -> REJECTED, legacy CLOSED -> REJECTED
-    return {
-      bucket: 'rejected',
-      stageCode: 'REJECTED',
-      displayLabel: STAGE_DISPLAY_LABELS.REJECTED,
-      mmStageKey: 'NOT_INTERESTED',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
+    return resolveRejectedReasonStage(lead);
   }
 
-  // 4. Negotiation (active latest-stage commercial state supersedes older meetings)
-  if (outcome === 'NEGOTIATION') {
+  // 4. Negotiation (Rule B & C — never downgraded by unsuccessful calls)
+  if (
+    outcome === 'NEGOTIATION' ||
+    hasNegotiationData(lead) ||
+    hasJourneyMilestone(lead, 'NEGOTIATION')
+  ) {
     return {
       bucket: 'negotiation',
       stageCode: 'NEGOTIATION',
       displayLabel: STAGE_DISPLAY_LABELS.NEGOTIATION,
       mmStageKey: 'NEGOTIATION',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
   }
 
-  // 5. Active Valid Site Visit Planned
+  // 5. Site Visit Done (Rule B & C — never downgraded by unsuccessful calls)
   if (
-    hasValidActiveSiteVisit(lead, taskState) &&
-    (taskState?.activeSiteVisitTask || !isMilestoneCompleted(lead?.siteVisitPlan))
+    outcome === 'SITE_VISIT_COMPLETED' ||
+    isMilestoneCompleted(lead?.siteVisitPlan) ||
+    hasJourneyMilestone(lead, 'SITE_VISIT_COMPLETED')
   ) {
-    return {
-      bucket: 'siteVisitPlan',
-      stageCode: 'SITE_VISIT_PLAN',
-      displayLabel: STAGE_DISPLAY_LABELS.SITE_VISIT_PLAN,
-      mmStageKey: 'SITE_VISIT_PLANNED',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: true,
-    };
-  }
-
-  // 6. Site Visit Completed
-  if (outcome === 'SITE_VISIT_COMPLETED' || isMilestoneCompleted(lead?.siteVisitPlan)) {
     return {
       bucket: 'siteVisitCompleted',
       stageCode: 'SITE_VISIT_COMPLETED',
       displayLabel: STAGE_DISPLAY_LABELS.SITE_VISIT_COMPLETED,
       mmStageKey: 'SITE_VISIT_COMPLETED',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
   }
 
-  // 7. Active Valid Meeting Scheduled (preserves genuine active meeting even after reminder call)
-  if (
-    hasValidActiveMeeting(lead, taskState) &&
-    (taskState?.activeMeetingTask || !isMilestoneCompleted(lead?.meetingPlan))
-  ) {
+  // 6. Site Visit Planned (Rule B, C & E — cancelled preserves stage, excluded from outstanding)
+  if (hasStageSiteVisitEvidence(lead, taskState)) {
     return {
-      bucket: 'meetingPlan',
-      stageCode: 'MEETING_PLAN',
-      displayLabel: STAGE_DISPLAY_LABELS.MEETING_PLAN,
-      mmStageKey: 'MEETING_SCHEDULED',
-      isOutstandingMeeting: true,
-      isOutstandingSiteVisit: false,
+      bucket: 'siteVisitPlan',
+      stageCode: 'SITE_VISIT_PLAN',
+      displayLabel: STAGE_DISPLAY_LABELS.SITE_VISIT_PLAN,
+      mmStageKey: 'SITE_VISIT_PLANNED',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: hasValidActiveSiteVisit(lead, taskState),
     };
   }
 
-  // 8. Meeting Done
-  if (outcome === 'MEETING_DONE' || isMilestoneCompleted(lead?.meetingPlan)) {
+  // 7. Meeting Done (Rule B & C — never downgraded by unsuccessful calls)
+  if (
+    outcome === 'MEETING_DONE' ||
+    isMilestoneCompleted(lead?.meetingPlan) ||
+    hasJourneyMilestone(lead, 'MEETING_DONE')
+  ) {
     return {
       bucket: 'meetingDone',
       stageCode: 'MEETING_DONE',
       displayLabel: STAGE_DISPLAY_LABELS.MEETING_DONE,
       mmStageKey: 'MEETING_DONE',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
   }
 
-  // 9. Untouched New Lead
+  // 8. Meeting Planned (Rule B, C & E — cancelled preserves stage, excluded from outstanding)
+  if (hasStageMeetingEvidence(lead, taskState)) {
+    return {
+      bucket: 'meetingPlan',
+      stageCode: 'MEETING_PLAN',
+      displayLabel: STAGE_DISPLAY_LABELS.MEETING_PLAN,
+      mmStageKey: 'MEETING_SCHEDULED',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
+      isOutstandingMeeting: hasValidActiveMeeting(lead, taskState),
+      isOutstandingSiteVisit: false,
+    };
+  }
+
+  // 9. Details Shared (Rule B & C — never downgraded by unsuccessful calls)
+  if (
+    outcome === 'DETAILS_SHARED' ||
+    hasJourneyMilestone(lead, 'DETAILS_SHARED')
+  ) {
+    return {
+      bucket: 'detailsShared',
+      stageCode: 'DETAILS_SHARED',
+      displayLabel: STAGE_DISPLAY_LABELS.DETAILS_SHARED,
+      mmStageKey: 'DETAILS_SHARED',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
+      isOutstandingMeeting: false,
+      isOutstandingSiteVisit: false,
+    };
+  }
+
+  // 10. Untouched New Lead (Rule A)
   const isUntouched =
     typeof options?.isUntouchedNewLead === 'boolean'
       ? options.isUntouchedNewLead
@@ -495,68 +700,38 @@ export function resolveCurrentOperationalStage(
       stageCode: 'NEW_LEAD',
       displayLabel: STAGE_DISPLAY_LABELS.NEW_LEAD,
       mmStageKey: 'NEW_NO_INTERACTION',
+      parentCategory: 'PIPELINE',
+      isRejected: false,
+      rejectionReasonCode: null,
+      statusLabel: 'Active',
       isOutstandingMeeting: false,
       isOutstandingSiteVisit: false,
     };
   }
 
-  // 10. Specific Active Follow-up Outcomes (never hide behind generic FOLLOW_UP)
-  if (outcome === 'CONNECTED') {
-    return {
-      bucket: 'connected',
-      stageCode: 'CONNECTED',
-      displayLabel: STAGE_DISPLAY_LABELS.CONNECTED,
-      mmStageKey: 'CONNECTED',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
-  }
-  if (outcome === 'DETAILS_SHARED') {
-    return {
-      bucket: 'detailsShared',
-      stageCode: 'DETAILS_SHARED',
-      displayLabel: STAGE_DISPLAY_LABELS.DETAILS_SHARED,
-      mmStageKey: 'DETAILS_SHARED',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
-  }
-  if (outcome === 'CALL_BACK_REQUESTED') {
-    return {
-      bucket: 'otherOutcomes',
-      stageCode: 'CALL_BACK_REQUESTED',
-      displayLabel: STAGE_DISPLAY_LABELS.CALL_BACK_REQUESTED,
-      mmStageKey: 'CALL_BACK_REQUESTED',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
-  }
-  if (outcome === 'NO_ANSWER') {
-    return {
-      bucket: 'otherOutcomes',
-      stageCode: 'NO_ANSWER',
-      displayLabel: STAGE_DISPLAY_LABELS.NO_ANSWER,
-      mmStageKey: 'NO_ANSWER',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
-  }
-  if (outcome === 'SWITCHED_OFF') {
-    return {
-      bucket: 'otherOutcomes',
-      stageCode: 'SWITCHED_OFF',
-      displayLabel: STAGE_DISPLAY_LABELS.SWITCHED_OFF,
-      mmStageKey: 'SWITCHED_OFF',
-      isOutstandingMeeting: false,
-      isOutstandingSiteVisit: false,
-    };
-  }
-
+  // 11. Rule A: First unsuccessful or connected interaction -> Connected & Discussed
+  // Never returns FOLLOW_UP / NO_ANSWER / SWITCHED_OFF / CALL_BACK_REQUESTED as Current Stage
+  // and never fabricates a connected call activity or journey milestone.
+  // Keep mmStageKey aligned with the actual latest interaction outcome so independent
+  // workload/interaction stage breakdowns (NO_ANSWER, SWITCHED_OFF, CALL_BACK_REQUESTED)
+  // remain accurate without altering Current Stage (stageCode: 'CONNECTED').
+  const mmStageKey: CanonicalMmStageKey =
+    outcome === 'NO_ANSWER'
+      ? 'NO_ANSWER'
+      : outcome === 'SWITCHED_OFF'
+        ? 'SWITCHED_OFF'
+        : outcome === 'CALL_BACK_REQUESTED'
+          ? 'CALL_BACK_REQUESTED'
+          : 'CONNECTED';
   return {
-    bucket: 'otherOutcomes',
-    stageCode: 'FOLLOW_UP',
-    displayLabel: STAGE_DISPLAY_LABELS.FOLLOW_UP,
-    mmStageKey: 'NEW_NO_INTERACTION',
+    bucket: 'connected',
+    stageCode: 'CONNECTED',
+    displayLabel: STAGE_DISPLAY_LABELS.CONNECTED,
+    mmStageKey,
+    parentCategory: 'PIPELINE',
+    isRejected: false,
+    rejectionReasonCode: null,
+    statusLabel: 'Active',
     isOutstandingMeeting: false,
     isOutstandingSiteVisit: false,
   };

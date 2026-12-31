@@ -40,6 +40,10 @@ import {
   resolveCurrentOperationalStage,
 } from "../utils/currentStageResolver.js";
 import {
+  QUALIFICATION_MATRIX_ACTIVE_PERCENT_VALUES,
+  resolveQualificationFromStage,
+} from "../utils/stageQualification.js";
+import {
   classifyFollowUpBucket,
   computeNextTransitionAtIso,
   getDefaultInitialFollowUpTime,
@@ -378,27 +382,30 @@ export interface MmDashboardLeadRow {
   interactionOutcomeLabel: string;
   currentStage: string;
   currentStageLabel: string;
+  qualCategory?: MmQualCategory;
+  qualPct?: number;
   leadStatus: string;
   assignedDate: string | null;
   followUpDateTime: string | null;
 }
 
 export const MM_CURRENT_STAGE_COLUMNS = [
-  { key: "CURRENT_MEETING_SCHEDULED", field: "meetingScheduled", stageCode: "MEETING_PLAN", label: "Meeting Scheduled" },
-  { key: "CURRENT_SITE_VISIT_PLANNED", field: "siteVisitPlanned", stageCode: "SITE_VISIT_PLAN", label: "Site Visit Planned" },
+  { key: "CURRENT_MEETING_SCHEDULED", field: "meetingScheduled", stageCode: "MEETING_PLAN", label: "Meeting Appts (Live)" },
+  { key: "CURRENT_SITE_VISIT_PLANNED", field: "siteVisitPlanned", stageCode: "SITE_VISIT_PLAN", label: "Site Visit Appts (Live)" },
+  { key: "CURRENT_CONNECTED", field: "connected", stageCode: "CONNECTED", label: "Connected & Discussed" },
+  { key: "CURRENT_DETAILS_SHARED", field: "detailsShared", stageCode: "DETAILS_SHARED", label: "Details Shared" },
+  { key: "CURRENT_MEETING_PLAN", field: "meetingPlan", stageCode: "MEETING_PLAN", label: "Meeting Planned" },
+  { key: "CURRENT_SITE_VISIT_PLAN", field: "siteVisitPlan", stageCode: "SITE_VISIT_PLAN", label: "Site Visit Planned" },
   { key: "CURRENT_MEETING_DONE", field: "meetingDone", stageCode: "MEETING_DONE", label: "Meeting Done" },
   { key: "CURRENT_SITE_VISIT_COMPLETED", field: "siteVisitCompleted", stageCode: "SITE_VISIT_COMPLETED", label: "Site Visit Done" },
   { key: "CURRENT_NEGOTIATION", field: "negotiation", stageCode: "NEGOTIATION", label: "Negotiation" },
-  { key: "CURRENT_CONNECTED", field: "connected", stageCode: "CONNECTED", label: "Connected & Discussed" },
-  { key: "CURRENT_DETAILS_SHARED", field: "detailsShared", stageCode: "DETAILS_SHARED", label: "Details Shared" },
-  { key: "CURRENT_CALL_BACK_REQUESTED", field: "callBackRequested", stageCode: "CALL_BACK_REQUESTED", label: "Call Back Requested" },
-  { key: "CURRENT_NO_ANSWER", field: "noAnswer", stageCode: "NO_ANSWER", label: "No Answer" },
-  { key: "CURRENT_SWITCHED_OFF", field: "switchedOff", stageCode: "SWITCHED_OFF", label: "Switched Off" },
   { key: "CURRENT_DEAL_DONE", field: "dealDone", stageCode: "DEAL_DONE", label: "Deal Done" },
-  { key: "CURRENT_DEAL_LOST", field: "dealLost", stageCode: "DEAL_LOST", label: "Deal Lost" },
-  { key: "CURRENT_REJECTED", field: "rejected", stageCode: "REJECTED", label: "Rejected" },
+  { key: "CURRENT_REJECTED", field: "rejected", stageCode: "REJECTED", label: "Rejected (All)" },
   { key: "CURRENT_JUNK", field: "junk", stageCode: "JUNK", label: "Junk" },
-  { key: "CURRENT_BOOKED_OUTER_SIDE", field: "bookedOuterSide", stageCode: "BOOKED_OUTER_SIDE", label: "Booked Outside" },
+  { key: "CURRENT_NOT_INTERESTED", field: "notInterested", stageCode: "NOT_INTERESTED", label: "Not Interested" },
+  { key: "CURRENT_DEAL_LOST", field: "dealLost", stageCode: "DEAL_LOST", label: "Deal Lost" },
+  { key: "CURRENT_BOOKED_OTHER", field: "bookedOther", stageCode: "BOOKED_OTHER", label: "Booked Other" },
+  { key: "CURRENT_BOOKED_BY_SOMEONE", field: "bookedBySomeone", stageCode: "BOOKED_BY_SOMEONE", label: "Booked by Someone" },
   { key: "CURRENT_DNC", field: "dnc", stageCode: "DNC", label: "Do Not Contact" },
 ] as const;
 
@@ -408,9 +415,6 @@ export type MmCurrentStageCounts = Record<MmCurrentStageField, number>;
 
 const MM_CURRENT_STAGE_SET = new Set<string>(
   MM_CURRENT_STAGE_COLUMNS.map((c) => c.key),
-);
-const MM_CURRENT_STAGE_BY_CODE = new Map<string, (typeof MM_CURRENT_STAGE_COLUMNS)[number]>(
-  MM_CURRENT_STAGE_COLUMNS.map((c) => [c.stageCode, c]),
 );
 const MM_CURRENT_STAGE_BY_KEY = new Map<string, (typeof MM_CURRENT_STAGE_COLUMNS)[number]>(
   MM_CURRENT_STAGE_COLUMNS.map((c) => [c.key, c]),
@@ -428,7 +432,33 @@ export const MM_SUMMARY_METRICS = [
 export type MmSummaryMetric = (typeof MM_SUMMARY_METRICS)[number];
 export type MmDrilldownMetric = MmSummaryMetric | MmOutcomeKey | MmCurrentStageMetric;
 export type MmLeadPool = "MANUAL" | "BULK_UPLOADED";
-export type MmDatePreset = "today" | "yesterday" | "week" | "month" | "custom";
+export type MmDatePreset = "all" | "today" | "yesterday" | "week" | "month" | "custom";
+
+export const MM_UNIFIED_PIPELINE_COLUMNS = [
+  { key: "CURRENT_CONNECTED", field: "connected", label: "Connected & Discussed" },
+  { key: "CURRENT_DETAILS_SHARED", field: "detailsShared", label: "Details Shared" },
+  { key: "CURRENT_MEETING_PLAN", field: "meetingPlan", label: "Meeting Planned" },
+  { key: "CURRENT_SITE_VISIT_PLAN", field: "siteVisitPlan", label: "Site Visit Planned" },
+  { key: "CURRENT_MEETING_DONE", field: "meetingDone", label: "Meeting Done" },
+  { key: "CURRENT_SITE_VISIT_COMPLETED", field: "siteVisitCompleted", label: "Site Visit Done" },
+  { key: "CURRENT_NEGOTIATION", field: "negotiation", label: "Negotiation" },
+  { key: "CURRENT_DEAL_DONE", field: "dealDone", label: "Deal Done" },
+] as const;
+
+export const MM_UNIFIED_REJECTION_COLUMNS = [
+  { key: "CURRENT_NOT_INTERESTED", field: "notInterested", label: "Not Interested" },
+  { key: "CURRENT_DEAL_LOST", field: "dealLost", label: "Deal Lost" },
+  { key: "CURRENT_JUNK", field: "junk", label: "Junk" },
+  { key: "CURRENT_BOOKED_OTHER", field: "bookedOther", label: "Booked Other" },
+  { key: "CURRENT_BOOKED_BY_SOMEONE", field: "bookedBySomeone", label: "Booked by Someone" },
+] as const;
+
+export interface MmRowReconciliation {
+  olderUntouchedNewLeads: number;
+  legacyRejected: number;
+  dnc: number;
+  unexplainedDifference: number;
+}
 
 export class MarketingManagerHttpError extends Error {
   statusCode: number;
@@ -441,6 +471,7 @@ export class MarketingManagerHttpError extends Error {
 
 export interface MmPeriodBounds {
   preset: MmDatePreset;
+  isAllTime?: boolean;
   timeZone: string;
   startDateKey: string;
   endDateKey: string;
@@ -468,6 +499,7 @@ export interface MmMetricsCounts {
   completedFollowUps: number;
   currentStages: MmCurrentStageCounts;
   outcomes: Record<MmOutcomeKey, number>;
+  reconciliation?: MmRowReconciliation;
 }
 
 export interface MmEmployeeRow extends MmMetricsCounts {
@@ -513,7 +545,13 @@ export interface MmStageDrilldownRow {
   mobile: string;
   email: string;
   currentStage: string;
+  currentStageLabel?: string;
+  isRejected?: boolean;
+  rejectionReasonCode?: string | null;
   leadStatus: string;
+  statusLabel?: string;
+  lastFollowUpOutcome?: string | null;
+  lastFollowUpAt?: string | null;
   assignedDate: string | null;
   followUpDateTime: string | null;
   interactionOutcome: string | null;
@@ -627,19 +665,20 @@ export const createEmptyOutcomeCounts = (): Record<MmOutcomeKey, number> => ({
 export const createEmptyCurrentStageCounts = (): MmCurrentStageCounts => ({
   meetingScheduled: 0,
   siteVisitPlanned: 0,
+  connected: 0,
+  detailsShared: 0,
+  meetingPlan: 0,
+  siteVisitPlan: 0,
   meetingDone: 0,
   siteVisitCompleted: 0,
   negotiation: 0,
-  connected: 0,
-  detailsShared: 0,
-  callBackRequested: 0,
-  noAnswer: 0,
-  switchedOff: 0,
   dealDone: 0,
-  dealLost: 0,
   rejected: 0,
   junk: 0,
-  bookedOuterSide: 0,
+  notInterested: 0,
+  dealLost: 0,
+  bookedOther: 0,
+  bookedBySomeone: 0,
   dnc: 0,
 });
 
@@ -652,6 +691,12 @@ export const createEmptyMetricsCounts = (): MmMetricsCounts => ({
   completedFollowUps: 0,
   currentStages: createEmptyCurrentStageCounts(),
   outcomes: createEmptyOutcomeCounts(),
+  reconciliation: {
+    olderUntouchedNewLeads: 0,
+    legacyRejected: 0,
+    dnc: 0,
+    unexplainedDifference: 0,
+  },
 });
 
 /**
@@ -782,6 +827,10 @@ export function sanitizeBulkImportPayload(
     projectName?: string;
     status: string;
     reason?: string;
+    assignToRaw?: string;
+    matchedEmployeeName?: string;
+    matchedEmployeeRole?: string;
+    assignmentStatus?: string;
   }> => {
     if (!Array.isArray(rows)) return [];
     return rows.map((r: any, idx: number) => {
@@ -815,6 +864,18 @@ export function sanitizeBulkImportPayload(
           : {}),
         status: String(r?.status || "VALID"),
         ...(r?.reason ? { reason: sanitizeContactText(r.reason) } : {}),
+        ...(allowOwnPreview && typeof r?.assignToRaw === "string" && r.assignToRaw.trim()
+          ? { assignToRaw: r.assignToRaw.trim() }
+          : {}),
+        ...(typeof r?.matchedEmployeeName === "string" && r.matchedEmployeeName.trim()
+          ? { matchedEmployeeName: r.matchedEmployeeName.trim() }
+          : {}),
+        ...(typeof r?.matchedEmployeeRole === "string" && r.matchedEmployeeRole.trim()
+          ? { matchedEmployeeRole: r.matchedEmployeeRole.trim() }
+          : {}),
+        ...(typeof r?.assignmentStatus === "string" && r.assignmentStatus.trim()
+          ? { assignmentStatus: r.assignmentStatus.trim() }
+          : {}),
       };
     });
   };
@@ -833,6 +894,12 @@ export function sanitizeBulkImportPayload(
     validRows: importedCount,
     duplicateRows: duplicateCount,
     invalidRows: invalidCount,
+    ...(payload.invalidAssignmentRows !== undefined
+      ? { invalidAssignmentRows: Number(payload.invalidAssignmentRows) }
+      : {}),
+    ...(payload.hasAssignToColumn !== undefined
+      ? { hasAssignToColumn: Boolean(payload.hasAssignToColumn) }
+      : {}),
     unassignedCount: Number(payload.unassignedCount ?? importedCount),
     assignedCount: 0,
     previewRows: sanitizeOwnPreviewRows(payload.previewRows),
@@ -840,6 +907,8 @@ export function sanitizeBulkImportPayload(
       assignedTarget: "Bulk Uploaded Unassigned Leads Pool",
       willAssignCount: 0,
       willBeUnassignedCount: importedCount,
+      assignedCount: 0,
+      unassignedCount: importedCount,
     },
     missingPropertyRows:
       payload.missingPropertyRows !== undefined
@@ -889,6 +958,20 @@ export function resolveMmPeriodBounds(params: {
   let preset: MmDatePreset = "month";
   let startDateKey = todayKey;
   let endDateKey = todayKey;
+
+  if (rawPreset === "all" || rawPreset === "all_time") {
+    return {
+      preset: "all",
+      isAllTime: true,
+      timeZone: IST_TIMEZONE,
+      startDateKey: "ALL",
+      endDateKey: "ALL",
+      todayKey,
+      referenceNow: now,
+      rangeStart: new Date(0),
+      rangeEndExclusive: new Date("9999-12-31T23:59:59.999Z"),
+    };
+  }
 
   if (rawPreset === "today") {
     preset = "today";
@@ -1120,6 +1203,7 @@ export function buildEligiblePoolMongoFilter(
 }
 
 function isInDateRange(raw: unknown, bounds: MmPeriodBounds): boolean {
+  if (bounds.isAllTime || bounds.preset === "all") return true;
   if (!raw) return false;
   const dt = raw instanceof Date ? raw : new Date(String(raw));
   if (isNaN(dt.getTime())) return false;
@@ -1422,6 +1506,21 @@ export class MarketingManagerService {
         }
       : { assignedTo: { $in: objIds } };
 
+    const activityQueryFilter: Record<string, any> = {
+      $or: [
+        { performedBy: { $in: objIds } },
+        { createdById: { $in: objIds } },
+      ],
+      isSystem: { $ne: true },
+      actorRole: { $ne: "SYSTEM" },
+    };
+    if (!params.bounds.isAllTime && params.bounds.preset !== "all") {
+      activityQueryFilter.createdAt = {
+        $gte: params.bounds.rangeStart,
+        $lt: params.bounds.rangeEndExclusive,
+      };
+    }
+
     const [leads, activities] = await Promise.all([
       findLean(
         Enquiry,
@@ -1431,18 +1530,7 @@ export class MarketingManagerService {
       queryFollowUpHistorySafe(() =>
         findLean(
           EnquiryActivity,
-          {
-            $or: [
-              { performedBy: { $in: objIds } },
-              { createdById: { $in: objIds } },
-            ],
-            isSystem: { $ne: true },
-            actorRole: { $ne: "SYSTEM" },
-            createdAt: {
-              $gte: params.bounds.rangeStart,
-              $lt: params.bounds.rangeEndExclusive,
-            },
-          },
+          activityQueryFilter,
           "_id enquiryId performedBy createdById actorRole isSystem type outcome metadata createdAt",
         ),
       ),
@@ -1452,7 +1540,9 @@ export class MarketingManagerService {
     const excludedAutoLeadIds = new Set<string>();
     const seenAssignedLeadIds = new Set<string>();
     const eligibleActiveLeadObjIds: Types.ObjectId[] = [];
-    const newLeadCandidates: Array<{ lid: string; ownerId: string; lead: any }> = [];
+    // Evaluate ALL untouched candidates (not period-truncated) so older untouched leads
+    // are NEVER falsely misclassified as "Connected & Discussed" in Current Sales Pipeline.
+    const newLeadCandidates: Array<{ lid: string; ownerId: string; lead: any; inPeriod: boolean }> = [];
     for (const lead of leads) {
       const lid = toIdStr(lead._id ?? lead.id);
       if (isRawPoolContact(lead)) {
@@ -1469,12 +1559,13 @@ export class MarketingManagerService {
       assignedLeadsByEmp.get(ownerId)!.push(lead);
       countsByEmp.get(ownerId)!.totalAssignedLeads += 1;
 
-      if (
-        lid &&
-        isUntouchedNewLeadForMm(lead) &&
-        isInDateRange(lead.createdAt, params.bounds)
-      ) {
-        newLeadCandidates.push({ lid, ownerId, lead });
+      if (lid && isUntouchedNewLeadForMm(lead)) {
+        newLeadCandidates.push({
+          lid,
+          ownerId,
+          lead,
+          inPeriod: isInDateRange(lead.createdAt, params.bounds),
+        });
       }
 
       if (!isTaskParentIneligible(lead) && lid && Types.ObjectId.isValid(lid)) {
@@ -1503,8 +1594,12 @@ export class MarketingManagerService {
       for (const candidate of newLeadCandidates) {
         if (processedNewLeadIds.has(candidate.lid)) continue;
         untouchedNewLeadIds.add(candidate.lid);
-        newLeadsByEmp.get(candidate.ownerId)!.push(candidate.lead);
-        countsByEmp.get(candidate.ownerId)!.newLeads += 1;
+        if (candidate.inPeriod) {
+          newLeadsByEmp.get(candidate.ownerId)!.push(candidate.lead);
+          countsByEmp.get(candidate.ownerId)!.newLeads += 1;
+        } else {
+          countsByEmp.get(candidate.ownerId)!.reconciliation!.olderUntouchedNewLeads += 1;
+        }
       }
     }
 
@@ -1537,8 +1632,11 @@ export class MarketingManagerService {
           ])
         : [[], []];
 
-    // Classify every currently assigned unique lead into its single authoritative
-    // live operational stage using shared currentStageResolver.ts.
+    // Classify every currently assigned unique lead using shared currentStageResolver.ts:
+    //  - Outstanding appointments (meetingScheduled / siteVisitPlanned) are strictly independent
+    //    from pipeline stage (meetingPlan / siteVisitPlan — cancelled keeps stage).
+    //  - Rejected parent (rejected) counts ALL 5 rejection reasons + legacy fallback exactly once,
+    //    while each reason stays individually reportable.
     const stageTaskStateByLead = buildStageTaskStateMap(stageTasks, leadById);
     for (const [lid, lead] of leadById.entries()) {
       const ownerId = toIdStr(lead.assignedTo);
@@ -1547,10 +1645,69 @@ export class MarketingManagerService {
         isUntouchedNewLead: untouchedNewLeadIds.has(lid),
         taskState: stageTaskStateByLead.get(lid),
       });
-      const col = MM_CURRENT_STAGE_BY_CODE.get(resolvedStage.stageCode);
-      if (!col) continue;
-      currentStageLeadsByEmp.get(ownerId)!.get(col.key)!.push(lead);
-      countsByEmp.get(ownerId)!.currentStages[col.field] += 1;
+      const pushCur = (key: MmCurrentStageMetric, field: MmCurrentStageField) => {
+        currentStageLeadsByEmp.get(ownerId)!.get(key)!.push(lead);
+        countsByEmp.get(ownerId)!.currentStages[field] += 1;
+      };
+      if (resolvedStage.isOutstandingMeeting) {
+        pushCur("CURRENT_MEETING_SCHEDULED", "meetingScheduled");
+      }
+      if (resolvedStage.isOutstandingSiteVisit) {
+        pushCur("CURRENT_SITE_VISIT_PLANNED", "siteVisitPlanned");
+      }
+      if (resolvedStage.isRejected) {
+        pushCur("CURRENT_REJECTED", "rejected");
+        if (resolvedStage.rejectionReasonCode === "JUNK") pushCur("CURRENT_JUNK", "junk");
+        else if (resolvedStage.rejectionReasonCode === "NOT_INTERESTED") pushCur("CURRENT_NOT_INTERESTED", "notInterested");
+        else if (resolvedStage.rejectionReasonCode === "DEAL_LOST") pushCur("CURRENT_DEAL_LOST", "dealLost");
+        else if (resolvedStage.rejectionReasonCode === "BOOKED_OTHER") pushCur("CURRENT_BOOKED_OTHER", "bookedOther");
+        else if (resolvedStage.rejectionReasonCode === "BOOKED_BY_SOMEONE") pushCur("CURRENT_BOOKED_BY_SOMEONE", "bookedBySomeone");
+        else countsByEmp.get(ownerId)!.reconciliation!.legacyRejected += 1;
+      } else if (resolvedStage.stageCode === "CONNECTED") {
+        pushCur("CURRENT_CONNECTED", "connected");
+      } else if (resolvedStage.stageCode === "DETAILS_SHARED") {
+        pushCur("CURRENT_DETAILS_SHARED", "detailsShared");
+      } else if (resolvedStage.stageCode === "MEETING_PLAN") {
+        pushCur("CURRENT_MEETING_PLAN", "meetingPlan");
+      } else if (resolvedStage.stageCode === "SITE_VISIT_PLAN") {
+        pushCur("CURRENT_SITE_VISIT_PLAN", "siteVisitPlan");
+      } else if (resolvedStage.stageCode === "MEETING_DONE") {
+        pushCur("CURRENT_MEETING_DONE", "meetingDone");
+      } else if (resolvedStage.stageCode === "SITE_VISIT_COMPLETED") {
+        pushCur("CURRENT_SITE_VISIT_COMPLETED", "siteVisitCompleted");
+      } else if (resolvedStage.stageCode === "NEGOTIATION") {
+        pushCur("CURRENT_NEGOTIATION", "negotiation");
+      } else if (resolvedStage.stageCode === "DEAL_DONE") {
+        pushCur("CURRENT_DEAL_DONE", "dealDone");
+      } else if (resolvedStage.stageCode === "DNC") {
+        pushCur("CURRENT_DNC", "dnc");
+        countsByEmp.get(ownerId)!.reconciliation!.dnc += 1;
+      }
+    }
+
+    // Compute exact per-employee mathematical reconciliation
+    for (const c of countsByEmp.values()) {
+      const rec = c.reconciliation!;
+      const cs = c.currentStages;
+      const explained =
+        c.newLeads +
+        rec.olderUntouchedNewLeads +
+        cs.connected +
+        cs.detailsShared +
+        cs.meetingPlan +
+        cs.siteVisitPlan +
+        cs.meetingDone +
+        cs.siteVisitCompleted +
+        cs.negotiation +
+        cs.dealDone +
+        cs.notInterested +
+        cs.dealLost +
+        cs.junk +
+        cs.bookedOther +
+        cs.bookedBySomeone +
+        rec.legacyRejected +
+        rec.dnc;
+      rec.unexplainedDifference = c.totalAssignedLeads - explained;
     }
 
     // Check historical performers' leads outside current ownership in one batch.
@@ -1862,49 +2019,36 @@ export class MarketingManagerService {
   }
 
   /**
-   * Resolves a lead's canonical qualification category & percentage using existing
-   * followUpSchedule.ts helpers (zero custom qualification rules invented).
+   * Resolves a lead's authoritative Lead Qualification Matrix category & percentage
+   * exclusively from its resolved Current Operational Stage.
+   * Rejected/terminal non-converted stages and DNC return null (excluded).
    */
-  private resolveLeadQualification(lead: any): {
+  private resolveLeadQualification(
+    lead: any,
+    options?: {
+      isUntouchedNewLead?: boolean;
+      taskState?: LeadStageTaskState;
+    },
+  ): {
     category: MmQualCategory;
     percentage: number;
+    stageCode: string;
+    stageLabel: string;
   } | null {
     if (!lead || typeof lead !== "object") return null;
-    if (
-      lead.dealDone?.isConfirmed ||
-      lead.currentStage === "DEAL_DONE" ||
-      lead.lastFollowUpOutcome === "DEAL_DONE"
-    ) {
-      return { category: "COMPLETED", percentage: 100 };
-    }
-    if (lead.status === "CLOSED") return null;
-
-    let pct: number | null = null;
-    try {
-      const snap = resolveLeadJourneySnapshot(lead);
-      if (snap && typeof snap.journeyProgress === "number") {
-        pct = snap.journeyProgress;
-      }
-    } catch {
-      // Fallback to explicit fields below
-    }
-    if (
-      pct === null &&
-      typeof lead.journeyProgress === "number" &&
-      Number.isFinite(lead.journeyProgress)
-    ) {
-      pct = lead.journeyProgress;
-    }
-    if (pct === null && lead.lastFollowUpOutcome) {
-      const info = resolveJourneyProgressForOutcome(lead.lastFollowUpOutcome);
-      if (info) pct = info.percentage;
-    }
-    if (pct === null) return null;
-
-    // Snap strictly to canonical matrix percentage bucket
-    const cat = resolveMatrixCategoryForProgress(pct, false);
-    if (!cat) return null;
-    return { category: cat, percentage: pct };
+    if (lead.isActive === false || isRawPoolContact(lead)) return null;
+    const resolvedStage = resolveCurrentOperationalStage(lead, {
+      isUntouchedNewLead: options?.isUntouchedNewLead,
+      taskState: options?.taskState,
+    });
+    const qual = resolveQualificationFromStage(resolvedStage);
+    if (!qual) return null;
+    return {
+      category: qual.category,
+      percentage: qual.percentage,
+      stageCode: qual.stageCode,
+      stageLabel: qual.stageLabel,
+    };
   }
 
   private formatWorkflowStageLabel(stage: string): string {
@@ -1990,6 +2134,9 @@ export class MarketingManagerService {
       outcome: MmDashboardStageKey;
       qualCategory: MmQualCategory;
       qualPct: number;
+      isUntouchedNewLead?: boolean;
+      currentStageCode?: string;
+      currentStageLabel?: string;
       followUpDateTime: string | null;
     }>;
   }> {
@@ -2186,24 +2333,70 @@ export class MarketingManagerService {
       else futureItems.push(row);
     }
 
-    // 5. QUALIFICATION MATRIX ITEMS (scoped non-automation assigned leads using canonical helpers)
-    const qualificationItems: any[] = [];
-    for (const l of leadById.values()) {
+    // 5. QUALIFICATION MATRIX ITEMS (scoped non-automation assigned leads using Current Stage)
+    const untouchedQualNewLeadIds = new Set<string>();
+    const qualNewLeadCandidateIds: string[] = [];
+    for (const [lid, l] of leadById.entries()) {
       const ownerId = toIdStr(l.assignedTo);
       if (!ownerId || !empIdSet.has(ownerId)) continue;
-      const qual = this.resolveLeadQualification(l);
+      if (isUntouchedNewLeadForMm(l)) {
+        qualNewLeadCandidateIds.push(lid);
+      }
+    }
+    if (qualNewLeadCandidateIds.length > 0) {
+      let processedQualIds: Set<string>;
+      try {
+        processedQualIds = await findHistoricallyProcessedEnquiryIds(
+          qualNewLeadCandidateIds,
+          { EnquiryActivity, FollowUpTask },
+        );
+      } catch (err) {
+        if (err instanceof NewLeadEligibilityError) {
+          throw new MarketingManagerHttpError(err.statusCode, err.message);
+        }
+        throw new MarketingManagerHttpError(
+          503,
+          "Unable to verify Lead Qualification new-lead history right now. Please try again.",
+        );
+      }
+      for (const cid of qualNewLeadCandidateIds) {
+        if (!processedQualIds.has(cid)) {
+          untouchedQualNewLeadIds.add(cid);
+        }
+      }
+    }
+
+    const qualificationItems: any[] = [];
+    const seenQualIds = new Set<string>();
+    for (const [lid, l] of leadById.entries()) {
+      if (!lid || seenQualIds.has(lid)) continue;
+      const ownerId = toIdStr(l.assignedTo);
+      if (!ownerId || !empIdSet.has(ownerId)) continue;
+      const taskState = stageTaskStateByLeadId.get(lid);
+      const isUntouchedNew = untouchedQualNewLeadIds.has(lid);
+      const qual = this.resolveLeadQualification(l, {
+        isUntouchedNewLead: isUntouchedNew,
+        taskState,
+      });
       if (!qual) continue;
+      // Cold 0% matches Dashboard New Leads KPI period (createdAt); older untouched New Leads
+      // report in Cold 10% while keeping truthful currentStageCode/Label ("New Lead").
+      const effectiveQualPct =
+        qual.stageCode === "NEW_LEAD" && !isInDateRange(l.createdAt, bounds)
+          ? 10
+          : qual.percentage;
+      seenQualIds.add(lid);
       qualificationItems.push({
-        enquiryId: toIdStr(l._id ?? l.id)!,
+        enquiryId: lid,
         leadDoc: l,
         ownerId,
         performedById: null,
-        outcome: this.resolveLeadStageKey(
-          l,
-          stageTaskStateByLeadId.get(toIdStr(l._id ?? l.id) || ""),
-        ),
+        outcome: this.resolveLeadStageKey(l, taskState),
         qualCategory: qual.category,
-        qualPct: qual.percentage,
+        qualPct: effectiveQualPct,
+        isUntouchedNewLead: isUntouchedNew,
+        currentStageCode: qual.stageCode,
+        currentStageLabel: qual.stageLabel,
         followUpDateTime: l.nextFollowUpDate
           ? `${getIstDateKey(new Date(l.nextFollowUpDate))}${l.nextFollowUpTime ? ` ${l.nextFollowUpTime}` : ""}`
           : null,
@@ -2271,10 +2464,10 @@ export class MarketingManagerService {
     const matrix = {
       HOT: { 40: 0, 60: 0, 80: 0 } as Record<number, number>,
       WARM: { 20: 0, 30: 0, 50: 0 } as Record<number, number>,
-      COLD: { 0: 0, 5: 0, 10: 0 } as Record<number, number>,
+      COLD: { 0: 0, 10: 0 } as Record<number, number>,
       COMPLETED: { 100: 0 } as Record<number, number>,
     };
-    for (const pct of MATRIX_QUALIFICATION_PERCENT_VALUES) {
+    for (const pct of QUALIFICATION_MATRIX_ACTIVE_PERCENT_VALUES) {
       matrix.HOT[pct] = 0;
       matrix.WARM[pct] = 0;
       matrix.COLD[pct] = 0;
@@ -3651,9 +3844,14 @@ export class MarketingManagerService {
           ? data.nodeById.get(it.performedById)
           : null;
       const resolvedStage = resolveCurrentOperationalStage(d, {
-        isUntouchedNewLead: filtered.metric === "NEW_LEADS",
+        isUntouchedNewLead:
+          filtered.metric === "NEW_LEADS" || Boolean(it.isUntouchedNewLead),
         taskState: drillStageState.get(it.enquiryId),
       });
+      const qualEntry =
+        filtered.metric === "QUALIFICATION"
+          ? resolveQualificationFromStage(resolvedStage)
+          : null;
       return {
         srNo: startIdx + idx + 1,
         id: it.enquiryId,
@@ -3670,8 +3868,14 @@ export class MarketingManagerService {
         interactionOutcome: it.outcome,
         interactionOutcomeLabel:
           MM_STAGE_LABEL_MAP.get(it.outcome) || it.outcome,
-        currentStage: resolvedStage.stageCode,
-        currentStageLabel: resolvedStage.displayLabel,
+        currentStage: qualEntry?.stageCode || resolvedStage.stageCode,
+        currentStageLabel:
+          qualEntry?.stageLabel || it.currentStageLabel || resolvedStage.displayLabel,
+        qualCategory: qualEntry?.category ?? it.qualCategory,
+        qualPct:
+          filtered.metric === "QUALIFICATION" && typeof it.qualPct === "number"
+            ? it.qualPct
+            : qualEntry?.percentage ?? it.qualPct,
         leadStatus: String(d.status || "ACTIVE"),
         assignedDate: d.assignedAt
           ? new Date(d.assignedAt).toISOString()
@@ -3816,6 +4020,12 @@ export class MarketingManagerService {
       }
       for (const col of MM_OUTCOME_COLUMNS) {
         total.outcomes[col.key] += c.outcomes[col.key];
+      }
+      if (c.reconciliation && total.reconciliation) {
+        total.reconciliation.olderUntouchedNewLeads += c.reconciliation.olderUntouchedNewLeads;
+        total.reconciliation.legacyRejected += c.reconciliation.legacyRejected;
+        total.reconciliation.dnc += c.reconciliation.dnc;
+        total.reconciliation.unexplainedDifference += c.reconciliation.unexplainedDifference;
       }
     }
     return total;
@@ -4084,10 +4294,10 @@ export class MarketingManagerService {
     const rawMetricInput = String(query.metric || "")
       .trim()
       .toUpperCase();
-    // Legacy alias: NOT_INTERESTED is merged into REJECTED for current operational stage reporting
+    // Legacy alias: BOOKED_OUTER_SIDE maps to BOOKED_OTHER inside the Rejected parent category
     const rawMetric =
-      rawMetricInput === "CURRENT_NOT_INTERESTED"
-        ? "CURRENT_REJECTED"
+      rawMetricInput === "CURRENT_BOOKED_OUTER_SIDE"
+        ? "CURRENT_BOOKED_OTHER"
         : rawMetricInput;
     const isSummary = (MM_SUMMARY_METRICS as readonly string[]).includes(
       rawMetric,
@@ -4323,7 +4533,13 @@ export class MarketingManagerService {
         mobile: MASKED_MOBILE,
         email: MASKED_EMAIL,
         currentStage: resolvedStage.stageCode,
+        currentStageLabel: resolvedStage.displayLabel,
+        isRejected: resolvedStage.isRejected,
+        rejectionReasonCode: resolvedStage.rejectionReasonCode,
         leadStatus: String(d.status || "ACTIVE"),
+        statusLabel: resolvedStage.statusLabel,
+        lastFollowUpOutcome: d.lastFollowUpOutcome || null,
+        lastFollowUpAt: d.lastFollowUpAt ? new Date(d.lastFollowUpAt).toISOString() : null,
         assignedDate: d.assignedAt
           ? new Date(d.assignedAt).toISOString()
           : null,
@@ -4396,7 +4612,100 @@ export class MarketingManagerService {
       hour12: true,
     });
 
-    const headers = [
+    const periodLabel =
+      matrix.period.preset === "all"
+        ? "Period: ALL TIME (Asia/Kolkata)"
+        : `Period: ${matrix.period.preset.toUpperCase()} (${matrix.period.startDateKey} to ${matrix.period.endDateKey} IST)`;
+
+    const filterParts: string[] = [];
+    if (query.managerId) filterParts.push(`Manager=${query.managerId}`);
+    if (query.teamLeaderId) filterParts.push(`TL=${query.teamLeaderId}`);
+    if (query.salesAgentId) filterParts.push(`Agent=${query.salesAgentId}`);
+    if (query.search?.trim()) filterParts.push(`Search=${query.search.trim()}`);
+    const filterLine = `Filters: ${filterParts.length > 0 ? sanitizeExcelCellText(filterParts.join(", ")) : "All Active Sales Hierarchy"}`;
+
+    const roleLabel = (role: SalesHierarchyRole, isTotal: boolean) =>
+      isTotal
+        ? "Team Total"
+        : role === "TEAM_LEADER"
+          ? "Team Leader"
+          : role === "SALES"
+            ? "Sales Agent"
+            : "Manager";
+
+    // Sheet 1: Unified 21-column Team Performance Matrix (matches visible table column order exactly)
+    const unifiedHeaders = [
+      "Sr. No.",
+      "Employee Name",
+      "Role",
+      "Assigned Leads",
+      "New Leads",
+      "Pending Leads",
+      "Today's Leads",
+      "Future Leads",
+      ...MM_UNIFIED_PIPELINE_COLUMNS.map((c) => c.label),
+      ...MM_UNIFIED_REJECTION_COLUMNS.map((c) => c.label),
+    ];
+
+    const unifiedSheetRows: Array<Array<string | number>> = [
+      ["Neuways CRM — Marketing Manager Unified Team Performance Matrix (Aggregate Only)"],
+      [periodLabel, "", `Generated: ${generatedAtIst} IST`, "", filterLine],
+      [],
+      unifiedHeaders,
+    ];
+
+    for (const r of matrix.rows) {
+      const indent = r.depth > 0 ? "  ".repeat(r.depth) : "";
+      unifiedSheetRows.push([
+        r.rowType === "TEAM_TOTAL" ? "" : r.srNo,
+        sanitizeExcelCellText(`${indent}${r.name}`),
+        roleLabel(r.role, r.rowType === "TEAM_TOTAL"),
+        r.totalAssignedLeads,
+        r.newLeads,
+        r.pendingFollowUps,
+        r.todaysFollowUps,
+        r.futureFollowUps,
+        ...MM_UNIFIED_PIPELINE_COLUMNS.map((c) => r.currentStages[c.field] ?? 0),
+        ...MM_UNIFIED_REJECTION_COLUMNS.map((c) => r.currentStages[c.field] ?? 0),
+      ]);
+    }
+
+    unifiedSheetRows.push([
+      "",
+      "Organization Total",
+      "All Roles",
+      matrix.grandTotal.totalAssignedLeads,
+      matrix.grandTotal.newLeads,
+      matrix.grandTotal.pendingFollowUps,
+      matrix.grandTotal.todaysFollowUps,
+      matrix.grandTotal.futureFollowUps,
+      ...MM_UNIFIED_PIPELINE_COLUMNS.map((c) => matrix.grandTotal.currentStages[c.field] ?? 0),
+      ...MM_UNIFIED_REJECTION_COLUMNS.map((c) => matrix.grandTotal.currentStages[c.field] ?? 0),
+    ]);
+
+    const wsUnified = xlsx.utils.aoa_to_sheet(unifiedSheetRows);
+    wsUnified["!cols"] = [
+      { wch: 8 },
+      { wch: 30 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 12 },
+      { wch: 14 },
+      { wch: 14 },
+      { wch: 13 },
+      ...MM_UNIFIED_PIPELINE_COLUMNS.map(() => ({ wch: 18 })),
+      ...MM_UNIFIED_REJECTION_COLUMNS.map(() => ({ wch: 17 })),
+    ];
+    wsUnified["!autofilter"] = {
+      ref: xlsx.utils.encode_range({
+        s: { r: 3, c: 0 },
+        e: { r: 3 + matrix.rows.length + 1, c: unifiedHeaders.length - 1 },
+      }),
+    };
+    wsUnified["!views"] = [{ state: "frozen", ySplit: 4, xSplit: 3 }];
+
+    // Sheet 2: Preserved Historical Interaction Outcomes (aggregate only, zero customer PII)
+    const histHeaders = [
       "Sr. No.",
       "Employee Name",
       "Employee Role",
@@ -4408,39 +4717,16 @@ export class MarketingManagerService {
       ...MM_OUTCOME_COLUMNS.map((c) => c.label),
     ];
 
-    const filterParts: string[] = [];
-    if (query.managerId) filterParts.push(`Manager=${query.managerId}`);
-    if (query.teamLeaderId) filterParts.push(`TL=${query.teamLeaderId}`);
-    if (query.salesAgentId) filterParts.push(`Agent=${query.salesAgentId}`);
-    if (query.search?.trim()) filterParts.push(`Search=${query.search.trim()}`);
-
-    const sheetRows: Array<Array<string | number>> = [
-      [
-        "Neuways CRM — Marketing Manager Team Performance Summary (Aggregate Only)",
-      ],
-      [
-        `Period: ${matrix.period.preset.toUpperCase()} (${matrix.period.startDateKey} to ${matrix.period.endDateKey} IST)`,
-        "",
-        `Generated: ${generatedAtIst} IST`,
-        "",
-        `Filters: ${filterParts.length > 0 ? sanitizeExcelCellText(filterParts.join(", ")) : "All Active Sales Hierarchy"}`,
-      ],
+    const histSheetRows: Array<Array<string | number>> = [
+      ["Neuways CRM — Historical Interaction Activity Outcomes (Aggregate Only)"],
+      [periodLabel, "", `Generated: ${generatedAtIst} IST`, "", filterLine],
       [],
-      headers,
+      histHeaders,
     ];
-
-    const roleLabel = (role: SalesHierarchyRole, isTotal: boolean) =>
-      isTotal
-        ? "Team Total"
-        : role === "TEAM_LEADER"
-          ? "Team Leader"
-          : role === "SALES"
-            ? "Sales Agent"
-            : "Manager";
 
     for (const r of matrix.rows) {
       const indent = r.depth > 0 ? "  ".repeat(r.depth) : "";
-      sheetRows.push([
+      histSheetRows.push([
         r.rowType === "TEAM_TOTAL" ? "" : r.srNo,
         sanitizeExcelCellText(`${indent}${r.name}`),
         roleLabel(r.role, r.rowType === "TEAM_TOTAL"),
@@ -4453,7 +4739,7 @@ export class MarketingManagerService {
       ]);
     }
 
-    sheetRows.push([
+    histSheetRows.push([
       "",
       "Organization Total",
       "All Roles",
@@ -4465,8 +4751,8 @@ export class MarketingManagerService {
       ...MM_OUTCOME_COLUMNS.map((c) => matrix.grandTotal.outcomes[c.key] || 0),
     ]);
 
-    const ws = xlsx.utils.aoa_to_sheet(sheetRows);
-    ws["!cols"] = [
+    const wsHist = xlsx.utils.aoa_to_sheet(histSheetRows);
+    wsHist["!cols"] = [
       { wch: 8 },
       { wch: 30 },
       { wch: 15 },
@@ -4477,16 +4763,19 @@ export class MarketingManagerService {
       { wch: 15 },
       ...MM_OUTCOME_COLUMNS.map(() => ({ wch: 15 })),
     ];
-    // Freeze top 4 rows (title + metadata + blank + header row)
-    ws["!views"] = [{ state: "frozen", ySplit: 4, xSplit: 3 }];
+    wsHist["!views"] = [{ state: "frozen", ySplit: 4, xSplit: 3 }];
 
     const wb = xlsx.utils.book_new();
-    xlsx.utils.book_append_sheet(wb, ws, "Team Performance");
+    xlsx.utils.book_append_sheet(wb, wsUnified, "Team Performance");
+    xlsx.utils.book_append_sheet(wb, wsHist, "Historical Activity");
     const buffer = xlsx.write(wb, {
       type: "buffer",
       bookType: "xlsx",
     }) as Buffer;
-    const filename = `neuways-team-performance-${matrix.period.startDateKey}-to-${matrix.period.endDateKey}.xlsx`;
+    const filename =
+      matrix.period.preset === "all"
+        ? "neuways-team-performance-all-time.xlsx"
+        : `neuways-team-performance-${matrix.period.startDateKey}-to-${matrix.period.endDateKey}.xlsx`;
     return { buffer, filename, rowCount: matrix.rows.length };
   }
 

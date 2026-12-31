@@ -14,10 +14,15 @@ import {
   buildLeadAssignmentMetadata,
 } from './enquiry.service.js';
 import {
+  DirectoryUserNode,
   loadEmployeeDirectoryMap,
   recordAssignmentHistoryIdempotent,
   resolveAssignmentAttribution,
 } from './hierarchy-auth.service.js';
+import {
+  isValidAssignToEmailFormat,
+  normalizeAssignToEmail,
+} from '../utils/bulkUploadTemplateBuilder.js';
 import { normalizeMobile, normalizeEmail } from '../utils/normalization.js';
 import { getDefaultInitialFollowUpTime, zonedDateTimeToUtcDate } from '../utils/followUpSchedule.js';
 import { AuthUser } from '../types/auth.types.js';
@@ -37,17 +42,32 @@ export interface ParseFileResult {
   previewRows: Array<Record<string, any>>;
 }
 
+export type BulkImportAssignmentStatus = 'MATCHED' | 'UNASSIGNED' | 'AMBIGUOUS' | 'INVALID';
+
+export interface BulkImportEmployeeBreakdownItem {
+  employeeId: string | null;
+  name: string;
+  email: string | null;
+  role: string;
+  count: number;
+}
+
 export interface PreviewImportResult {
   importId: string;
   totalRows: number;
   validRows: number;
   duplicateRows: number;
   invalidRows: number;
+  invalidAssignmentRows?: number;
   missingPropertyRows: number;
+  hasAssignToColumn?: boolean;
   assignmentSummary: {
     assignedTarget: string;
     willAssignCount: number;
     willBeUnassignedCount: number;
+    assignedCount?: number;
+    unassignedCount?: number;
+    employeeBreakdown?: BulkImportEmployeeBreakdownItem[];
   };
   sampleValidatedRows: Array<{
     rowNumber: number;
@@ -56,7 +76,192 @@ export interface PreviewImportResult {
     projectName?: string;
     status: 'VALID' | 'DUPLICATE' | 'INVALID';
     reason?: string;
+    assignToRaw?: string;
+    matchedEmployeeName?: string;
+    matchedEmployeeRole?: string;
+    assignmentStatus?: BulkImportAssignmentStatus;
   }>;
+}
+
+interface AssignToMatchContext {
+  byId: Map<string, DirectoryUserNode>;
+  byEmail: Map<string, DirectoryUserNode[]>;
+  authorizedIds: Set<string>;
+}
+
+interface AssignToRowResolution {
+  status: BulkImportAssignmentStatus;
+  employee: DirectoryUserNode | null;
+  reason?: string;
+}
+
+const ASSIGN_TO_ELIGIBLE_ROLES = new Set<string>(['SALES', 'TEAM_LEADER', 'MANAGER']);
+const ASSIGN_TO_EMAIL_ONLY_ERROR =
+  'Assign To must be a valid registered employee email address (name matching is not supported to avoid duplicate-name conflicts).';
+
+function buildAuthorizedRecipientIds(
+  actor: AuthUser,
+  byId: Map<string, DirectoryUserNode>
+): Set<string> {
+  const allowed = new Set<string>();
+  const actorId = String(actor.id || '').trim();
+  const isEligibleActive = (u: DirectoryUserNode): boolean =>
+    u.isActive && u.isTeamActive !== false && ASSIGN_TO_ELIGIBLE_ROLES.has(u.role);
+
+  if (actor.role === 'ADMIN') {
+    for (const u of byId.values()) {
+      if (isEligibleActive(u)) allowed.add(u.id);
+    }
+    return allowed;
+  }
+
+  if (actor.role === 'SALES') {
+    const self = byId.get(actorId);
+    if (self && self.isActive) allowed.add(self.id);
+    return allowed;
+  }
+
+  if (actor.role === 'MARKETING_MANAGER') {
+    // Marketing Managers must leave Assign To blank (leads enter Bulk Uploaded Unassigned Pool).
+    return allowed;
+  }
+
+  if (actor.role === 'TEAM_LEADER') {
+    const self = byId.get(actorId);
+    if (self && isEligibleActive(self)) allowed.add(self.id);
+    for (const u of byId.values()) {
+      if (u.id !== actorId && u.role === 'SALES' && u.managerId === actorId && isEligibleActive(u)) {
+        allowed.add(u.id);
+      }
+    }
+    return allowed;
+  }
+
+  if (actor.role === 'MANAGER') {
+    const self = byId.get(actorId);
+    if (self && isEligibleActive(self)) allowed.add(self.id);
+    const tlIds = new Set<string>();
+    for (const u of byId.values()) {
+      if (u.id !== actorId && u.managerId === actorId && isEligibleActive(u)) {
+        if (u.role === 'TEAM_LEADER') {
+          tlIds.add(u.id);
+          allowed.add(u.id);
+        } else if (u.role === 'SALES') {
+          allowed.add(u.id);
+        }
+      }
+    }
+    if (tlIds.size > 0) {
+      for (const u of byId.values()) {
+        if (u.id !== actorId && u.role === 'SALES' && u.managerId && tlIds.has(u.managerId) && isEligibleActive(u)) {
+          allowed.add(u.id);
+        }
+      }
+    }
+  }
+
+  return allowed;
+}
+
+function buildAssignToMatchContext(
+  actor: AuthUser,
+  byId: Map<string, DirectoryUserNode>
+): AssignToMatchContext {
+  const byEmail = new Map<string, DirectoryUserNode[]>();
+  for (const node of byId.values()) {
+    const normEmail = normalizeAssignToEmail(node.email);
+    if (!normEmail) continue;
+    const list = byEmail.get(normEmail);
+    if (list) list.push(node);
+    else byEmail.set(normEmail, [node]);
+  }
+  return {
+    byId,
+    byEmail,
+    authorizedIds: buildAuthorizedRecipientIds(actor, byId),
+  };
+}
+
+function matchAssignToByEmail(
+  rawValue: unknown,
+  actor: AuthUser,
+  ctx: AssignToMatchContext
+): AssignToRowResolution {
+  const normalized = normalizeAssignToEmail(rawValue);
+  if (!normalized) {
+    return {
+      status: 'UNASSIGNED',
+      employee: null,
+      reason: 'Assign To left blank — routed to Unassigned Pool',
+    };
+  }
+
+  if (!isValidAssignToEmailFormat(normalized)) {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason: ASSIGN_TO_EMAIL_ONLY_ERROR,
+    };
+  }
+
+  if (actor.role === 'MARKETING_MANAGER') {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason:
+        'Marketing Managers cannot directly assign leads via bulk upload. Leave Assign To blank to place leads into the Unassigned Pool.',
+    };
+  }
+
+  const matches = ctx.byEmail.get(normalized) || [];
+  if (matches.length === 0) {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason: `Employee not found for email "${normalized}".`,
+    };
+  }
+
+  if (matches.length > 1) {
+    return {
+      status: 'AMBIGUOUS',
+      employee: null,
+      reason: 'Multiple CRM accounts matched this email address. Please contact an Administrator.',
+    };
+  }
+
+  const emp = matches[0];
+  if (!emp.isActive || emp.isTeamActive === false) {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason: 'Employee account is inactive and cannot receive leads.',
+    };
+  }
+
+  if (!ASSIGN_TO_ELIGIBLE_ROLES.has(emp.role)) {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason: 'Employee role is not eligible to receive assigned leads.',
+    };
+  }
+
+  if (!ctx.authorizedIds.has(emp.id)) {
+    return {
+      status: 'INVALID',
+      employee: null,
+      reason:
+        actor.role === 'SALES'
+          ? 'Sales Agents may only import leads assigned to their own account.'
+          : 'Employee is outside your authorized hierarchy.',
+    };
+  }
+
+  return {
+    status: 'MATCHED',
+    employee: emp,
+  };
 }
 
 // Field aliases for automatic mapping heuristic
@@ -115,6 +320,12 @@ const FIELD_ALIASES: Record<string, string[]> = {
   preferredContactTiming: [
     'timing', 'preferred timing', 'preferred contact timing', 'call time',
     'preferred time', 'preferred_contact_timing', 'contact_timing'
+  ],
+  assignTo: [
+    'assign to', 'assign_to', 'assignto', 'assigned to', 'assigned_to',
+    'assigned email', 'assigned_email', 'assignee email', 'assignee_email',
+    'owner email', 'owner_email', 'employee email', 'employee_email',
+    'sales agent email', 'agent email', 'assign to email', 'assign to (email)'
   ]
 };
 
@@ -434,6 +645,21 @@ export class BulkImportService {
     const mobileHeader = Object.keys(columnMapping).find((k) => columnMapping[k] === 'mobile')!;
     const emailHeader = Object.keys(columnMapping).find((k) => columnMapping[k] === 'email');
     const projectHeader = Object.keys(columnMapping).find((k) => columnMapping[k] === 'projectName');
+    const assignToHeader = Object.keys(columnMapping).find((k) => columnMapping[k] === 'assignTo');
+    const hasAssignToColumn = Boolean(assignToHeader);
+    const effectiveActor: AuthUser = actor || {
+      id: uploaderIdStr || '',
+      name: importDoc.uploadedByName || 'Uploader',
+      email: '',
+      role: importDoc.userRole,
+    };
+
+    // Batch-load employee directory ONCE for email-only Assign To resolution (zero N+1 queries)
+    let assignToCtx: AssignToMatchContext | null = null;
+    if (hasAssignToColumn) {
+      const dirMap = await loadEmployeeDirectoryMap().catch(() => new Map<string, DirectoryUserNode>());
+      assignToCtx = buildAssignToMatchContext(effectiveActor, dirMap);
+    }
 
     // Collect mobiles and emails for batch duplicate checking
     const mobileCandidates: string[] = [];
@@ -506,11 +732,18 @@ export class BulkImportService {
     let validRows = 0;
     let duplicateRows = 0;
     let invalidRows = 0;
+    let invalidAssignmentRows = 0;
     let missingPropertyRows = 0;
+    let assignedPreviewCount = 0;
+    let unassignedPreviewCount = 0;
+    const breakdownMap = new Map<string, BulkImportEmployeeBreakdownItem>();
 
     const seenMobilesInFile = new Set<string>();
     const seenEmailsInFile = new Set<string>();
     const sampleValidatedRows: PreviewImportResult['sampleValidatedRows'] = [];
+    const maxPreviewRows = hasAssignToColumn ? 50 : 10;
+    const maxInvalidAssignPreviewOverflow = 50;
+    let overflowInvalidShown = 0;
 
     for (let i = 0; i < stagedRows.length; i++) {
       const row = stagedRows[i];
@@ -518,6 +751,7 @@ export class BulkImportService {
       const rawName = String(row[nameHeader] || '').trim();
       const rawMobile = String(row[mobileHeader] || '').trim();
       const rawProject = projectHeader ? String(row[projectHeader] || '').trim() : '';
+      const rawAssignTo = assignToHeader ? String(row[assignToHeader] ?? '').trim() : '';
 
       if (!rawProject) {
         missingPropertyRows++;
@@ -525,14 +759,15 @@ export class BulkImportService {
 
       if (!rawName) {
         invalidRows++;
-        if (sampleValidatedRows.length < 10) {
+        if (sampleValidatedRows.length < maxPreviewRows) {
           sampleValidatedRows.push({
             rowNumber,
             name: '(Empty Name)',
             mobile: rawMobile,
             projectName: rawProject || undefined,
             status: 'INVALID',
-            reason: 'Missing customer name'
+            reason: 'Missing customer name',
+            ...(hasAssignToColumn ? { assignToRaw: rawAssignTo || undefined, assignmentStatus: 'INVALID' as const } : {}),
           });
         }
         continue;
@@ -543,14 +778,15 @@ export class BulkImportService {
         normMobile = normalizeMobile(rawMobile);
       } catch (err: any) {
         invalidRows++;
-        if (sampleValidatedRows.length < 10) {
+        if (sampleValidatedRows.length < maxPreviewRows) {
           sampleValidatedRows.push({
             rowNumber,
             name: rawName,
             mobile: rawMobile,
             projectName: rawProject || undefined,
             status: 'INVALID',
-            reason: err.message || 'Invalid mobile number'
+            reason: err.message || 'Invalid mobile number',
+            ...(hasAssignToColumn ? { assignToRaw: rawAssignTo || undefined, assignmentStatus: 'INVALID' as const } : {}),
           });
         }
         continue;
@@ -585,30 +821,102 @@ export class BulkImportService {
               ? 'Mobile duplicate'
               : 'Email duplicate';
         }
-        if (sampleValidatedRows.length < 10) {
+        if (sampleValidatedRows.length < maxPreviewRows) {
           sampleValidatedRows.push({
             rowNumber,
             name: rawName,
             mobile: rawMobile,
             projectName: rawProject || undefined,
             status: 'DUPLICATE',
-            reason
+            reason,
+            ...(hasAssignToColumn ? { assignToRaw: rawAssignTo || undefined } : {}),
           });
         }
         continue;
+      }
+
+      // Per-row strict email-only Assign To evaluation (ONLY after duplicate check, never writes to DB)
+      let assignRes: AssignToRowResolution | null = null;
+      if (hasAssignToColumn && assignToCtx) {
+        assignRes = matchAssignToByEmail(rawAssignTo, effectiveActor, assignToCtx);
+        if (assignRes.status === 'INVALID' || assignRes.status === 'AMBIGUOUS') {
+          invalidRows++;
+          invalidAssignmentRows++;
+          const canPush =
+            sampleValidatedRows.length < maxPreviewRows ||
+            overflowInvalidShown < maxInvalidAssignPreviewOverflow;
+          if (canPush) {
+            if (sampleValidatedRows.length >= maxPreviewRows) overflowInvalidShown++;
+            sampleValidatedRows.push({
+              rowNumber,
+              name: rawName,
+              mobile: rawMobile,
+              projectName: rawProject || undefined,
+              status: 'INVALID',
+              reason: assignRes.reason,
+              assignToRaw: rawAssignTo || undefined,
+              assignmentStatus: assignRes.status,
+            });
+          }
+          continue;
+        }
       }
 
       seenMobilesInFile.add(normMobile);
       if (normEmail) seenEmailsInFile.add(normEmail);
       validRows++;
 
-      if (sampleValidatedRows.length < 10) {
+      if (hasAssignToColumn && assignRes) {
+        if (assignRes.status === 'MATCHED' && assignRes.employee) {
+          assignedPreviewCount++;
+          const emp = assignRes.employee;
+          const existing = breakdownMap.get(emp.id);
+          if (existing) {
+            existing.count += 1;
+          } else {
+            breakdownMap.set(emp.id, {
+              employeeId: emp.id,
+              name: emp.name,
+              email: emp.email,
+              role: emp.role,
+              count: 1,
+            });
+          }
+        } else if (effectiveActor.role === 'SALES') {
+          assignedPreviewCount++;
+          const existing = breakdownMap.get(effectiveActor.id);
+          if (existing) {
+            existing.count += 1;
+          } else {
+            breakdownMap.set(effectiveActor.id, {
+              employeeId: effectiveActor.id,
+              name: effectiveActor.name,
+              email: effectiveActor.email || null,
+              role: effectiveActor.role,
+              count: 1,
+            });
+          }
+        } else {
+          unassignedPreviewCount++;
+        }
+      }
+
+      if (sampleValidatedRows.length < maxPreviewRows) {
         sampleValidatedRows.push({
           rowNumber,
           name: rawName,
           mobile: rawMobile,
           projectName: rawProject || undefined,
-          status: 'VALID'
+          status: 'VALID',
+          ...(hasAssignToColumn && assignRes
+            ? {
+                assignToRaw: rawAssignTo || undefined,
+                matchedEmployeeName: assignRes.employee?.name,
+                matchedEmployeeRole: assignRes.employee?.role,
+                assignmentStatus: assignRes.status,
+                reason: assignRes.status === 'UNASSIGNED' ? assignRes.reason : undefined,
+              }
+            : {}),
         });
       }
     }
@@ -617,10 +925,28 @@ export class BulkImportService {
     let assignedTarget = 'Uploader';
     let willAssignCount = validRows;
     let willBeUnassignedCount = 0;
+    let employeeBreakdown: BulkImportEmployeeBreakdownItem[] | undefined = undefined;
 
-    const role = actor ? actor.role : importDoc.userRole;
+    const role = effectiveActor.role;
 
-    if (role === 'SALES') {
+    if (hasAssignToColumn) {
+      willAssignCount = assignedPreviewCount;
+      willBeUnassignedCount = unassignedPreviewCount;
+      assignedTarget =
+        role === 'MARKETING_MANAGER'
+          ? 'Bulk Uploaded Unassigned Leads Pool (Assign To must be blank for Marketing Managers)'
+          : 'Per-Row Assign To (Exact Registered Email Only) / Unassigned Pool when Blank';
+      employeeBreakdown = Array.from(breakdownMap.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+      if (unassignedPreviewCount > 0) {
+        employeeBreakdown.push({
+          employeeId: null,
+          name: 'Unassigned Pool',
+          email: null,
+          role: 'UNASSIGNED',
+          count: unassignedPreviewCount,
+        });
+      }
+    } else if (role === 'SALES') {
       assignedTarget = 'Self (Sales Agent)';
       willAssignCount = validRows;
       willBeUnassignedCount = 0;
@@ -643,11 +969,16 @@ export class BulkImportService {
       validRows,
       duplicateRows,
       invalidRows,
+      invalidAssignmentRows,
       missingPropertyRows,
+      hasAssignToColumn,
       assignmentSummary: {
         assignedTarget,
         willAssignCount,
-        willBeUnassignedCount
+        willBeUnassignedCount,
+        assignedCount: willAssignCount,
+        unassignedCount: willBeUnassignedCount,
+        ...(employeeBreakdown ? { employeeBreakdown } : {}),
       },
       sampleValidatedRows
     };
@@ -708,52 +1039,66 @@ export class BulkImportService {
     let resolvedAssignedToId: Types.ObjectId | null = null;
     let resolvedAssignedToName: string | undefined = undefined;
 
+    const hasAssignToColumn = values.includes('assignTo');
+
     if (actor.role === 'SALES') {
       // Sales Agent leads must remain assigned to uploader
       resolvedMethod = 'SELF';
       resolvedAssignedToId = new Types.ObjectId(actor.id);
       resolvedAssignedToName = actor.name;
     } else if (actor.role === 'MANAGER' || actor.role === 'TEAM_LEADER') {
-      // Supervisors can assign imported leads only to eligible active members in their permitted hierarchy
-      if (!assignmentConfig.assignedToId) {
-        throw new Error(
-          actor.role === 'TEAM_LEADER'
-            ? 'Team Leaders must select an eligible Sales Agent from their team.'
-            : 'Managers must select an eligible member from their team.'
-        );
-      }
+      // When per-row Assign To column is mapped, each row resolves strictly by employee email
+      if (hasAssignToColumn && !assignmentConfig.assignedToId) {
+        resolvedMethod = 'MANUAL';
+        resolvedAssignedToId = null;
+        resolvedAssignedToName = undefined;
+      } else {
+        // Supervisors can assign imported leads only to eligible active members in their permitted hierarchy
+        if (!assignmentConfig.assignedToId) {
+          throw new Error(
+            actor.role === 'TEAM_LEADER'
+              ? 'Team Leaders must select an eligible Sales Agent from their team.'
+              : 'Managers must select an eligible member from their team.'
+          );
+        }
 
-      const isAllowed = await enquiryService.isUserInManagerTeam(actor, assignmentConfig.assignedToId);
-      if (!isAllowed) {
-        throw new Error(
-          actor.role === 'TEAM_LEADER'
-            ? 'Access denied: Team Leaders may only assign enquiries to active Sales Agents in their own team.'
-            : 'Access denied: Managers may only assign enquiries to active members of their own team.'
-        );
-      }
+        const isAllowed = await enquiryService.isUserInManagerTeam(actor, assignmentConfig.assignedToId);
+        if (!isAllowed) {
+          throw new Error(
+            actor.role === 'TEAM_LEADER'
+              ? 'Access denied: Team Leaders may only assign enquiries to active Sales Agents in their own team.'
+              : 'Access denied: Managers may only assign enquiries to active members of their own team.'
+          );
+        }
 
-      const assignedToStr = assignmentConfig.assignedToId.toString();
-      const assignedUser = await User.findById(assignedToStr).select('name isActive role');
-      const isSelfSupervisor =
-        assignedToStr === actor.id && (assignedUser?.role === 'MANAGER' || assignedUser?.role === 'TEAM_LEADER');
-      const isValidMemberRole =
-        assignedUser?.role === 'SALES' ||
-        (actor.role === 'MANAGER' && assignedUser?.role === 'TEAM_LEADER') ||
-        isSelfSupervisor;
-      if (!assignedUser || !assignedUser.isActive || !isValidMemberRole) {
-        throw new Error('Selected team member is inactive or invalid.');
-      }
+        const assignedToStr = assignmentConfig.assignedToId.toString();
+        const assignedUser = await User.findById(assignedToStr).select('name isActive role');
+        const isSelfSupervisor =
+          assignedToStr === actor.id && (assignedUser?.role === 'MANAGER' || assignedUser?.role === 'TEAM_LEADER');
+        const isValidMemberRole =
+          assignedUser?.role === 'SALES' ||
+          (actor.role === 'MANAGER' && assignedUser?.role === 'TEAM_LEADER') ||
+          isSelfSupervisor;
+        if (!assignedUser || !assignedUser.isActive || !isValidMemberRole) {
+          throw new Error('Selected team member is inactive or invalid.');
+        }
 
-      resolvedMethod = 'MANUAL';
-      resolvedAssignedToId = new Types.ObjectId(assignedToStr);
-      resolvedAssignedToName = assignedUser.name;
+        resolvedMethod = 'MANUAL';
+        resolvedAssignedToId = new Types.ObjectId(assignedToStr);
+        resolvedAssignedToName = assignedUser.name;
+      }
     } else if (actor.role === 'MARKETING_MANAGER') {
       // Marketing Manager bulk uploads ALWAYS enter the Bulk Uploaded unassigned pool
       resolvedMethod = 'MANUAL';
       resolvedAssignedToId = null;
       resolvedAssignedToName = undefined;
     } else if (actor.role === 'ADMIN') {
-      if (assignmentConfig.method === 'MANUAL') {
+      if (hasAssignToColumn) {
+        // Per-row Assign To email column controls assignment (blank rows go to Unassigned Pool)
+        resolvedMethod = 'MANUAL';
+        resolvedAssignedToId = null;
+        resolvedAssignedToName = undefined;
+      } else if (assignmentConfig.method === 'MANUAL') {
         if (!assignmentConfig.assignedToId) {
           throw new Error("Manual assignment requires selecting an active Sales Agent.");
         }
@@ -819,6 +1164,8 @@ export class BulkImportService {
     const sourceHeader = Object.keys(mapping).find((k) => mapping[k] === 'source');
     const methodHeader = Object.keys(mapping).find((k) => mapping[k] === 'preferredContactMethod');
     const timingHeader = Object.keys(mapping).find((k) => mapping[k] === 'preferredContactTiming');
+    const assignToHeader = Object.keys(mapping).find((k) => mapping[k] === 'assignTo');
+    const hasAssignToColumn = Boolean(assignToHeader);
 
     const uploader = await User.findById(importDoc.uploadedBy).select('name email role');
     const actor: AuthUser = {
@@ -827,6 +1174,10 @@ export class BulkImportService {
       email: uploader?.email || 'bulk-uploader@neuways.local',
       role: importDoc.userRole
     };
+
+    // Batch-load employee directory & email map ONCE per import job (eliminates N+1 per-row DB queries)
+    const batchDirMap = await loadEmployeeDirectoryMap().catch(() => new Map<string, DirectoryUserNode>());
+    const assignToCtx = hasAssignToColumn ? buildAssignToMatchContext(actor, batchDirMap) : null;
 
     let processedCount = importDoc.processedRows || 0;
     let importedCount = importDoc.importedCount || 0;
@@ -1112,8 +1463,29 @@ export class BulkImportService {
             }
           }
 
-          // Skip this duplicate row!
+          // Skip this duplicate row! (Never reassigns existing CRM ownership or history.)
           continue;
+        }
+
+        // 3b. Per-row strict email-only Assign To resolution & revalidation before persistence
+        let perRowAssignResolution: AssignToRowResolution | null = null;
+        if (hasAssignToColumn && assignToCtx && assignToHeader) {
+          const rawAssignTo = row[assignToHeader];
+          perRowAssignResolution = matchAssignToByEmail(rawAssignTo, actor, assignToCtx);
+          if (perRowAssignResolution.status === 'INVALID' || perRowAssignResolution.status === 'AMBIGUOUS') {
+            invalidCount++;
+            processedCount++;
+            row._processed = true;
+            row._status = 'INVALID';
+            rowErrors.push({
+              rowNumber,
+              customerIdentifier: `${rawName} (${rawMobile})`,
+              field: 'assignTo',
+              category: 'INVALID',
+              reason: perRowAssignResolution.reason || ASSIGN_TO_EMAIL_ONLY_ERROR,
+            });
+            continue;
+          }
         }
 
         // Add to file-seen trackers for subsequent rows (same batch and future batches)
@@ -1161,7 +1533,26 @@ export class BulkImportService {
         let unassignedReason: string | undefined = undefined;
 
         try {
-          if (actor.role === 'SALES') {
+          if (hasAssignToColumn && perRowAssignResolution) {
+            // Strict per-row email-only Assign To mode:
+            // - Valid matched email assigns directly to that employee's ObjectId (even without projectName)
+            // - Blank Assign To routes to Unassigned Pool (never falls back to Admin/Round Robin/Supervisor)
+            //   except SALES agents whose own blank uploads remain assigned to themselves per CRM policy
+            if (perRowAssignResolution.status === 'MATCHED' && perRowAssignResolution.employee) {
+              assignedToId = perRowAssignResolution.employee.id;
+              isAssigned = true;
+            } else if (actor.role === 'SALES') {
+              assignedToId = actor.id;
+              isAssigned = true;
+            } else {
+              assignedToId = null;
+              isAssigned = false;
+              unassignedReason =
+                actor.role === 'MARKETING_MANAGER'
+                  ? 'Pending Marketing Manager distribution'
+                  : 'Assign To left blank in bulk upload';
+            }
+          } else if (actor.role === 'SALES') {
             // Sales agent leads always assigned to uploader
             assignedToId = actor.id;
             isAssigned = true;
@@ -1238,9 +1629,7 @@ export class BulkImportService {
             assignedToId === actor.id;
           const shouldLockOnImport = Boolean(isAssigned && assignedToId) && !isSelfHeldSupervisorPool;
           const importAssignedAt = isAssigned && assignedToId ? new Date() : null;
-          const bulkDirMap = isAssigned && assignedToId
-            ? await loadEmployeeDirectoryMap().catch(() => undefined)
-            : undefined;
+          const bulkDirMap = isAssigned && assignedToId ? batchDirMap : undefined;
           const importAttribution = isAssigned && assignedToId
             ? resolveAssignmentAttribution({
                 actor: isRoundRobinAssignment ? null : actor,
@@ -1304,9 +1693,17 @@ export class BulkImportService {
               : {})
           });
 
+          const cachedAssignedNode = isAssigned && assignedToId ? batchDirMap.get(assignedToId) : undefined;
           const assignedUser =
             isAssigned && assignedToId
-              ? await User.findById(assignedToId).select('name role isActive')
+              ? cachedAssignedNode
+                ? {
+                    _id: cachedAssignedNode._id,
+                    name: cachedAssignedNode.name,
+                    role: cachedAssignedNode.role,
+                    isActive: cachedAssignedNode.isActive,
+                  }
+                : await User.findById(assignedToId).select('name role isActive')
               : null;
 
           // Atomically persist Enquiry + FollowUpTask + EnquiryActivity per row

@@ -40,7 +40,12 @@ import {
   normalizeLeadSource,
   formatLeadSourceLabel,
 } from "../models/enquiry.model.js";
-import type { FollowUpBucket } from "../utils/followUpSchedule.js";
+import type {
+  FollowUpBucket,
+  DashboardDatePeriod,
+} from "../utils/followUpSchedule.js";
+
+export type { DashboardDatePeriod };
 
 export {
   ClosureType,
@@ -551,6 +556,8 @@ export interface ListEnquiriesQuery {
   search?: string;
   currentStage?: string;
   stage?: string;
+  pipelineStage?: string;
+  rejectionReason?: string;
   completedDeals?: boolean | string;
   excludeCompletedDeals?: boolean | string;
   rejected?: boolean | string;
@@ -747,6 +754,40 @@ export interface ScheduledMilestonesSummary {
   futureSiteVisits: number;
 }
 
+export interface CurrentPipelineRejectionBreakdown {
+  junk: number;
+  notInterested: number;
+  dealLost: number;
+  bookedOther: number;
+  bookedBySomeone: number;
+  legacyRejected: number;
+}
+
+export interface CurrentPipelineSummary {
+  /** Sum of the 10 visible mutually exclusive pipeline cards (Connected through Deal Lost & Not Interested). */
+  total: number;
+  /** Separate count of untouched New Leads (displayed in top New Leads KPI, excluded from `total`). */
+  newLead: number;
+  /** Total eligible CRM leads evaluated across all sales stages, all rejection reasons, and untouched New Leads. */
+  totalEligibleLeads?: number;
+  connected: number;
+  detailsShared: number;
+  meetingPlanned: number;
+  siteVisitPlanned: number;
+  meetingDone: number;
+  siteVisitDone: number;
+  negotiation: number;
+  dealDone: number;
+  /** Authoritative count of unique leads whose current terminal classification is DEAL_LOST. */
+  dealLost: number;
+  /** Authoritative count of unique leads whose current terminal classification is NOT_INTERESTED. */
+  notInterested: number;
+  /** Preserved parent total of all rejected leads across all 5 reasons + legacy fallback. */
+  rejected: number;
+  rejectionBreakdown: CurrentPipelineRejectionBreakdown;
+  excludedCount?: number;
+}
+
 export interface DashboardSummaryData {
   dailyVelocity: number;
   pendingFollowUpsCount: number;
@@ -776,6 +817,7 @@ export interface DashboardSummaryData {
     negotiation: number;
     dealDone: number;
   };
+  currentPipeline?: CurrentPipelineSummary;
   completedDealsCount?: number;
   rejectedCount?: number;
   dealLostCount?: number;
@@ -1013,7 +1055,6 @@ export interface DeleteEnquiryResult {
   message: string;
 }
 
-export type DashboardDatePeriod = "today" | "week" | "month";
 export type ReportPeriod =
   | "today"
   | "yesterday"
@@ -1220,6 +1261,25 @@ export type FollowUpSevenStageKey =
   | "SITE_VISIT_COMPLETED"
   | "DEAL_DONE";
 
+export type FollowUpActiveCurrentStageKey =
+  | "CONNECTED"
+  | "DETAILS_SHARED"
+  | "MEETING_SCHEDULED"
+  | "MEETING_DONE"
+  | "SITE_VISIT_PLANNED"
+  | "SITE_VISIT_COMPLETED"
+  | "NEGOTIATION";
+
+export interface SalesFollowUpActiveCurrentStageCounts {
+  connected: number;
+  detailsShared: number;
+  meetingPlanned: number;
+  meetingDone: number;
+  siteVisitPlanned: number;
+  siteVisitDone: number;
+  negotiation: number;
+}
+
 export type FollowUpNineCategoryKey =
   | "NO_ANSWER"
   | "CALL_BACK_REQUESTED"
@@ -1314,6 +1374,8 @@ export interface SalesFollowUpItem {
   stageCategory?: FollowUpStageCategory;
   stageKey?: FollowUpSevenStageKey;
   outcomeStageKey?: FollowUpTenCategoryKey;
+  currentStageCode?: string;
+  currentStageLabel?: string;
   activityKey?: FutureFollowUpActivityKey;
   futureStageKey?: FollowUpSevenStageKey;
   futureStageLabel?: string;
@@ -1376,6 +1438,22 @@ export interface SalesFollowUpScheduleData {
   stageCounts?: SalesFollowUpScheduleStageSummary;
   sevenStageCounts?: SalesFollowUpScheduleSevenStageSummary;
   outcomeStageCounts?: SalesFollowUpOutcomeCategorySummary;
+  activeCurrentStageCounts?: {
+    pending: SalesFollowUpActiveCurrentStageCounts;
+    today: SalesFollowUpActiveCurrentStageCounts;
+    future: SalesFollowUpActiveCurrentStageCounts;
+    totals: {
+      pending: number;
+      today: number;
+      future: number;
+    };
+  };
+  excludedUntouchedNewLeadsCount?: {
+    pending: number;
+    today: number;
+    future: number;
+    total: number;
+  };
   futureStageMatrix?: FutureFollowUpMatrixRow[];
   futureMatrixTotal?: number;
   outcomesSummary?: SalesFollowUpOutcomesSummary;
@@ -1405,7 +1483,7 @@ export interface CorrectJourneyProgressResult {
   activity?: IEnquiryActivity;
 }
 
-export type ManagerPendingStageKey = FollowUpNineCategoryKey;
+export type ManagerPendingStageKey = FollowUpActiveCurrentStageKey;
 
 export interface ManagerPendingOverdueLeadItem {
   enquiryId: string;
@@ -1489,6 +1567,7 @@ export interface ManagerPendingFollowUpsResult {
     businessTimezone: string;
     evaluatedAt: string;
     totalOverdueCount: number;
+    excludedUntouchedNewLeadsCount?: number;
     stages: ManagerPendingStageGroup[];
     agentBreakdown: ManagerPendingAgentBreakdownItem[];
     items: ManagerPendingOverdueLeadItem[];
@@ -1534,7 +1613,9 @@ export interface QualifiedJourneyProspectItem {
   budgetMin?: number;
   budgetMax?: number;
   currentStage: WorkflowStage;
+  currentStageCode?: string;
   currentStageLabel: string;
+  resolvedCurrentStageLabel?: string;
   assignedAgentId?: string;
   assignedAgentName: string;
   assignedAgentRole?: string | null;
@@ -1575,6 +1656,13 @@ export interface LeadQualificationOverviewQuery {
   page?: number;
   limit?: number;
   period?: DashboardDatePeriod;
+  /**
+   * Reporting period used ONLY to split untouched NEW_LEAD records inside COLD:
+   *  - createdAt inside newLeadsPeriod  -> 0% COLD (matches Dashboard New Leads KPI)
+   *  - createdAt outside newLeadsPeriod -> 10% COLD (preserves truthful "New Lead" stage label)
+   * Full live inventory (Total Cold, Warm, Hot, Completed) is NEVER truncated by newLeadsPeriod.
+   */
+  newLeadsPeriod?: DashboardDatePeriod;
 }
 
 export interface QualificationJourneyStageRow {
@@ -1625,6 +1713,36 @@ export interface LeadQualificationOverviewResult {
       journeyProgress?: number;
       journeyProgressStage?: string;
     }>;
+    reconciliation?: {
+      totalExaminedLeads: number;
+      totalEligibleCrmLeads: number;
+      classified: {
+        hot: number;
+        warm: number;
+        cold: number;
+        completed: number;
+        totalActive: number;
+        totalClassified: number;
+      };
+      excluded: {
+        rejected: number;
+        rejectionBreakdown: {
+          junk: number;
+          notInterested: number;
+          dealLost: number;
+          bookedOther: number;
+          bookedBySomeone: number;
+          legacyRejected: number;
+        };
+        dnc: number;
+        inactive: number;
+        unconfirmedAutomation: number;
+        otherExcluded: number;
+      };
+      unresolved: number;
+      duplicateIdsCount: number;
+      unexplainedDifference: number;
+    };
     prospects: QualifiedJourneyProspectItem[];
     pagination: {
       page: number;

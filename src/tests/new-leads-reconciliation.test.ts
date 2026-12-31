@@ -40,7 +40,10 @@ import {
   TeamPerformanceHttpError,
   teamPerformanceService,
 } from "../services/team-performance.service.js";
-import { resolveAuthoritativeCurrentStage, buildLeadExportRows } from "../services/lead-export.service.js";
+import {
+  resolveAuthoritativeCurrentStage,
+  buildLeadExportRows,
+} from "../services/lead-export.service.js";
 import {
   NewLeadEligibilityError,
   findHistoricallyProcessedEnquiryIds,
@@ -108,10 +111,12 @@ const matchesMongo = (doc: any, filter: any = {}): boolean => {
       !(cond instanceof Date)
     ) {
       if ("$in" in cond && Array.isArray((cond as any).$in)) {
-        if (!(cond as any).$in.some((item: any) => valuesEqual(val, item))) return false;
+        if (!(cond as any).$in.some((item: any) => valuesEqual(val, item)))
+          return false;
       }
       if ("$nin" in cond && Array.isArray((cond as any).$nin)) {
-        if ((cond as any).$nin.some((item: any) => valuesEqual(val, item))) return false;
+        if ((cond as any).$nin.some((item: any) => valuesEqual(val, item)))
+          return false;
       }
       if ("$ne" in cond) {
         const ne = (cond as any).$ne;
@@ -125,26 +130,63 @@ const matchesMongo = (doc: any, filter: any = {}): boolean => {
         const exists = val !== undefined && val !== null;
         if (exists !== Boolean((cond as any).$exists)) return false;
       }
-      if ("$type" in cond && (cond as any).$type === "string" && typeof val !== "string") {
+      if (
+        "$type" in cond &&
+        (cond as any).$type === "string" &&
+        typeof val !== "string"
+      ) {
         return false;
       }
       if ("$gte" in cond) {
-        const a = val instanceof Date ? val.getTime() : typeof val === "number" ? val : new Date(val).getTime();
-        const b = (cond as any).$gte instanceof Date ? (cond as any).$gte.getTime() : typeof (cond as any).$gte === "number" ? (cond as any).$gte : new Date((cond as any).$gte).getTime();
+        const a =
+          val instanceof Date
+            ? val.getTime()
+            : typeof val === "number"
+              ? val
+              : new Date(val).getTime();
+        const b =
+          (cond as any).$gte instanceof Date
+            ? (cond as any).$gte.getTime()
+            : typeof (cond as any).$gte === "number"
+              ? (cond as any).$gte
+              : new Date((cond as any).$gte).getTime();
         if (Number.isNaN(a) || a < b) return false;
       }
       if ("$lte" in cond) {
-        const a = val instanceof Date ? val.getTime() : typeof val === "number" ? val : new Date(val).getTime();
-        const b = (cond as any).$lte instanceof Date ? (cond as any).$lte.getTime() : typeof (cond as any).$lte === "number" ? (cond as any).$lte : new Date((cond as any).$lte).getTime();
+        const a =
+          val instanceof Date
+            ? val.getTime()
+            : typeof val === "number"
+              ? val
+              : new Date(val).getTime();
+        const b =
+          (cond as any).$lte instanceof Date
+            ? (cond as any).$lte.getTime()
+            : typeof (cond as any).$lte === "number"
+              ? (cond as any).$lte
+              : new Date((cond as any).$lte).getTime();
         if (Number.isNaN(a) || a > b) return false;
       }
       if ("$lt" in cond) {
-        const a = val instanceof Date ? val.getTime() : typeof val === "number" ? val : new Date(val).getTime();
-        const b = (cond as any).$lt instanceof Date ? (cond as any).$lt.getTime() : typeof (cond as any).$lt === "number" ? (cond as any).$lt : new Date((cond as any).$lt).getTime();
+        const a =
+          val instanceof Date
+            ? val.getTime()
+            : typeof val === "number"
+              ? val
+              : new Date(val).getTime();
+        const b =
+          (cond as any).$lt instanceof Date
+            ? (cond as any).$lt.getTime()
+            : typeof (cond as any).$lt === "number"
+              ? (cond as any).$lt
+              : new Date((cond as any).$lt).getTime();
         if (Number.isNaN(a) || a >= b) return false;
       }
       if ("$regex" in cond) {
-        const rx = new RegExp((cond as any).$regex, (cond as any).$options || "");
+        const rx = new RegExp(
+          (cond as any).$regex,
+          (cond as any).$options || "",
+        );
         if (!rx.test(String(val ?? ""))) return false;
       }
       continue;
@@ -162,7 +204,12 @@ const makeChain = (rows: any[]) => {
     sort: (spec: any) => {
       if (spec?.createdAt) {
         const dir = spec.createdAt;
-        out.sort((a, b) => (new Date(a.createdAt || 0).getTime() - new Date(b.createdAt || 0).getTime()) * dir);
+        out.sort(
+          (a, b) =>
+            (new Date(a.createdAt || 0).getTime() -
+              new Date(b.createdAt || 0).getTime()) *
+            dir,
+        );
       }
       return chain;
     },
@@ -195,7 +242,9 @@ const test = async (name: string, fn: () => Promise<void> | void) => {
 };
 
 async function run() {
-  console.log("\n=== New Leads Classification & 100-Lead Reconciliation Suite ===\n");
+  console.log(
+    "\n=== New Leads Classification & 100-Lead Reconciliation Suite ===\n",
+  );
 
   const orig = {
     readyState: mongoose.connection.readyState,
@@ -224,19 +273,92 @@ async function run() {
   const sales1Id = new Types.ObjectId();
   const sales2Id = new Types.ObjectId();
 
-  const adminUser: AuthUser = { id: adminId.toString(), name: "Admin Root", email: "a@nl.test", role: "ADMIN" };
-  const mmUser: AuthUser = { id: mmId.toString(), name: "Priya MM", email: "mm@nl.test", role: "MARKETING_MANAGER" };
-  const mgrUser: AuthUser = { id: mgrId.toString(), name: "Manager Alpha", email: "m@nl.test", role: "MANAGER" };
-  const tlUser: AuthUser = { id: tlId.toString(), name: "TL Beta", email: "tl@nl.test", role: "TEAM_LEADER" };
-  const sales1User: AuthUser = { id: sales1Id.toString(), name: "Sales One", email: "s1@nl.test", role: "SALES" };
+  const adminUser: AuthUser = {
+    id: adminId.toString(),
+    name: "Admin Root",
+    email: "a@nl.test",
+    role: "ADMIN",
+  };
+  const mmUser: AuthUser = {
+    id: mmId.toString(),
+    name: "Priya MM",
+    email: "mm@nl.test",
+    role: "MARKETING_MANAGER",
+  };
+  const mgrUser: AuthUser = {
+    id: mgrId.toString(),
+    name: "Manager Alpha",
+    email: "m@nl.test",
+    role: "MANAGER",
+  };
+  const tlUser: AuthUser = {
+    id: tlId.toString(),
+    name: "TL Beta",
+    email: "tl@nl.test",
+    role: "TEAM_LEADER",
+  };
+  const sales1User: AuthUser = {
+    id: sales1Id.toString(),
+    name: "Sales One",
+    email: "s1@nl.test",
+    role: "SALES",
+  };
 
   const usersStore = [
-    { _id: adminId, id: adminId.toString(), name: "Admin Root", email: "a@nl.test", role: "ADMIN", isActive: true, managerId: null },
-    { _id: mmId, id: mmId.toString(), name: "Priya MM", email: "mm@nl.test", role: "MARKETING_MANAGER", isActive: true, managerId: null },
-    { _id: mgrId, id: mgrId.toString(), name: "Manager Alpha", email: "m@nl.test", role: "MANAGER", isActive: true, managerId: null },
-    { _id: tlId, id: tlId.toString(), name: "TL Beta", email: "tl@nl.test", role: "TEAM_LEADER", isActive: true, managerId: mgrId },
-    { _id: sales1Id, id: sales1Id.toString(), name: "Sales One", email: "s1@nl.test", role: "SALES", isActive: true, managerId: tlId },
-    { _id: sales2Id, id: sales2Id.toString(), name: "Sales Two", email: "s2@nl.test", role: "SALES", isActive: true, managerId: tlId },
+    {
+      _id: adminId,
+      id: adminId.toString(),
+      name: "Admin Root",
+      email: "a@nl.test",
+      role: "ADMIN",
+      isActive: true,
+      managerId: null,
+    },
+    {
+      _id: mmId,
+      id: mmId.toString(),
+      name: "Priya MM",
+      email: "mm@nl.test",
+      role: "MARKETING_MANAGER",
+      isActive: true,
+      managerId: null,
+    },
+    {
+      _id: mgrId,
+      id: mgrId.toString(),
+      name: "Manager Alpha",
+      email: "m@nl.test",
+      role: "MANAGER",
+      isActive: true,
+      managerId: null,
+    },
+    {
+      _id: tlId,
+      id: tlId.toString(),
+      name: "TL Beta",
+      email: "tl@nl.test",
+      role: "TEAM_LEADER",
+      isActive: true,
+      managerId: mgrId,
+    },
+    {
+      _id: sales1Id,
+      id: sales1Id.toString(),
+      name: "Sales One",
+      email: "s1@nl.test",
+      role: "SALES",
+      isActive: true,
+      managerId: tlId,
+    },
+    {
+      _id: sales2Id,
+      id: sales2Id.toString(),
+      name: "Sales Two",
+      email: "s2@nl.test",
+      role: "SALES",
+      isActive: true,
+      managerId: tlId,
+    },
   ];
 
   // Build exact 100-lead dataset:
@@ -293,10 +415,41 @@ async function run() {
       } else if (i < 20) {
         // Assignment changed, duplicate alert, metadata-only LEAD_UPDATED, system sync
         activityStore.push(
-          { _id: new Types.ObjectId(), enquiryId: id, performedBy: adminId, type: "ASSIGNMENT_CHANGED", isSystem: false, createdAt: now },
-          { _id: new Types.ObjectId(), enquiryId: id, performedBy: adminId, type: "DUPLICATE_DETECTED", isSystem: true, createdAt: now },
-          { _id: new Types.ObjectId(), enquiryId: id, performedBy: owner, type: "LEAD_UPDATED", isSystem: false, note: "Fixed typo in name", createdAt: now },
-          { _id: new Types.ObjectId(), enquiryId: id, performedBy: owner, actorRole: "SYSTEM", type: "CALL_ATTEMPT", outcome: "NO_ANSWER", isSystem: true, createdAt: now },
+          {
+            _id: new Types.ObjectId(),
+            enquiryId: id,
+            performedBy: adminId,
+            type: "ASSIGNMENT_CHANGED",
+            isSystem: false,
+            createdAt: now,
+          },
+          {
+            _id: new Types.ObjectId(),
+            enquiryId: id,
+            performedBy: adminId,
+            type: "DUPLICATE_DETECTED",
+            isSystem: true,
+            createdAt: now,
+          },
+          {
+            _id: new Types.ObjectId(),
+            enquiryId: id,
+            performedBy: owner,
+            type: "LEAD_UPDATED",
+            isSystem: false,
+            note: "Fixed typo in name",
+            createdAt: now,
+          },
+          {
+            _id: new Types.ObjectId(),
+            enquiryId: id,
+            performedBy: owner,
+            actorRole: "SYSTEM",
+            type: "CALL_ATTEMPT",
+            outcome: "NO_ANSWER",
+            isSystem: true,
+            createdAt: now,
+          },
         );
       } else if (i < 25) {
         // Initial remark at lead creation (metadata.isInitialRemark === true)
@@ -382,7 +535,10 @@ async function run() {
     } else if (i < 95) {
       // 5 Meeting Planned
       base.currentStage = "MEETING_PLAN";
-      base.meetingPlan = { meetingDate: tomorrow.toISOString().slice(0, 10), status: "SCHEDULED" };
+      base.meetingPlan = {
+        meetingDate: tomorrow.toISOString().slice(0, 10),
+        status: "SCHEDULED",
+      };
       activityStore.push({
         _id: new Types.ObjectId(),
         enquiryId: id,
@@ -395,7 +551,10 @@ async function run() {
     } else {
       // 5 Site Visit Planned
       base.currentStage = "SITE_VISIT_PLAN";
-      base.siteVisitPlan = { siteVisitDate: tomorrow.toISOString().slice(0, 10), status: "SCHEDULED" };
+      base.siteVisitPlan = {
+        siteVisitDate: tomorrow.toISOString().slice(0, 10),
+        status: "SCHEDULED",
+      };
       activityStore.push({
         _id: new Types.ObjectId(),
         enquiryId: id,
@@ -417,9 +576,11 @@ async function run() {
     (EnquiryActivity as any)._isMocked = true;
     (FollowUpTask as any)._isMocked = true;
 
-    (User as any).find = (f: any = {}) => makeChain(usersStore.filter((u) => matchesMongo(u, f)));
+    (User as any).find = (f: any = {}) =>
+      makeChain(usersStore.filter((u) => matchesMongo(u, f)));
     (User as any).findById = (id: any) => {
-      const found = usersStore.find((u) => toIdStr(u._id) === toIdStr(id)) || null;
+      const found =
+        usersStore.find((u) => toIdStr(u._id) === toIdStr(id)) || null;
       const single: any = {
         select: () => single,
         populate: () => single,
@@ -430,15 +591,23 @@ async function run() {
       };
       return single;
     };
-    (Enquiry as any).find = (f: any = {}) => makeChain(enquiryStore.filter((e) => matchesMongo(e, f)));
+    (Enquiry as any).find = (f: any = {}) =>
+      makeChain(enquiryStore.filter((e) => matchesMongo(e, f)));
     (Enquiry as any).countDocuments = async (f: any = {}) =>
       enquiryStore.filter((e) => matchesMongo(e, f)).length;
     (EnquiryActivity as any).find = (f: any = {}) => {
       if (failActivities) {
         return {
-          select() { return this; },
-          lean: async () => { throw new Error("Simulated activity DB failure"); },
-          then: (_: any, rej: any) => Promise.reject(new Error("Simulated activity DB failure")).catch(rej),
+          select() {
+            return this;
+          },
+          lean: async () => {
+            throw new Error("Simulated activity DB failure");
+          },
+          then: (_: any, rej: any) =>
+            Promise.reject(new Error("Simulated activity DB failure")).catch(
+              rej,
+            ),
         };
       }
       return makeChain(activityStore.filter((a) => matchesMongo(a, f)));
@@ -446,9 +615,14 @@ async function run() {
     (FollowUpTask as any).find = (f: any = {}) => {
       if (failTasks) {
         return {
-          select() { return this; },
-          lean: async () => { throw new Error("Simulated task DB failure"); },
-          then: (_: any, rej: any) => Promise.reject(new Error("Simulated task DB failure")).catch(rej),
+          select() {
+            return this;
+          },
+          lean: async () => {
+            throw new Error("Simulated task DB failure");
+          },
+          then: (_: any, rej: any) =>
+            Promise.reject(new Error("Simulated task DB failure")).catch(rej),
         };
       }
       return makeChain(taskStore.filter((t) => matchesMongo(t, f)));
@@ -461,78 +635,225 @@ async function run() {
     const controller = new EnquiryController(service);
 
     await test("01. Unit rules: qualifying activities & tasks vs untouched system records", () => {
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "CALL_ATTEMPT", outcome: "NO_ANSWER" }), true);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "CUSTOM", metadata: { outcome: "CONNECTED" } }), true);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "ASSIGNMENT_CHANGED" }), false);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "LEAD_UPDATED" }), false);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "REMARK_ADDED", metadata: { isInitialRemark: true } }), false);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "CALL_ATTEMPT", isSystem: true, outcome: "CONNECTED" }), false);
-      assert.equal(isQualifyingFollowUpActivityForNewLeads({ type: "CALL_ATTEMPT", actorRole: "SYSTEM" }), false);
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({
+          type: "CALL_ATTEMPT",
+          outcome: "NO_ANSWER",
+        }),
+        true,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({
+          type: "CUSTOM",
+          metadata: { outcome: "CONNECTED" },
+        }),
+        true,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({ type: "ASSIGNMENT_CHANGED" }),
+        false,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({ type: "LEAD_UPDATED" }),
+        false,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({
+          type: "REMARK_ADDED",
+          metadata: { isInitialRemark: true },
+        }),
+        false,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({
+          type: "CALL_ATTEMPT",
+          isSystem: true,
+          outcome: "CONNECTED",
+        }),
+        false,
+      );
+      assert.equal(
+        isQualifyingFollowUpActivityForNewLeads({
+          type: "CALL_ATTEMPT",
+          actorRole: "SYSTEM",
+        }),
+        false,
+      );
 
-      assert.equal(isQualifyingFollowUpTaskForNewLeads({ isInitialTask: true, status: "PENDING" }), false);
-      assert.equal(isQualifyingFollowUpTaskForNewLeads({ isInitialTask: true, status: "PENDING", previousFollowUpDate: yesterday }), true);
-      assert.equal(isQualifyingFollowUpTaskForNewLeads({ isInitialTask: true, status: "PENDING", outcome: "NO_ANSWER" }), true);
-      assert.equal(isQualifyingFollowUpTaskForNewLeads({ isInitialTask: true, status: "RESCHEDULED" }), true);
-      assert.equal(isQualifyingFollowUpTaskForNewLeads({ isInitialTask: false, status: "PENDING" }), true);
+      assert.equal(
+        isQualifyingFollowUpTaskForNewLeads({
+          isInitialTask: true,
+          status: "PENDING",
+        }),
+        false,
+      );
+      assert.equal(
+        isQualifyingFollowUpTaskForNewLeads({
+          isInitialTask: true,
+          status: "PENDING",
+          previousFollowUpDate: yesterday,
+        }),
+        true,
+      );
+      assert.equal(
+        isQualifyingFollowUpTaskForNewLeads({
+          isInitialTask: true,
+          status: "PENDING",
+          outcome: "NO_ANSWER",
+        }),
+        true,
+      );
+      assert.equal(
+        isQualifyingFollowUpTaskForNewLeads({
+          isInitialTask: true,
+          status: "RESCHEDULED",
+        }),
+        true,
+      );
+      assert.equal(
+        isQualifyingFollowUpTaskForNewLeads({
+          isInitialTask: false,
+          status: "PENDING",
+        }),
+        true,
+      );
 
-      assert.equal(isEnquiryDocEligibleForNewLeads({ status: "ACTIVE", currentStage: "01. Follow-up", negotiation: { quotedPrice: null } }), true);
-      assert.equal(isEnquiryDocEligibleForNewLeads({ status: "ACTIVE", currentStage: "FOLLOW_UP", isDoNotContact: true }), false);
-      assert.equal(isEnquiryDocEligibleForNewLeads({ status: "ACTIVE", currentStage: "FOLLOW_UP", qualification: { isQualified: true } }), false);
-      assert.equal(isEnquiryDocEligibleForNewLeads({ status: "ACTIVE", currentStage: "FOLLOW_UP", journeyProgress: 10 }), false);
+      assert.equal(
+        isEnquiryDocEligibleForNewLeads({
+          status: "ACTIVE",
+          currentStage: "01. Follow-up",
+          negotiation: { quotedPrice: null },
+        }),
+        true,
+      );
+      assert.equal(
+        isEnquiryDocEligibleForNewLeads({
+          status: "ACTIVE",
+          currentStage: "FOLLOW_UP",
+          isDoNotContact: true,
+        }),
+        false,
+      );
+      assert.equal(
+        isEnquiryDocEligibleForNewLeads({
+          status: "ACTIVE",
+          currentStage: "FOLLOW_UP",
+          qualification: { isQualified: true },
+        }),
+        false,
+      );
+      assert.equal(
+        isEnquiryDocEligibleForNewLeads({
+          status: "ACTIVE",
+          currentStage: "FOLLOW_UP",
+          journeyProgress: 10,
+        }),
+        false,
+      );
     });
 
-    const expectedUntouchedIds = new Set(enquiryStore.slice(0, 40).map((e) => e._id.toString()));
+    const expectedUntouchedIds = new Set(
+      enquiryStore.slice(0, 40).map((e) => e._id.toString()),
+    );
 
     await test("02. 100-lead reconciliation: Total=100, New=40, Processed=60 identically across ADMIN, MANAGER, TL, SALES, MM & Team Performance", async () => {
-      const adminRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, adminUser);
+      const adminRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        adminUser,
+      );
       assert.equal(adminRes.pagination.total, 40);
-      assert.deepEqual(new Set(adminRes.enquiries.map((e: any) => e._id.toString())), expectedUntouchedIds);
+      assert.deepEqual(
+        new Set(adminRes.enquiries.map((e: any) => e._id.toString())),
+        expectedUntouchedIds,
+      );
 
-      const mgrRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, mgrUser);
+      const mgrRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        mgrUser,
+      );
       assert.equal(mgrRes.pagination.total, 40);
 
-      const tlRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, tlUser);
+      const tlRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        tlUser,
+      );
       assert.equal(tlRes.pagination.total, 40);
 
       // Sales One owns indices 0..69 -> untouched 0..39 = 40
-      const salesRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, sales1User);
+      const salesRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        sales1User,
+      );
       assert.equal(salesRes.pagination.total, 40);
 
       // Marketing Manager Matrix & Dashboard Sections both match 40!
-      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(mmUser, { period: "month" });
+      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(
+        mmUser,
+        { period: "month" },
+      );
       assert.equal(mmMatrix.grandTotal.totalAssignedLeads, 100);
       assert.equal(mmMatrix.grandTotal.newLeads, 40);
 
-      const mmSections = await marketingManagerService.getDashboardSections(mmUser, { period: "month" });
+      const mmSections = await marketingManagerService.getDashboardSections(
+        mmUser,
+        { period: "month" },
+      );
       assert.equal(mmSections.newLeadsTotal, 40);
 
-      const mmTable = await marketingManagerService.getDashboardNewLeadsTable(mmUser, { period: "month", page: 1, limit: 50 });
+      const mmTable = await marketingManagerService.getDashboardNewLeadsTable(
+        mmUser,
+        { period: "month", page: 1, limit: 50 },
+      );
       assert.equal(mmTable.total, 40);
-      assert.deepEqual(new Set(mmTable.rows.map((r) => r.id)), expectedUntouchedIds);
+      assert.deepEqual(
+        new Set(mmTable.rows.map((r) => r.id)),
+        expectedUntouchedIds,
+      );
 
       // Team Performance service matches 40!
-      const tpList = await teamPerformanceService.getTeamPerformanceList(adminUser, { period: "all", limit: 20 });
+      const tpList = await teamPerformanceService.getTeamPerformanceList(
+        adminUser,
+        { period: "all", limit: 20 },
+      );
       const tpNewTotal = tpList.employees.reduce((s, e) => s + e.newLeads, 0);
       assert.equal(tpNewTotal, 40);
 
-      const tpDrill = await teamPerformanceService.getEmployeeDrilldown(adminUser, sales1Id.toString(), {
-        period: "all",
-        metricType: "STAGE_NEW_LEAD",
-        limit: 100,
-      });
+      const tpDrill = await teamPerformanceService.getEmployeeDrilldown(
+        adminUser,
+        sales1Id.toString(),
+        {
+          period: "all",
+          metricType: "STAGE_NEW_LEAD",
+          limit: 100,
+        },
+      );
       assert.equal(tpDrill.pagination.total, 40);
     });
 
     await test("03. Date filter invariance: Today / Week / Month NEVER restore historically processed leads", async () => {
       for (const period of ["today", "week", "month"] as const) {
-        const res = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, period, limit: 100 }, adminUser);
-        assert.equal(res.pagination.total, 40, `Expected 40 for period=${period}, got ${res.pagination.total}`);
+        const res = await service.listEnquiries(
+          { newLeadsOnly: true, assignedOnly: true, period, limit: 100 },
+          adminUser,
+        );
+        assert.equal(
+          res.pagination.total,
+          40,
+          `Expected 40 for period=${period}, got ${res.pagination.total}`,
+        );
       }
     });
 
     await test("04. Export stage label never marks historically processed lead as 'New Lead'", () => {
       const processedDoc = enquiryStore[41]; // odd index: NO summary fields, only historical NO_ANSWER activity
-      const actsByEnq = new Map([[processedDoc._id.toString(), activityStore.filter((a) => toIdStr(a.enquiryId) === processedDoc._id.toString())]]);
+      const actsByEnq = new Map([
+        [
+          processedDoc._id.toString(),
+          activityStore.filter(
+            (a) => toIdStr(a.enquiryId) === processedDoc._id.toString(),
+          ),
+        ],
+      ]);
       const tasksByEnq = new Map<string, any[]>();
       const rows = buildLeadExportRows({
         enquiries: [processedDoc],
@@ -541,33 +862,80 @@ async function run() {
         directoryMap: new Map(),
         actorRole: "ADMIN",
       });
-      assert.equal(rows[0].currentStage, "Follow-up");
-      assert.equal(resolveAuthoritativeCurrentStage(enquiryStore[0], false), "New Lead");
+      assert.equal(rows[0].currentStage, "Connected & Discussed");
+      assert.equal(
+        resolveAuthoritativeCurrentStage(enquiryStore[0], false),
+        "New Lead",
+      );
     });
 
     await test("05. Follow-up on 5 untouched leads (incl. rescheduling initial task) drops New Leads 40 -> 35 (Processed = 65)", async () => {
       // Lead 0: reschedule its existing untouched initial task (stays status PENDING, adds previousFollowUpDate)
-      const initTask0 = taskStore.find((t) => toIdStr(t.enquiryId) === enquiryStore[0]._id.toString());
+      const initTask0 = taskStore.find(
+        (t) => toIdStr(t.enquiryId) === enquiryStore[0]._id.toString(),
+      );
       initTask0.previousFollowUpDate = initTask0.followUpDate;
       initTask0.followUpDate = tomorrow;
       // Lead 1: complete its initial task
-      const initTask1 = taskStore.find((t) => toIdStr(t.enquiryId) === enquiryStore[1]._id.toString());
+      const initTask1 = taskStore.find(
+        (t) => toIdStr(t.enquiryId) === enquiryStore[1]._id.toString(),
+      );
       initTask1.status = "COMPLETED";
       // Lead 2: employee adds manual follow-up remark
-      activityStore.push({ _id: new Types.ObjectId(), enquiryId: enquiryStore[2]._id, performedBy: sales1Id, actorRole: "SALES", isSystem: false, type: "REMARK_ADDED", note: "Called client", createdAt: now });
+      activityStore.push({
+        _id: new Types.ObjectId(),
+        enquiryId: enquiryStore[2]._id,
+        performedBy: sales1Id,
+        actorRole: "SALES",
+        isSystem: false,
+        type: "REMARK_ADDED",
+        note: "Called client",
+        createdAt: now,
+      });
       // Lead 3: NO_ANSWER call attempt
-      activityStore.push({ _id: new Types.ObjectId(), enquiryId: enquiryStore[3]._id, performedBy: sales1Id, actorRole: "SALES", isSystem: false, type: "CALL_ATTEMPT", outcome: "NO_ANSWER", createdAt: now });
+      activityStore.push({
+        _id: new Types.ObjectId(),
+        enquiryId: enquiryStore[3]._id,
+        performedBy: sales1Id,
+        actorRole: "SALES",
+        isSystem: false,
+        type: "CALL_ATTEMPT",
+        outcome: "NO_ANSWER",
+        createdAt: now,
+      });
       // Lead 4: manually scheduled callback task
-      taskStore.push({ _id: new Types.ObjectId(), enquiryId: enquiryStore[4]._id, assignedTo: sales1Id, purpose: "CALL", followUpDate: tomorrow, followUpTime: "02:00 PM", status: "PENDING", isInitialTask: false, createdAt: now });
+      taskStore.push({
+        _id: new Types.ObjectId(),
+        enquiryId: enquiryStore[4]._id,
+        assignedTo: sales1Id,
+        purpose: "CALL",
+        followUpDate: tomorrow,
+        followUpTime: "02:00 PM",
+        status: "PENDING",
+        isInitialTask: false,
+        createdAt: now,
+      });
 
-      const adminRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, adminUser);
+      const adminRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        adminUser,
+      );
       assert.equal(adminRes.pagination.total, 35);
 
-      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(mmUser, { period: "month" });
+      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(
+        mmUser,
+        { period: "month" },
+      );
       assert.equal(mmMatrix.grandTotal.newLeads, 35);
 
-      const tpList = await teamPerformanceService.getTeamPerformanceList(adminUser, { period: "all", limit: 20 });
-      assert.equal(tpList.employees.reduce((s, e) => s + e.newLeads, 0), 35);
+      const tpList = await teamPerformanceService.getTeamPerformanceList(
+        adminUser,
+        { period: "all", limit: 20 },
+      );
+      assert.equal(
+        tpList.employees.reduce((s, e) => s + e.newLeads, 0),
+        35,
+      );
     });
 
     await test("06. Reassigning 10 processed leads to another agent keeps org New Leads at 35", async () => {
@@ -582,52 +950,90 @@ async function run() {
           createdAt: now,
         });
       }
-      const adminRes = await service.listEnquiries({ newLeadsOnly: true, assignedOnly: true, limit: 100 }, adminUser);
+      const adminRes = await service.listEnquiries(
+        { newLeadsOnly: true, assignedOnly: true, limit: 100 },
+        adminUser,
+      );
       assert.equal(adminRes.pagination.total, 35);
-      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(mmUser, { period: "month" });
+      const mmMatrix = await marketingManagerService.getTeamPerformanceMatrix(
+        mmUser,
+        { period: "month" },
+      );
       assert.equal(mmMatrix.grandTotal.newLeads, 35);
     });
 
     await test("07. Fail-closed HTTP 503 when EnquiryActivity or FollowUpTask query fails", async () => {
       failActivities = true;
       await assert.rejects(
-        () => findHistoricallyProcessedEnquiryIds([enquiryStore[0]._id], { EnquiryActivity, FollowUpTask }),
+        () =>
+          findHistoricallyProcessedEnquiryIds([enquiryStore[0]._id], {
+            EnquiryActivity,
+            FollowUpTask,
+          }),
         NewLeadEligibilityError,
       );
 
       let capturedStatus = 200;
       await controller.list(
-        { user: adminUser, query: { newLeadsOnly: "true", assignedOnly: "true" } } as any,
         {
-          status(code: number) { capturedStatus = code; return this; },
-          json() { return this; },
+          user: adminUser,
+          query: { newLeadsOnly: "true", assignedOnly: "true" },
+        } as any,
+        {
+          status(code: number) {
+            capturedStatus = code;
+            return this;
+          },
+          json() {
+            return this;
+          },
         } as any,
       );
       assert.equal(capturedStatus, 503);
 
       await assert.rejects(
-        () => marketingManagerService.getTeamPerformanceMatrix(mmUser, { period: "month" }),
-        (err: any) => err instanceof MarketingManagerHttpError && err.statusCode === 503,
+        () =>
+          marketingManagerService.getTeamPerformanceMatrix(mmUser, {
+            period: "month",
+          }),
+        (err: any) =>
+          err instanceof MarketingManagerHttpError && err.statusCode === 503,
       );
 
       await assert.rejects(
-        () => teamPerformanceService.getTeamPerformanceList(adminUser, { period: "all" }),
-        (err: any) => err instanceof TeamPerformanceHttpError && err.statusCode === 503,
+        () =>
+          teamPerformanceService.getTeamPerformanceList(adminUser, {
+            period: "all",
+          }),
+        (err: any) =>
+          err instanceof TeamPerformanceHttpError && err.statusCode === 503,
       );
 
       failActivities = false;
       failTasks = true;
       await assert.rejects(
-        () => findHistoricallyProcessedEnquiryIds([enquiryStore[0]._id], { EnquiryActivity, FollowUpTask }),
+        () =>
+          findHistoricallyProcessedEnquiryIds([enquiryStore[0]._id], {
+            EnquiryActivity,
+            FollowUpTask,
+          }),
         NewLeadEligibilityError,
       );
       await assert.rejects(
-        () => marketingManagerService.getTeamPerformanceMatrix(mmUser, { period: "month" }),
-        (err: any) => err instanceof MarketingManagerHttpError && err.statusCode === 503,
+        () =>
+          marketingManagerService.getTeamPerformanceMatrix(mmUser, {
+            period: "month",
+          }),
+        (err: any) =>
+          err instanceof MarketingManagerHttpError && err.statusCode === 503,
       );
       await assert.rejects(
-        () => teamPerformanceService.getTeamPerformanceList(adminUser, { period: "all" }),
-        (err: any) => err instanceof TeamPerformanceHttpError && err.statusCode === 503,
+        () =>
+          teamPerformanceService.getTeamPerformanceList(adminUser, {
+            period: "all",
+          }),
+        (err: any) =>
+          err instanceof TeamPerformanceHttpError && err.statusCode === 503,
       );
       failTasks = false;
     });
@@ -647,7 +1053,9 @@ async function run() {
     invalidateUserDirectoryCache();
   }
 
-  console.log(`\nNew Leads Reconciliation Suite: ${passed} passed, ${failed} failed\n`);
+  console.log(
+    `\nNew Leads Reconciliation Suite: ${passed} passed, ${failed} failed\n`,
+  );
   if (failed > 0) process.exit(1);
 }
 
