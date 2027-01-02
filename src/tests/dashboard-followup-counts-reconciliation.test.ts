@@ -424,7 +424,8 @@ async function runTests() {
     // Untouched initial task (FUTURE) -> MUST stay in New Leads & MUST NOT inflate Future in manager_activity/summary!
     const untouchedFutureInit = mkLead("New Untouched Future Init", salesA1Id, mgrAId, {});
 
-    // Untouched initial task (OVERDUE) -> MUST stay in New Leads AND surface in Pending if overdue!
+    // Untouched initial task (OVERDUE) -> MUST stay in New Leads & MUST NOT inflate Pending
+    // per approved follow-up-active-seven-stages / newLeadEligibility rules.
     const untouchedOverdueInit = mkLead("New Untouched Overdue Init", salesA1Id, mgrAId, {});
 
     // Lead with NO summary fields (lastFollowUpOutcome/lastFollowUpAt missing) BUT historical activity -> NOT New!
@@ -491,8 +492,8 @@ async function runTests() {
 
     // -------------------------------------------------------------------------
     // TEST 1–7: Admin Dashboard with period="today", "week", "month"
-    // Expected Admin Pending = 6 (historical) + 1 (untouchedOverdueInit) = 7
-    // Expected Admin Future  = 3 (tomorrow, nextWeek, nextMonth) — untouchedFutureInit EXCLUDED!
+    // Expected Admin Pending = 6 (historical processed overdue) — untouchedOverdueInit stays in New Leads only!
+    // Expected Admin Future  = 3 (tomorrow, nextWeek, nextMonth) — untouchedFutureInit stays in New Leads only!
     // -------------------------------------------------------------------------
     const expectedAdminPendingIds = new Set([
       pTodayEarly._id.toString(),
@@ -501,7 +502,6 @@ async function runTests() {
       pLastMonth._id.toString(),
       pLastYear._id.toString(),
       pBeta._id.toString(),
-      untouchedOverdueInit._id.toString(),
     ]);
     const expectedAdminFutureIds = new Set([
       fTomorrow._id.toString(),
@@ -543,12 +543,12 @@ async function runTests() {
 
     check(writeCount === 0, "Zero DB writes across all Admin dashboard reads");
     check(
-      sumToday.success && sumToday.data!.pendingFollowUpsCount === 7,
-      `Admin Summary (period=today) includes ALL 7 overdue leads across today/yesterday/week/month/year (got ${sumToday.data?.pendingFollowUpsCount})`,
+      sumToday.success && sumToday.data!.pendingFollowUpsCount === 6,
+      `Admin Summary (period=today) includes ALL 6 processed overdue leads across today/yesterday/week/month/year & excludes untouched initial task (got ${sumToday.data?.pendingFollowUpsCount})`,
     );
     check(
-      sumWeek.data!.pendingFollowUpsCount === 7 &&
-        sumMonth.data!.pendingFollowUpsCount === 7,
+      sumWeek.data!.pendingFollowUpsCount === 6 &&
+        sumMonth.data!.pendingFollowUpsCount === 6,
       "Admin Pending count identical across today, week, and month periods",
     );
     check(
@@ -576,20 +576,25 @@ async function runTests() {
     );
 
     check(
-      schedToday.data!.counts.pending === 7 &&
-        pendingPageAdmin.data!.totalOverdueCount === 7 &&
+      schedToday.data!.counts.pending === 6 &&
+        pendingPageAdmin.data!.totalOverdueCount === 6 &&
+        schedToday.data!.excludedUntouchedNewLeadsCount?.pending === 1 &&
+        pendingPageAdmin.data!.excludedUntouchedNewLeadsCount === 1 &&
         schedPendingIds.size === expectedAdminPendingIds.size &&
         [...expectedAdminPendingIds].every((id) => schedPendingIds.has(id)) &&
-        [...expectedAdminPendingIds].every((id) => pendingPageIds.has(id)),
-      "Admin Pending KPI === Schedule === PendingFollowUpsPage exact unique ID set (excludes auto/closed/DNC/dealDone/cancelled/completed)",
+        [...expectedAdminPendingIds].every((id) => pendingPageIds.has(id)) &&
+        !schedPendingIds.has(untouchedOverdueInit._id.toString()) &&
+        !pendingPageIds.has(untouchedOverdueInit._id.toString()),
+      "Admin Pending KPI === Schedule === PendingFollowUpsPage exact unique ID set (6 processed; excludes untouchedOverdueInit/auto/closed/DNC/dealDone/cancelled/completed)",
     );
     check(
       schedToday.data!.counts.future === 3 &&
         futurePageAdmin.data!.outcomeStageCounts!.totals.future === 3 &&
+        schedToday.data!.excludedUntouchedNewLeadsCount?.future === 1 &&
         schedFutureIds.size === expectedAdminFutureIds.size &&
         [...expectedAdminFutureIds].every((id) => schedFutureIds.has(id)) &&
         [...expectedAdminFutureIds].every((id) => futurePageIds.has(id)),
-      "Admin Future KPI === Schedule === FutureFollowUpsPage exact unique ID set",
+      "Admin Future KPI === Schedule === FutureFollowUpsPage exact unique ID set (3 processed; excludes untouchedFutureInit)",
     );
 
     // Ensure duplicate + multi-stage enquiry (pTodayEarly) is NOT counted in Future AND NOT double-counted in Pending
@@ -616,15 +621,15 @@ async function runTests() {
       { referenceNow: refNow, limit: 100 },
     );
     check(
-      mgrSum.data!.pendingFollowUpsCount === 6 &&
-        mgrSched.data!.counts.pending === 6 &&
-        mgrPendingPage.data!.totalOverdueCount === 6 &&
+      mgrSum.data!.pendingFollowUpsCount === 5 &&
+        mgrSched.data!.counts.pending === 5 &&
+        mgrPendingPage.data!.totalOverdueCount === 5 &&
         mgrSum.data!.futureFollowUpsCount === 2 &&
         mgrSched.data!.counts.future === 2 &&
         !mgrPendingPage.data!.items.some(
           (i) => i.enquiryId === pBeta._id.toString(),
         ),
-      "MANAGER sees strictly Team Alpha (6 Pending, 2 Future) & excludes Team Beta across period=today",
+      "MANAGER sees strictly Team Alpha (5 processed Pending, 2 Future) & excludes Team Beta and untouched initial tasks across period=today",
     );
 
     const tlSum = await enquiryService.getDashboardSummary(tlAActor, {
@@ -637,11 +642,11 @@ async function runTests() {
       referenceNow: refNow,
     });
     check(
-      tlSum.data!.pendingFollowUpsCount === 5 &&
-        tlSched.data!.counts.pending === 5 &&
+      tlSum.data!.pendingFollowUpsCount === 4 &&
+        tlSched.data!.counts.pending === 4 &&
         tlSum.data!.futureFollowUpsCount === 1 &&
         tlSched.data!.counts.future === 1,
-      "TEAM_LEADER sees strictly self + direct reports (5 Pending, 1 Future) across period=today",
+      "TEAM_LEADER sees strictly self + direct reports (4 processed Pending, 1 Future) across period=today",
     );
 
     const salesSum = await enquiryService.getDashboardSummary(salesA1Actor, {
@@ -653,10 +658,10 @@ async function runTests() {
       { referenceNow: refNow, limit: 100 },
     );
     check(
-      salesSum.data!.pendingFollowUpsCount === 4 &&
-        salesPendingPage.data!.totalOverdueCount === 4 &&
+      salesSum.data!.pendingFollowUpsCount === 3 &&
+        salesPendingPage.data!.totalOverdueCount === 3 &&
         salesSum.data!.futureFollowUpsCount === 1,
-      "SALES sees strictly own leads (4 Pending, 1 Future) across period=today",
+      "SALES sees strictly own leads (3 processed Pending, 1 Future) across period=today",
     );
 
     // -------------------------------------------------------------------------

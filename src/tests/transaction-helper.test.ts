@@ -377,6 +377,11 @@ async function runTransactionHelperTests() {
 
   // Hook User.findById
   const origUserFindById = User.findById;
+    const origUserFindS2 = User.find;
+    User.find = (() => {
+      const c: any = { select: () => c, sort: () => c, lean: async () => [], then: (res: any, rej: any) => Promise.resolve([]).then(res, rej) };
+      return c;
+    }) as any;
   User.findById = ((id: any) => ({
     select: () => {
       if (id?.toString() === salesAgent.id) return Promise.resolve(salesAgent);
@@ -675,7 +680,18 @@ async function runTransactionHelperTests() {
     const origEnquiryFindById = Enquiry.findById;
     const origEnquiryCreate = Enquiry.create;
     const origTaskFind = FollowUpTask.find;
+    const origUserFind = User.find;
     const origActivitySave = EnquiryActivity.prototype.save;
+
+    User.find = (() => {
+      const chain: any = {
+        select: () => chain,
+        sort: () => chain,
+        lean: async () => [],
+        then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+      };
+      return chain;
+    }) as any;
 
     Enquiry.find = (() => ({
       populate: () => Promise.resolve([matchLeadA, matchLeadB]),
@@ -785,6 +801,7 @@ async function runTransactionHelperTests() {
       Enquiry.findById = origEnquiryFindById;
       Enquiry.create = origEnquiryCreate;
       FollowUpTask.find = origTaskFind;
+      User.find = origUserFind;
       EnquiryActivity.prototype.save = origActivitySave;
     }
   }
@@ -901,6 +918,7 @@ async function runTransactionHelperTests() {
 
   // Restore User.findById
   User.findById = origUserFindById;
+    User.find = origUserFindS2;
 
   console.log("\n====================================================");
   console.log(

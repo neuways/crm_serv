@@ -14,6 +14,7 @@ import { personalReminderRouter } from "./routes/personal-reminder.routes.js";
 import { dailyWorkReportRouter } from "./routes/daily-work-report.routes.js";
 import { leadAutomationRouter } from "./modules/lead-automation/routes/lead-automation.routes.js";
 import { marketingManagerRouter } from "./routes/marketing-manager.routes.js";
+import { calendarRouter } from "./routes/calendar.routes.js";
 import { isAllowedOrigin, parseCookies } from "./middlewares/auth.middleware.js";
 
 export const createApp = (): Application => {
@@ -38,7 +39,7 @@ export const createApp = (): Application => {
       },
       credentials: true,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With', 'X-Request-Id'],
       exposedHeaders: ['Content-Disposition', 'X-Export-Count', 'X-Export-Filename', 'Retry-After', 'X-RateLimit-Reset'],
     }),
   );
@@ -115,6 +116,9 @@ export const createApp = (): Application => {
 
   // Protected Restricted Marketing Manager Routes (MARKETING_MANAGER only, masked DTOs)
   app.use("/api/v1/marketing-manager", marketingManagerRouter);
+
+  // Protected Role- & Hierarchy-Scoped Follow-up Calendar Routes
+  app.use("/api/v1/calendar", calendarRouter);
 
   // 5. Centralized Error Handling Middleware (including HTTP 413 Payload Too Large)
   app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {

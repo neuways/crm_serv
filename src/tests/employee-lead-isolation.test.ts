@@ -42,6 +42,24 @@ function assert(condition: boolean, testName: string, detail?: string) {
   }
 }
 
+
+const __REAL_DATE__ = globalThis.Date;
+function __pinClock__(iso: string) {
+  const baseMs = __REAL_DATE__.parse(iso);
+  const startReal = __REAL_DATE__.now();
+  const MockDate: any = function (...args: any[]) {
+    if (!new.target) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal)).toString();
+    if (args.length === 0) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal));
+    return new (__REAL_DATE__ as any)(...args);
+  };
+  MockDate.now = () => baseMs + (__REAL_DATE__.now() - startReal);
+  MockDate.parse = __REAL_DATE__.parse.bind(__REAL_DATE__);
+  MockDate.UTC = __REAL_DATE__.UTC.bind(__REAL_DATE__);
+  MockDate.prototype = __REAL_DATE__.prototype;
+  globalThis.Date = MockDate;
+}
+__pinClock__("2026-10-27T06:00:00.000Z");
+
 async function runIsolationTests() {
   console.log('====================================================');
   console.log('Starting Employee vs. Lead Isolation & Follow-Up Test Suite');
@@ -93,13 +111,15 @@ async function runIsolationTests() {
   // -----------------------------------------------------------------
   console.log('\n--- Suite 2: Follow-Up Workflow Schema Validation ---');
 
-  // Valid standard follow-up
+  // Valid standard follow-up (includes mandatory next follow-up date & time per approved rule)
   const validConnected = createFollowUpSchema.safeParse({
     purpose: 'CALL',
     followUpDate: '2026-10-28',
     followUpTime: '11:00',
     notes: 'Spoke with prospective client, interested in 3BHK unit.',
-    outcome: 'CONNECTED'
+    outcome: 'CONNECTED',
+    nextFollowUpDate: '2026-10-29',
+    nextFollowUpTime: '15:00'
   });
   assert(validConnected.success === true, 'Accepts valid follow-up with CONNECTED outcome');
 

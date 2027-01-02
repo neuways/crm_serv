@@ -29,6 +29,7 @@ const createMockResponse = (): MockResponse => {
 
 const createMockRequest = (user?: AuthUser): any => ({
   user,
+  query: {},
 });
 
 async function runManagerTeamEnquiriesFetchingTests() {

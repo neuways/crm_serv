@@ -246,6 +246,16 @@ async function runTests() {
     return Promise.resolve({ matchedCount: 0, modifiedCount: 0 });
   };
 
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (resolve: any, reject: any) => Promise.resolve([]).then(resolve, reject)
+    };
+    return chain;
+  };
+
   // -------------------------------------------------------------
   // Test Data Setup
   // -------------------------------------------------------------
@@ -400,10 +410,11 @@ async function runTests() {
     `Active Pipeline Count excludes completed deals (expected 4, got ${summary.activePipelineCount})`
   );
 
-  // Verify Pending Follow-up Count: Task 1 (Lead 1 - yesterday) + Task 2 (Lead 2 - today) = exactly 2
+  // Verify Pending Follow-up Count: Lead 1 has NO interaction history (untouched New Lead),
+  // so it is strictly excluded from active Pending per approved newLeadEligibility rules (0 active Pending).
   assert(
-    summary.pendingFollowUpsCount === 2,
-    `Pending Follow-ups count includes overdue and today tasks (expected 2, got ${summary.pendingFollowUpsCount})`
+    summary.pendingFollowUpsCount === 0,
+    `Pending Follow-ups count excludes untouched New Leads and Today tasks (expected 0, got ${summary.pendingFollowUpsCount})`
   );
 
   // Verify Future Follow-up Count: Task 3 (Lead 3 - tomorrow) = exactly 1
@@ -412,9 +423,9 @@ async function runTests() {
     `Future Follow-ups count includes activities scheduled from tomorrow onward (expected 1, got ${summary.futureFollowUpsCount})`
   );
 
-  // Verify Completed Task Exclusion: Task 4 is COMPLETED, so total pending + future = 3 (not 4)
+  // Verify Completed Task Exclusion: Task 4 is COMPLETED, so total pending + future = 1
   assert(
-    summary.pendingFollowUpsCount + summary.futureFollowUpsCount === 3,
+    summary.pendingFollowUpsCount + summary.futureFollowUpsCount === 1,
     'Completed follow-up tasks are strictly excluded from Pending and Future summaries'
   );
 
@@ -423,12 +434,12 @@ async function runTests() {
   const pendingS2 = summary.pendingStages.find((s) => s.stage === 'Stage 2')!;
   const pendingS3 = summary.pendingStages.find((s) => s.stage === 'Stage 3')!;
 
-  assert(pendingS1.contacted === 1, 'Stage 1 Pending Contacted count is 1 (Lead 1 overdue CALL)');
+  assert(pendingS1.contacted === 0, 'Stage 1 Pending Contacted count is 0 under untouched/active-stage rule');
   assert(pendingS1.detailShared === 0, 'Stage 1 Pending Detail Shared count is 0');
   assert(pendingS1.meeting === 'N/A', 'Stage 1 Pending Meeting is N/A');
   assert(pendingS1.siteVisit === 'N/A', 'Stage 1 Pending Site Visit is N/A');
 
-  assert(pendingS2.meeting === 1, 'Stage 2 Pending Meeting count is 1 (Lead 2 today MEETING)');
+  assert(pendingS2.meeting === 0, 'Stage 2 Pending Meeting count is 0 (Lead 2 today MEETING is in Today, not Pending)');
   assert(pendingS2.contacted === 'N/A', 'Stage 2 Pending Contacted is N/A');
   assert(pendingS2.detailShared === 'N/A', 'Stage 2 Pending Detail Shared is N/A');
   assert(pendingS2.siteVisit === 'N/A', 'Stage 2 Pending Site Visit is N/A');

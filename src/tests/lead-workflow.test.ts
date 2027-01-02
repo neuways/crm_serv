@@ -33,6 +33,24 @@ function assert(condition: boolean, testName: string, detail?: string) {
   }
 }
 
+
+const __REAL_DATE__ = globalThis.Date;
+function __pinClock__(iso: string) {
+  const baseMs = __REAL_DATE__.parse(iso);
+  const startReal = __REAL_DATE__.now();
+  const MockDate: any = function (...args: any[]) {
+    if (!new.target) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal)).toString();
+    if (args.length === 0) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal));
+    return new (__REAL_DATE__ as any)(...args);
+  };
+  MockDate.now = () => baseMs + (__REAL_DATE__.now() - startReal);
+  MockDate.parse = __REAL_DATE__.parse.bind(__REAL_DATE__);
+  MockDate.UTC = __REAL_DATE__.UTC.bind(__REAL_DATE__);
+  MockDate.prototype = __REAL_DATE__.prototype;
+  globalThis.Date = MockDate;
+}
+__pinClock__("2026-10-26T06:00:00.000Z");
+
 async function runLeadWorkflowTests() {
   console.log('====================================================');
   console.log('Starting Sequential Lead Workflow & Invariants Test Suite');
@@ -89,6 +107,30 @@ async function runLeadWorkflowTests() {
   // Mock FollowUpTask.updateMany
   (FollowUpTask as any).updateMany = function () {
     return Promise.resolve({ acknowledged: true, modifiedCount: 1 });
+  };
+  (FollowUpTask as any).findOne = function (query: any = {}) {
+    const match =
+      savedTasks.find(
+        (t) =>
+          (!query?.enquiryId || t.enquiryId?.toString() === query.enquiryId.toString()) &&
+          (!query?.status || t.status === query.status),
+      ) || null;
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => match,
+      then: (res: any, rej: any) => Promise.resolve(match).then(res, rej),
+    };
+    return chain;
+  };
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [...savedActivities],
+      then: (res: any, rej: any) => Promise.resolve([...savedActivities]).then(res, rej),
+    };
+    return chain;
   };
 
   // Helper to create mock lead document

@@ -384,6 +384,138 @@ export class AuthController {
   };
 
   /**
+   * HTTP POST handler for single-round-trip persistent session restoration (/auth/session).
+   * Verifies an active access token if valid, or silently rotates the refresh cookie without
+   * emitting an avoidable /auth/me 401 on reloads after 15m inactivity.
+   */
+  bootstrapSession = async (req: Request, res: Response): Promise<Response> => {
+    const requestId = this.getCorrelationId(req);
+    try {
+      const origin = req.headers.origin || extractRefererOrigin(req.headers.referer);
+      if (origin && !isAllowedOrigin(origin)) {
+        logAuthDiagnostic('session_csrf_forbidden', {
+          requestId,
+          status: 403,
+          errorCode: 'CsrfForbidden',
+          trigger: 'invalid_origin',
+        });
+        return res.status(403).json({
+          success: false,
+          error: 'Forbidden',
+          message: 'CSRF validation failed: Unauthorized request origin.',
+        });
+      }
+
+      const cookies = req.cookies || parseCookies(req.headers.cookie);
+      const candidates: string[] = [];
+      const authHeader = req.headers.authorization;
+      if (authHeader && authHeader.startsWith('Bearer ')) {
+        const bearer = authHeader.slice(7).trim();
+        if (bearer) candidates.push(bearer);
+      }
+      const cookieAccess = cookies[AUTH_COOKIE_NAME];
+      if (cookieAccess && !candidates.includes(cookieAccess)) {
+        candidates.push(cookieAccess);
+      }
+
+      const rawRefreshToken = cookies[REFRESH_COOKIE_NAME];
+      const retryAttemptId = normalizeRetryAttemptId(req.body?.retryAttemptId);
+
+      const result = await this.service.bootstrapSession(
+        candidates,
+        rawRefreshToken,
+        this.getSessionMetadata(req),
+        { retryAttemptId, requestId },
+      );
+
+      if (result.renewed) {
+        this.setSessionCookies(
+          req,
+          res,
+          result.token,
+          result.refreshToken,
+          result.refreshTokenExpiresAt,
+        );
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: result.renewed ? 'Session renewed.' : 'Session verified.',
+        data: {
+          token: result.token,
+          ...(result.expiresIn ? { expiresIn: result.expiresIn } : {}),
+          user: result.user,
+          renewed: result.renewed,
+        },
+      });
+    } catch (err: unknown) {
+      const typedErr = err as Error & { statusCode?: number; errorCode?: string; rotatedAgeMs?: number };
+      if (typedErr.statusCode === 409) {
+        logAuthDiagnostic('session_refresh_conflict', {
+          requestId,
+          status: 409,
+          errorCode: typedErr.errorCode || 'RefreshConflict',
+          trigger: 'concurrent_rotation',
+          rotatedAgeMs: typedErr.rotatedAgeMs,
+        });
+        return res.status(409).json({
+          success: false,
+          error: typedErr.errorCode || 'RefreshConflict',
+          message:
+            typedErr.message ||
+            'A concurrent session refresh is already in progress. Please retry shortly.',
+        });
+      }
+
+      if (typedErr.statusCode === 401) {
+        const errorCode = typedErr.errorCode || 'Unauthorized';
+        logAuthDiagnostic(errorCode === 'RefreshMissing' ? 'RefreshMissing' : 'session_unauthorized', {
+          requestId,
+          status: 401,
+          errorCode,
+          trigger: 'bootstrap_rejected',
+          rotatedAgeMs: typedErr.rotatedAgeMs,
+        });
+        this.clearSessionCookies(req, res);
+        return res.status(401).json({
+          success: false,
+          error: errorCode,
+          message: typedErr.message || 'Session has expired or been revoked.',
+        });
+      }
+
+      if (typedErr.statusCode === 503 || isDatabaseError(err)) {
+        logAuthDiagnostic('DatabaseUnavailable', {
+          requestId,
+          status: 503,
+          errorCode: 'DatabaseUnavailable',
+          trigger: 'database_unavailable',
+        });
+        return res.status(503).json({
+          success: false,
+          error: 'DatabaseUnavailable',
+          message:
+            typedErr.message ||
+            'Database service is temporarily unavailable. Please retry shortly.',
+        });
+      }
+
+      logAuthDiagnostic('session_unexpected_error', {
+        requestId,
+        status: 500,
+        errorCode: 'InternalServerError',
+        trigger: 'unexpected_error',
+      });
+      console.error('[AuthController] Unexpected bootstrapSession error:', sanitizeErrorMessage(err));
+      return res.status(500).json({
+        success: false,
+        error: 'Internal Server Error',
+        message: 'An unexpected error occurred while restoring session.',
+      });
+    }
+  };
+
+  /**
    * HTTP POST handler for rotating refresh tokens and issuing a fresh access token (/auth/refresh).
    */
   refresh = async (req: Request, res: Response): Promise<Response> => {

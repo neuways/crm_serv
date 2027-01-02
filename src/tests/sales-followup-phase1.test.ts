@@ -84,6 +84,24 @@ function matchesMockFilter(doc: any, filter: any): boolean {
   return true;
 }
 
+
+const __REAL_DATE__ = globalThis.Date;
+function __pinClock__(iso: string) {
+  const baseMs = __REAL_DATE__.parse(iso);
+  const startReal = __REAL_DATE__.now();
+  const MockDate: any = function (...args: any[]) {
+    if (!new.target) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal)).toString();
+    if (args.length === 0) return new __REAL_DATE__(baseMs + (__REAL_DATE__.now() - startReal));
+    return new (__REAL_DATE__ as any)(...args);
+  };
+  MockDate.now = () => baseMs + (__REAL_DATE__.now() - startReal);
+  MockDate.parse = __REAL_DATE__.parse.bind(__REAL_DATE__);
+  MockDate.UTC = __REAL_DATE__.UTC.bind(__REAL_DATE__);
+  MockDate.prototype = __REAL_DATE__.prototype;
+  globalThis.Date = MockDate;
+}
+__pinClock__("2026-11-29T06:00:00.000Z");
+
 async function runTests() {
   console.log('========================================================================');
   console.log('Neuways CRM - Phase 1 Sales Follow-up Management Test Suite');

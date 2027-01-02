@@ -162,7 +162,8 @@ async function runTests(): Promise<void> {
 
   try {
     invalidateUserDirectoryCache();
-    (User as any).find = () => makeChainQuery(() => users);
+    (User as any).find = (filter: any = {}) =>
+      makeChainQuery(() => users.filter((u) => matchesFilter(u, filter)));
     (PropertyMapping as any).find = () => makeChainQuery(() => []);
     (FollowUpTask as any).find = () => makeChainQuery(() => []);
     (EnquiryActivity as any).find = () => makeChainQuery(() => []);
@@ -171,8 +172,8 @@ async function runTests(): Promise<void> {
     (Enquiry as any).find = (filter: any) =>
       makeChainQuery(() => enquiries.filter((d) => matchesFilter(d, filter)));
 
-    // 1. ADMIN sees ALL 10 leads with exact full unmasked mobile numbers
-    const adminRes = await enquiryService.listEnquiries({ limit: 50 }, adminActor);
+    // 1. ADMIN sees ALL 10 leads (explicitly including completed deals) with exact full unmasked mobile numbers
+    const adminRes = await enquiryService.listEnquiries({ limit: 50, excludeCompletedDeals: false }, adminActor);
     const adminMobiles = new Set((adminRes.enquiries || []).map((e: any) => e.mobile));
     check(
       adminRes.enquiries.length === 10 &&
@@ -187,7 +188,7 @@ async function runTests(): Promise<void> {
     );
 
     // 2. MANAGER Alpha sees own, direct Sales A2, reporting TL Alpha, nested Sales A1, scoped unassigned — NEVER Manager Beta / Sales B1!
-    const mgrRes = await enquiryService.listEnquiries({ limit: 50 }, mgrAActor);
+    const mgrRes = await enquiryService.listEnquiries({ limit: 50, excludeCompletedDeals: false }, mgrAActor);
     const mgrMobiles = new Set((mgrRes.enquiries || []).map((e: any) => e.mobile));
     check(
       mgrMobiles.has('7838741234') &&
@@ -201,7 +202,7 @@ async function runTests(): Promise<void> {
     );
 
     // 3. TEAM_LEADER Alpha sees own and direct Sales A1 — NEVER Sales A2, Manager Beta, or Sales B1!
-    const tlRes = await enquiryService.listEnquiries({ limit: 50 }, tlAActor);
+    const tlRes = await enquiryService.listEnquiries({ limit: 50, excludeCompletedDeals: false }, tlAActor);
     const tlMobiles = new Set((tlRes.enquiries || []).map((e: any) => e.mobile));
     check(
       tlMobiles.has('7838741234') &&
@@ -214,7 +215,7 @@ async function runTests(): Promise<void> {
     );
 
     // 4. SALES A1 sees ONLY own assigned leads (active, closed, completed, formatted/intl) — NEVER peer A2 or cross-team B1!
-    const salesRes = await enquiryService.listEnquiries({ limit: 50 }, salesA1Actor);
+    const salesRes = await enquiryService.listEnquiries({ limit: 50, excludeCompletedDeals: false }, salesA1Actor);
     const salesMobiles = new Set((salesRes.enquiries || []).map((e: any) => e.mobile));
     check(
       salesRes.enquiries.length === 4 &&

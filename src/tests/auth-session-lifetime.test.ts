@@ -251,8 +251,8 @@ async function runTests(): Promise<void> {
     const refreshMaxAge0 = extractMaxAgeSeconds(refreshCookie.raw)!;
     const sessionMaxAge0 = extractMaxAgeSeconds(sessionCookie.raw)!;
     check(
-      Math.abs(refreshMaxAge0 - 30 * 86400) <= 5 && Math.abs(sessionMaxAge0 - 30 * 86400) <= 5,
-      "33a. Initial cookies match 30-day inactivity lifetime",
+      Math.abs(refreshMaxAge0 - 30 * 86400) <= 5 && Math.abs(sessionMaxAge0 - 15 * 60) <= 5,
+      "33a. Initial refresh cookie matches 30-day inactivity lifetime and access cookie aligns with 15-minute JWT lifetime",
     );
 
     // 02. Access token expires after 15m -> /auth/me returns 401 without clearing refresh cookie
@@ -323,8 +323,8 @@ async function runTests(): Promise<void> {
       rDay75.status === 200 &&
         Math.abs(r75Rec.expiresAt.getTime() - (T0 + 90 * DAY_MS)) <= 2000 &&
         Math.abs(maxAge75 - 15 * 86400) <= 5 &&
-        Math.abs(sessionMaxAge75 - 15 * 86400) <= 5,
-      "09 & 33b. Absolute 90-day cap clamps both DB expiry and cookie Max-Age to remaining 15 days on Day 75",
+        Math.abs(sessionMaxAge75 - 15 * 60) <= 5,
+      "09 & 33b. Absolute 90-day cap clamps refresh DB expiry and cookie Max-Age to remaining 15 days while access cookie stays aligned to 15-minute JWT",
     );
 
     // 10. Past Day 90 -> refresh rejected (cannot extend beyond 90d absolute limit)

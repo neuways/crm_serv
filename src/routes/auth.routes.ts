@@ -22,6 +22,9 @@ export const createAuthRouter = (rateLimitConfig?: AuthRateLimiterConfig): Route
     authController.getCurrentUser,
   );
 
+  // Single-round-trip persistent session bootstrap (verifies access token OR silently rotates refresh cookie)
+  router.post("/session", limiters.refreshLimiter, authController.bootstrapSession);
+
   // Rotate refresh token and issue fresh short-lived access token
   router.post("/refresh", limiters.refreshLimiter, authController.refresh);
 

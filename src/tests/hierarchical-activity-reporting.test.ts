@@ -210,6 +210,14 @@ async function runHierarchicalReportingTests() {
     return Promise.resolve(this);
   };
   (FollowUpTask as any).find = (filter: any = {}) => makeChainQuery(taskStore.filter((t) => matchesFilter(t, filter)));
+  (FollowUpTask as any).findOneAndUpdate = async (filter: any = {}, update: any = {}) => {
+    const target = taskStore.find((t) => matchesFilter(t, filter));
+    if (!target) return null;
+    if (update?.$set) Object.assign(target, update.$set);
+    return target;
+  };
+  (FollowUpTask as any).findOne = (filter: any = {}) =>
+    makeChainQuery(taskStore.find((t) => matchesFilter(t, filter)) || null);
 
   (Notification as any)._isMocked = true;
   (Notification as any).findOne = async () => null;
@@ -264,7 +272,7 @@ async function runHierarchicalReportingTests() {
     {
       purpose: 'CALL',
       outcome: 'CALL_BACK_REQUESTED',
-      nextFollowUpDate: '2026-11-28',
+      nextFollowUpDate: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().slice(0, 10),
       nextFollowUpTime: '16:00',
       notes: 'Customer busy, asked to call Saturday'
     },

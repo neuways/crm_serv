@@ -462,18 +462,26 @@ async function runTests() {
       stageMode: "categories",
       referenceNow: refNow,
     });
+    // Active Follow-ups strictly exclude untouched New Leads (lNewInit stays in New Leads only,
+    // tracked in excludedUntouchedNewLeadsCount.today = 1).
+    // MM summary intentionally includes NEW_NO_INTERACTION scheduled initial tasks (4 + 1 === 5).
     check(
-      adminSched.data!.counts.today === 5 &&
-        mgrSched.data!.counts.today === 5 &&
-        tlSched.data!.counts.today === 3 &&
-        salesSched.data!.counts.today === 3,
-      "14. ADMIN (5), MANAGER (5), TEAM_LEADER (3), SALES (3) all report exact remaining Today's Follow-ups (excluding completed activity & Deal Done)",
+      adminSched.data!.counts.today === 4 &&
+        adminSched.data!.excludedUntouchedNewLeadsCount?.today === 1 &&
+        mgrSched.data!.counts.today === 4 &&
+        tlSched.data!.counts.today === 2 &&
+        salesSched.data!.counts.today === 2,
+      "14. ADMIN (4), MANAGER (4), TEAM_LEADER (2), SALES (2) report exact active Today's Follow-ups (excluding untouched New Lead lNewInit, completed activity & Deal Done)",
     );
     check(
-      adminSched.data!.counts.today === mmSum.total &&
-        adminSched.data!.nextTransitionAt === "2026-12-30T12:31:01.000Z" &&
+      adminSched.data!.counts.today +
+          (adminSched.data!.excludedUntouchedNewLeadsCount?.today || 0) ===
+          mmSum.total &&
+        // lNewInit (06:00 PM IST) is excluded from active Follow-ups, so earliest active transition is lNoAnswer (06:30 PM IST + 61s = 13:01:01Z).
+        adminSched.data!.nextTransitionAt === "2026-12-30T13:01:01.000Z" &&
         adminSched.data!.today.every(
           (it) =>
+            it.enquiryId !== lNewInit._id.toString() &&
             it.enquiryId !== exCompleted._id.toString() &&
             it.enquiryId !== exPendingPrio._id.toString() &&
             it.enquiryId !== lSameDayOverdue._id.toString() &&
@@ -481,7 +489,7 @@ async function runTests() {
         ) &&
         adminSched.data!.pending.some((it) => it.enquiryId === lSameDayOverdue._id.toString()) &&
         adminSched.data!.future.some((it) => it.enquiryId === lMeetingNextMonth._id.toString()),
-      "15. Admin schedule matches MM total, emits exact nextTransitionAt, puts elapsed same-day in PENDING, and keeps next-month Meeting Planned in FUTURE",
+      "15. Admin active schedule + excluded untouched New Lead reconciles with MM total (4 + 1 === 5), emits exact active nextTransitionAt (lNoAnswer 06:31:01 PM IST), puts elapsed same-day in PENDING, and keeps next-month Meeting Planned in FUTURE",
     );
 
     // 5. Combined MM Team Follow-up Summary & Dedicated Workload API reconciliation

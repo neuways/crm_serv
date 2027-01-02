@@ -14,6 +14,9 @@ import mongoose, { Types } from "mongoose";
 import { User, IUser } from "../models/user.model.js";
 import { Enquiry } from "../models/enquiry.model.js";
 import { FollowUpTask } from "../models/follow-up-task.model.js";
+import { EnquiryActivity } from "../models/enquiry-activity.model.js";
+import { PropertyMapping } from "../models/property-mapping.model.js";
+import { RefreshToken } from "../models/refresh-token.model.js";
 import { userService } from "../services/user.service.js";
 import { enquiryService } from "../services/enquiry.service.js";
 import { AuthUser } from "../types/auth.types.js";
@@ -39,6 +42,28 @@ async function runAdminDashboardTests() {
   console.log("====================================================\n");
 
   (mongoose.connection as any).readyState = 1;
+
+  // Stub secondary models so offline unit tests never hit Mongoose buffering timeout
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+    };
+    return chain;
+  };
+  (PropertyMapping as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+    };
+    return chain;
+  };
+  (PropertyMapping as any).updateMany = async () => ({ matchedCount: 0, modifiedCount: 0 });
+  (RefreshToken as any).updateMany = async () => ({ matchedCount: 0, modifiedCount: 0 });
 
   const adminActor: AuthUser = {
     id: new Types.ObjectId().toString(),

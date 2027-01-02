@@ -15,6 +15,7 @@ import {
 } from "../services/enquiry.service.js";
 import { Enquiry, SERPAPI_LEAD_SOURCE } from "../models/enquiry.model.js";
 import { FollowUpTask } from "../models/follow-up-task.model.js";
+import { EnquiryActivity } from "../models/enquiry-activity.model.js";
 
 function makeChainable(value: any) {
   const obj: any = {
@@ -153,6 +154,7 @@ test("createAutomationUnassignedEnquiry sets leadOrigin=AUTOMATION and preserves
 test("listEnquiries applies strict MANUAL/AUTOMATION filters and returns accurate combined unassignedCounts", async () => {
   const origFind = Enquiry.find;
   const origCount = Enquiry.countDocuments;
+  const origActFind = EnquiryActivity.find;
   const origTaskFind = FollowUpTask.find;
   const origHierarchy = (enquiryService as any).resolveHierarchyUserLookupBatch;
 
@@ -161,6 +163,7 @@ test("listEnquiries applies strict MANUAL/AUTOMATION filters and returns accurat
 
   try {
     (enquiryService as any).resolveHierarchyUserLookupBatch = async () => new Map();
+    EnquiryActivity.find = (() => makeChainable([])) as any;
     FollowUpTask.find = (() => makeChainable([])) as any;
     Enquiry.find = ((f: any) => {
       capturedFilters.push(f);
@@ -202,7 +205,8 @@ test("listEnquiries applies strict MANUAL/AUTOMATION filters and returns accurat
       adminActor,
     );
     assert.strictEqual(resAuto.success, true);
-    assert.deepStrictEqual(resAuto.unassignedCounts, { total: 30, manual: 10, automation: 20 });
+    // Parent Unassigned Leads badge strictly counts genuine CRM unassigned enquiries only (enquiry.service.ts:10150).
+    assert.deepStrictEqual(resAuto.unassignedCounts, { total: 10, manual: 10, automation: 20 });
     assert.strictEqual(resAuto.enquiries[0].leadOrigin, "AUTOMATION");
     assert.ok(
       JSON.stringify(capturedFilters[0]).includes('"leadOrigin":"AUTOMATION"'),
@@ -223,6 +227,7 @@ test("listEnquiries applies strict MANUAL/AUTOMATION filters and returns accurat
   } finally {
     Enquiry.find = origFind;
     Enquiry.countDocuments = origCount;
+    EnquiryActivity.find = origActFind;
     FollowUpTask.find = origTaskFind;
     (enquiryService as any).resolveHierarchyUserLookupBatch = origHierarchy;
   }

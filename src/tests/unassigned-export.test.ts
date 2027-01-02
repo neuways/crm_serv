@@ -381,6 +381,7 @@ test('Empty dataset, invalid/stale selection, duplicate selection deduplication,
 test('Counter Scenarios 1-6: exact pre-pagination totals for 0/2, 3/2, 5/0, 0/0, 25/35 (page size 10), and post-assign drop', async () => {
   const origFind = Enquiry.find;
   const origCount = Enquiry.countDocuments;
+  const origActFind = EnquiryActivity.find;
   const origTaskFind = FollowUpTask.find;
   const origHierarchy = (enquiryService as any).resolveHierarchyUserLookupBatch;
 
@@ -394,6 +395,7 @@ test('Counter Scenarios 1-6: exact pre-pagination totals for 0/2, 3/2, 5/0, 0/0,
   ];
 
   try {
+    EnquiryActivity.find = (() => makeChainable([])) as any;
     FollowUpTask.find = (() => makeChainable([])) as any;
     (enquiryService as any).resolveHierarchyUserLookupBatch = async () => new Map();
 
@@ -411,7 +413,8 @@ test('Counter Scenarios 1-6: exact pre-pagination totals for 0/2, 3/2, 5/0, 0/0,
         adminActor,
       );
       assert.deepStrictEqual(r.unassignedCounts, {
-        total: manual + auto,
+        // Parent Unassigned Leads badge strictly counts genuine CRM unassigned enquiries only (enquiry.service.ts:10150).
+        total: manual,
         manual,
         automation: auto,
       });
@@ -419,6 +422,7 @@ test('Counter Scenarios 1-6: exact pre-pagination totals for 0/2, 3/2, 5/0, 0/0,
   } finally {
     Enquiry.find = origFind;
     Enquiry.countDocuments = origCount;
+    EnquiryActivity.find = origActFind;
     FollowUpTask.find = origTaskFind;
     (enquiryService as any).resolveHierarchyUserLookupBatch = origHierarchy;
   }

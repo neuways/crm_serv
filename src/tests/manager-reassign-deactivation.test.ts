@@ -32,6 +32,7 @@ import { User, IUser } from '../models/user.model.js';
 import { Enquiry, IEnquiry } from '../models/enquiry.model.js';
 import { EnquiryActivity } from '../models/enquiry-activity.model.js';
 import { FollowUpTask } from '../models/follow-up-task.model.js';
+import { RefreshToken } from '../models/refresh-token.model.js';
 import { enquiryService } from '../services/enquiry.service.js';
 import { userService } from '../services/user.service.js';
 import { authService } from '../services/auth.service.js';
@@ -201,11 +202,24 @@ async function runTests() {
   const origEnquirySave = Enquiry.prototype.save;
   const origEnquiryPopulate = Enquiry.prototype.populate;
   const origActivitySave = EnquiryActivity.prototype.save;
+  const origActivityFind = EnquiryActivity.find;
+  const origFollowUpUpdateMany = FollowUpTask.updateMany;
   const origCreateNotif = notificationService.createNotification;
   const origReadyState = (mongoose.connection as any).readyState;
 
   Object.defineProperty(mongoose.connection, 'readyState', { value: 1, configurable: true });
   notificationService.createNotification = (async () => null) as any;
+  (FollowUpTask as any).updateMany = async () => ({ matchedCount: 0, modifiedCount: 0 });
+  (RefreshToken as any).updateMany = async () => ({ matchedCount: 0, modifiedCount: 0 });
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => Array.from(activitiesMap.values()),
+      then: (res: any, rej: any) => Promise.resolve(Array.from(activitiesMap.values())).then(res, rej),
+    };
+    return chain;
+  };
 
   Enquiry.prototype.save = async function (this: any) {
     if (!this._id) this._id = new Types.ObjectId();

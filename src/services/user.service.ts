@@ -544,6 +544,9 @@ export class UserService {
       }
     }
 
+    let passwordResetByAdmin = false;
+    const prevPasswordHash = user.passwordHash;
+    const prevMustChangePassword = user.mustChangePassword;
     if (input.temporaryPassword !== undefined && input.temporaryPassword.trim() !== '') {
       if (input.temporaryPassword.length < 8) {
         const err = new Error('Temporary password must be at least 8 characters long.');
@@ -552,6 +555,7 @@ export class UserService {
       }
       user.passwordHash = await authService.hashPassword(input.temporaryPassword);
       user.mustChangePassword = true;
+      passwordResetByAdmin = true;
     }
 
     // Handle Property Assignment sync
@@ -656,7 +660,51 @@ export class UserService {
       }
     }
 
-    await user.save();
+    if (passwordResetByAdmin) {
+      let txUsed = false;
+      try {
+        await withOptionalTransaction(async (session) => {
+          txUsed = Boolean(session);
+          if (session) {
+            await user.save({ session });
+          } else {
+            await user.save();
+          }
+          await authService.revokeAllUserRefreshTokens(
+            user._id.toString(),
+            'PASSWORD_CHANGED',
+            { session, throwOnError: true },
+          );
+        });
+      } catch (revocationErr: unknown) {
+        // Restore in-memory document fields on both transactional and non-transactional aborts
+        user.passwordHash = prevPasswordHash;
+        user.mustChangePassword = prevMustChangePassword;
+        if (!txUsed) {
+          // Best-effort compensating rollback on non-transactional topologies
+          try {
+            await user.save();
+          } catch (rollbackErr: unknown) {
+            console.error(
+              '[UserService] Compensating password rollback failed after revocation error:',
+              sanitizeErrorMessage(rollbackErr),
+            );
+          }
+        }
+        console.error(
+          '[UserService] Admin password reset aborted — session revocation failed:',
+          sanitizeErrorMessage(revocationErr),
+        );
+        const err = new Error(
+          'Password reset could not be completed because existing sessions could not be revoked. Please retry.',
+        );
+        (err as any).statusCode = 503;
+        (err as any).errorCode = 'SessionRevocationFailed';
+        throw err;
+      }
+    } else {
+      await user.save();
+    }
     invalidateUserDirectoryCache();
 
     return {

@@ -174,6 +174,17 @@ function setupMocks() {
     };
     return chain as any;
   };
+  (FollowUpTask as any).countDocuments = async (filter: any = {}) =>
+    taskStore.filter((t) => (!filter?.status || t.status === filter.status)).length;
+  (EnquiryActivity as any).find = () => {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (resolve: any, reject: any) => Promise.resolve([]).then(resolve, reject),
+    };
+    return chain as any;
+  };
 
   (User as any).findById = (id: any) => {
     const idStr = id?.toString();

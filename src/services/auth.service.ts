@@ -36,6 +36,7 @@ export const AUTH_COOKIE_NAME = "nueways_session";
 export const REFRESH_COOKIE_NAME = "nueways_refresh";
 export const REFRESH_COOKIE_PATH = "/api/v1/auth";
 
+const FIFTEEN_MINUTES_MS = 15 * 60 * 1000;
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
 const NINETY_DAYS_MS = 90 * 24 * 60 * 60 * 1000;
@@ -178,11 +179,17 @@ export const parseDurationToMs = (
   return value * (multipliers[unit] || 1000);
 };
 
+export const ACCESS_TOKEN_MAX_AGE_MS = parseDurationToMs(
+  ACCESS_TOKEN_EXPIRES_IN,
+  FIFTEEN_MINUTES_MS,
+);
 export const REFRESH_COOKIE_MAX_AGE_MS = parseDurationToMs(
   REFRESH_TOKEN_EXPIRES_IN,
   THIRTY_DAYS_MS,
 );
-export const AUTH_COOKIE_MAX_AGE_MS = REFRESH_COOKIE_MAX_AGE_MS;
+// Access-token cookie lifetime is strictly aligned with the actual access JWT lifetime
+// (clamped to remaining refresh session lifetime when a session nears its 90-day cap).
+export const AUTH_COOKIE_MAX_AGE_MS = ACCESS_TOKEN_MAX_AGE_MS;
 export const ABSOLUTE_SESSION_MAX_AGE_MS = Math.max(
   REFRESH_COOKIE_MAX_AGE_MS,
   parseDurationToMs(REFRESH_SESSION_ABSOLUTE_EXPIRES_IN, NINETY_DAYS_MS),
@@ -260,14 +267,15 @@ export const getAuthCookieOptions = (
   maxAgeMs?: number,
 ): CookieOptions => {
   const security = resolveCookieSecurity(req);
+  const effectiveMaxAge =
+    maxAgeMs !== undefined
+      ? Math.min(Math.max(0, maxAgeMs), ACCESS_TOKEN_MAX_AGE_MS)
+      : ACCESS_TOKEN_MAX_AGE_MS;
   return {
     httpOnly: true,
     secure: security.secure,
     sameSite: security.sameSite,
-    maxAge:
-      maxAgeMs !== undefined
-        ? Math.max(0, maxAgeMs)
-        : AUTH_COOKIE_MAX_AGE_MS,
+    maxAge: effectiveMaxAge,
     path: "/",
     ...(security.domain ? { domain: security.domain } : {}),
   };
@@ -1179,6 +1187,116 @@ export class AuthService {
   }
 
   /**
+   * Single-round-trip session bootstrap:
+   * - If a valid, unexpired access token is presented and the user is active in MongoDB,
+   *   restores the verified session immediately WITHOUT rotating the refresh token.
+   * - Otherwise, if a valid refresh cookie is present, silently rotates it and returns
+   *   a fresh access token + user profile in the same HTTP response.
+   * Eliminates the spurious GET /auth/me 401 on reloads after access JWT expiry.
+   */
+  async bootstrapSession(
+    accessTokenCandidates: string[],
+    rawRefreshToken: string | undefined,
+    metadata?: SessionMetadata,
+    options?: { retryAttemptId?: string; requestId?: string },
+  ): Promise<
+    LoginResult & {
+      refreshTokenExpiresAt?: Date;
+      renewed: boolean;
+      mustChangePasswordRequired?: boolean;
+    }
+  > {
+    const unavailable = () =>
+      createAuthError(
+        "Database service is temporarily unavailable. Please retry shortly.",
+        503,
+        "DatabaseUnavailable",
+      );
+
+    // 1. Fast path: verify an existing unexpired access JWT without rotating refresh token
+    for (const candidate of accessTokenCandidates) {
+      if (!candidate) continue;
+      let payload: JWTPayload;
+      try {
+        payload = this.verifyToken(candidate);
+      } catch {
+        continue;
+      }
+
+      if (!payload?.sub) continue;
+
+      if (
+        mongoose.connection.readyState !== 1 &&
+        (User.findById as any) === (mongoose.Model as any).findById
+      ) {
+        throw unavailable();
+      }
+
+      let user: IUser | null;
+      try {
+        user = await findUserLeanSafe(payload.sub);
+      } catch (dbErr: unknown) {
+        if (isDatabaseError(dbErr)) {
+          throw unavailable();
+        }
+        throw dbErr;
+      }
+
+      if (!user) {
+        throw createAuthError(
+          "User account no longer exists.",
+          401,
+          "AccountDeactivated",
+        );
+      }
+      if (!user.isActive) {
+        await this.revokeAllUserRefreshTokens(
+          payload.sub,
+          "USER_DEACTIVATED",
+        ).catch(() => undefined);
+        throw createAuthError(
+          "Account is deactivated. Contact an administrator.",
+          401,
+          "AccountDeactivated",
+        );
+      }
+
+      const skipPasswordChange = Boolean(payload.skipPasswordChange);
+      const authUser: AuthUser = {
+        id: user._id.toString(),
+        name: user.name,
+        email: user.email,
+        phone: user.phone || null,
+        role: user.role,
+        mustChangePassword:
+          Boolean(user.mustChangePassword) && !skipPasswordChange,
+      };
+
+      return {
+        token: candidate,
+        expiresIn: ACCESS_TOKEN_EXPIRES_IN,
+        user: authUser,
+        renewed: false,
+      };
+    }
+
+    // 2. Renewal path: silently rotate valid refresh token in the same round-trip
+    if (!rawRefreshToken) {
+      throw createAuthError(
+        "Refresh session not found.",
+        401,
+        "RefreshMissing",
+      );
+    }
+
+    const refreshed = await this.refreshSession(rawRefreshToken, metadata, options);
+    return {
+      ...refreshed,
+      renewed: true,
+    };
+  }
+
+  /**
    * Revokes a specific refresh token family (e.g. on voluntary logout).
    */
   async revokeRefreshTokenByRaw(
@@ -1205,19 +1323,31 @@ export class AuthService {
 
   /**
    * Revokes all active refresh sessions for a user (e.g. password change or deactivation).
+   * Pass `{ session, throwOnError: true }` when callers require transactional consistency
+   * or explicit error propagation instead of best-effort suppression.
    */
   async revokeAllUserRefreshTokens(
     userId: string,
     reason: RefreshTokenRevokeReason = "USER_DEACTIVATED",
+    options?: { session?: mongoose.ClientSession | null; throwOnError?: boolean },
   ): Promise<void> {
     if (!userId || !isRefreshStoreAvailable()) {
       return;
     }
 
-    await RefreshToken.updateMany(
+    const queryOptions = options?.session ? { session: options.session } : undefined;
+    const operation = RefreshToken.updateMany(
       { userId, revokedAt: null },
       { $set: { revokedAt: new Date(), revokedReason: reason } },
-    ).catch(() => undefined);
+      queryOptions,
+    );
+
+    if (options?.throwOnError) {
+      await operation;
+      return;
+    }
+
+    await operation.catch(() => undefined);
   }
 
   /**

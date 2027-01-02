@@ -1,5 +1,30 @@
 import mongoose, { Types } from "mongoose";
 
+/**
+ * O(n) check to avoid cloning and re-sorting arrays already sorted descending by createdAt from MongoDB.
+ * Falls back to a non-mutating descending sort if any adjacent pair is out of order (e.g., unsorted stubs/mocks).
+ */
+export function ensureSortedDescByCreatedAt<T extends { createdAt?: any }>(
+  rows: T[],
+): T[] {
+  if (!Array.isArray(rows) || rows.length <= 1) return rows;
+  let prevMs = rows[0]?.createdAt ? new Date(rows[0].createdAt).getTime() : 0;
+  for (let i = 1; i < rows.length; i++) {
+    const curMs = rows[i]?.createdAt
+      ? new Date(rows[i].createdAt).getTime()
+      : 0;
+    if (curMs > prevMs) {
+      return [...rows].sort(
+        (a, b) =>
+          (b?.createdAt ? new Date(b.createdAt).getTime() : 0) -
+          (a?.createdAt ? new Date(a.createdAt).getTime() : 0),
+      );
+    }
+    prevMs = curMs;
+  }
+  return rows;
+}
+
 const AUTOMATION_PROVIDER_SOURCE_REGEX = /^(serpapi|outscraper|apify)$/i;
 
 export const AUTOMATION_ORIGIN_OR_CLAUSES: Array<Record<string, any>> = [
@@ -14822,11 +14847,7 @@ export class EnquiryService {
             if (typeof actQuery?.lean === "function")
               actQuery = actQuery.lean();
             const rawActs: any[] = (await actQuery) || [];
-            prefetchedActivityRows = [...rawActs].sort(
-              (a, b) =>
-                new Date(b?.createdAt || 0).getTime() -
-                new Date(a?.createdAt || 0).getTime(),
-            );
+            prefetchedActivityRows = ensureSortedDescByCreatedAt(rawActs);
           }
 
           for (const act of prefetchedActivityRows) {
@@ -15544,11 +15565,7 @@ export class EnquiryService {
             if (typeof actQuery?.lean === "function")
               actQuery = actQuery.lean();
             const acts: any[] = (await actQuery) || [];
-            sortedActs = [...acts].sort(
-              (a, b) =>
-                new Date(b?.createdAt || 0).getTime() -
-                new Date(a?.createdAt || 0).getTime(),
-            );
+            sortedActs = ensureSortedDescByCreatedAt(acts);
           }
 
           for (const act of sortedActs) {
@@ -17343,11 +17360,23 @@ export class EnquiryService {
         };
       }
 
-      // Single batched EnquiryActivity query (latest activity + full milestone hydration)
+      // Pre-compute untouched NEW_LEAD candidates so all 5 independent batch lookups run concurrently in 1 wave
+      const untouchedNewLeadIds = new Set<string>();
+      const newLeadCandidateIds: string[] = [];
+      for (const [eid, enq] of enquiryMap.entries()) {
+        if (isEnquiryDocEligibleForNewLeads(enq)) {
+          newLeadCandidateIds.push(eid);
+        }
+      }
+
       const activitiesByEnq = new Map<string, any[]>();
       const latestActivityByEnq = new Map<
         string,
         { note: string; at?: string; outcome?: string }
+      >();
+      const nextTaskByEnq = new Map<
+        string,
+        { dateKey: string; time: string }
       >();
       const SYSTEM_NOTE_TYPES = new Set([
         "ASSIGNMENT_CHANGED",
@@ -17356,10 +17385,13 @@ export class EnquiryService {
         "WORK_REPORT_SUBMITTED",
       ]);
 
-      if (
-        enquiryObjectIds.length > 0 &&
-        typeof (EnquiryActivity as any).find === "function"
-      ) {
+      const activitiesPromise = (async (): Promise<any[]> => {
+        if (
+          enquiryObjectIds.length === 0 ||
+          typeof (EnquiryActivity as any).find !== "function"
+        ) {
+          return [];
+        }
         try {
           let actQ: any = EnquiryActivity.find({
             enquiryId: { $in: enquiryObjectIds },
@@ -17373,58 +17405,20 @@ export class EnquiryService {
           }
           if (typeof actQ?.lean === "function") actQ = actQ.lean();
           const rawActs: any[] = (await actQ) || [];
-          const sortedActs = [...rawActs].sort(
-            (a, b) =>
-              new Date(b?.createdAt || 0).getTime() -
-              new Date(a?.createdAt || 0).getTime(),
-          );
-
-          for (const act of sortedActs) {
-            const eid = extractRefId(act?.enquiryId);
-            if (!eid) continue;
-            const list = activitiesByEnq.get(eid) || [];
-            list.push(act);
-            activitiesByEnq.set(eid, list);
-
-            if (
-              !latestActivityByEnq.has(eid) &&
-              !SYSTEM_NOTE_TYPES.has(String(act?.type || ""))
-            ) {
-              const rawNote =
-                typeof act?.note === "string" ? act.note.trim() : "";
-              const cleanNote = rawNote
-                .replace(/^\[Quick Log:[^\]]+\]\s*/i, "")
-                .replace(/^\[Follow-up:[^\]]+\]\s*/i, "")
-                .trim();
-              const outCode =
-                act?.outcome || (act?.metadata?.outcome as string | undefined);
-              const fallbackTitle = outCode
-                ? this.getOutcomeDisplayLabel(outCode as FollowUpOutcome)
-                : act?.type || "Activity logged";
-              const atIso = act?.createdAt
-                ? new Date(act.createdAt).toISOString()
-                : undefined;
-              latestActivityByEnq.set(eid, {
-                note: cleanNote || fallbackTitle,
-                at: atIso,
-                outcome: outCode,
-              });
-            }
-          }
+          return ensureSortedDescByCreatedAt(rawActs);
         } catch {
           // Graceful fallback if EnquiryActivity stub omits chain helpers
+          return [];
         }
-      }
+      })();
 
-      // Single batched active FollowUpTask lookup for next follow-up date per lead
-      const nextTaskByEnq = new Map<
-        string,
-        { dateKey: string; time: string }
-      >();
-      if (
-        enquiryObjectIds.length > 0 &&
-        typeof (FollowUpTask as any).find === "function"
-      ) {
+      const activeTasksPromise = (async (): Promise<any[]> => {
+        if (
+          enquiryObjectIds.length === 0 ||
+          typeof (FollowUpTask as any).find !== "function"
+        ) {
+          return [];
+        }
         try {
           let taskQ: any = FollowUpTask.find({
             enquiryId: { $in: enquiryObjectIds },
@@ -17435,37 +17429,27 @@ export class EnquiryService {
           if (typeof taskQ?.select === "function")
             taskQ = taskQ.select("enquiryId followUpDate followUpTime status");
           if (typeof taskQ?.lean === "function") taskQ = taskQ.lean();
-          const activeTasks: any[] = (await taskQ) || [];
-          for (const t of activeTasks) {
-            const eid = extractRefId(t?.enquiryId);
-            if (!eid || nextTaskByEnq.has(eid)) continue;
-            const dateKey = extractScheduleDateKey(t?.followUpDate, timeZone);
-            if (dateKey) {
-              nextTaskByEnq.set(eid, {
-                dateKey,
-                time:
-                  (typeof t?.followUpTime === "string" &&
-                    t.followUpTime.trim()) ||
-                  "",
-              });
-            }
-          }
+          return (await taskQ) || [];
         } catch {
           // Safe fallback to enquiry nextFollowUpDate
+          return [];
         }
-      }
+      })();
 
-      const agentNameMap = await this.resolveAssignedAgentNamesBatch(
+      const agentNameMapPromise = this.resolveAssignedAgentNamesBatch(
         Array.from(enquiryMap.values()),
         actor,
       );
 
-      // Single batched MEETING/SITE_VISIT task load for authoritative current stage resolution
-      let stageTaskStateByEnq = new Map<string, LeadStageTaskState>();
-      if (
-        enquiryObjectIds.length > 0 &&
-        typeof (FollowUpTask as any).find === "function"
-      ) {
+      const stageTaskStatePromise = (async (): Promise<
+        Map<string, LeadStageTaskState>
+      > => {
+        if (
+          enquiryObjectIds.length === 0 ||
+          typeof (FollowUpTask as any).find !== "function"
+        ) {
+          return new Map<string, LeadStageTaskState>();
+        }
         try {
           let stageTaskQ: any = FollowUpTask.find({
             enquiryId: { $in: enquiryObjectIds },
@@ -17480,33 +17464,92 @@ export class EnquiryService {
             stageTaskQ = stageTaskQ.lean();
           }
           const rawStageTasks: any[] = (await stageTaskQ) || [];
-          stageTaskStateByEnq = buildStageTaskStateMap(rawStageTasks, enquiryMap);
+          return buildStageTaskStateMap(rawStageTasks, enquiryMap);
         } catch {
           // Graceful fallback when mock omits stage task lookup
+          return new Map<string, LeadStageTaskState>();
+        }
+      })();
+
+      const processedIdsPromise = (async (): Promise<Set<string>> => {
+        if (
+          newLeadCandidateIds.length === 0 ||
+          typeof (EnquiryActivity as any).find !== "function" ||
+          typeof (FollowUpTask as any).find !== "function"
+        ) {
+          return new Set<string>();
+        }
+        return findHistoricallyProcessedEnquiryIds(newLeadCandidateIds, {
+          EnquiryActivity,
+          FollowUpTask,
+        });
+      })();
+
+      const [
+        sortedActs,
+        activeTasks,
+        agentNameMap,
+        stageTaskStateByEnq,
+        processedIds,
+      ] = await Promise.all([
+        activitiesPromise,
+        activeTasksPromise,
+        agentNameMapPromise,
+        stageTaskStatePromise,
+        processedIdsPromise,
+      ]);
+
+      for (const act of sortedActs) {
+        const eid = extractRefId(act?.enquiryId);
+        if (!eid) continue;
+        const list = activitiesByEnq.get(eid) || [];
+        list.push(act);
+        activitiesByEnq.set(eid, list);
+
+        if (
+          !latestActivityByEnq.has(eid) &&
+          !SYSTEM_NOTE_TYPES.has(String(act?.type || ""))
+        ) {
+          const rawNote =
+            typeof act?.note === "string" ? act.note.trim() : "";
+          const cleanNote = rawNote
+            .replace(/^\[Quick Log:[^\]]+\]\s*/i, "")
+            .replace(/^\[Follow-up:[^\]]+\]\s*/i, "")
+            .trim();
+          const outCode =
+            act?.outcome || (act?.metadata?.outcome as string | undefined);
+          const fallbackTitle = outCode
+            ? this.getOutcomeDisplayLabel(outCode as FollowUpOutcome)
+            : act?.type || "Activity logged";
+          const atIso = act?.createdAt
+            ? new Date(act.createdAt).toISOString()
+            : undefined;
+          latestActivityByEnq.set(eid, {
+            note: cleanNote || fallbackTitle,
+            at: atIso,
+            outcome: outCode,
+          });
         }
       }
 
-      // Batch-verify untouched NEW_LEAD eligibility using shared newLeadEligibility helper
-      const untouchedNewLeadIds = new Set<string>();
-      const newLeadCandidateIds: string[] = [];
-      for (const [eid, enq] of enquiryMap.entries()) {
-        if (isEnquiryDocEligibleForNewLeads(enq)) {
-          newLeadCandidateIds.push(eid);
+      for (const t of activeTasks) {
+        const eid = extractRefId(t?.enquiryId);
+        if (!eid || nextTaskByEnq.has(eid)) continue;
+        const dateKey = extractScheduleDateKey(t?.followUpDate, timeZone);
+        if (dateKey) {
+          nextTaskByEnq.set(eid, {
+            dateKey,
+            time:
+              (typeof t?.followUpTime === "string" &&
+                t.followUpTime.trim()) ||
+              "",
+          });
         }
       }
-      if (
-        newLeadCandidateIds.length > 0 &&
-        typeof (EnquiryActivity as any).find === "function" &&
-        typeof (FollowUpTask as any).find === "function"
-      ) {
-        const processedIds = await findHistoricallyProcessedEnquiryIds(
-          newLeadCandidateIds,
-          { EnquiryActivity, FollowUpTask },
-        );
-        for (const cid of newLeadCandidateIds) {
-          if (!processedIds.has(cid)) {
-            untouchedNewLeadIds.add(cid);
-          }
+
+      for (const cid of newLeadCandidateIds) {
+        if (!processedIds.has(cid)) {
+          untouchedNewLeadIds.add(cid);
         }
       }
 

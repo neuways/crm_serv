@@ -121,6 +121,14 @@ export class UserController {
       const statusCode = (err as any)?.statusCode || 500;
       const message = (err as Error)?.message || 'An unexpected error occurred while provisioning employee.';
 
+      if (statusCode === 503) {
+        return res.status(503).json({
+          success: false,
+          error: (err as any)?.errorCode || 'Service Unavailable',
+          message
+        });
+      }
+
       if (statusCode === 400 || statusCode === 403 || statusCode === 404 || statusCode === 409) {
         return res.status(statusCode).json({
           success: false,
@@ -188,6 +196,14 @@ export class UserController {
     } catch (err: unknown) {
       const statusCode = (err as any)?.statusCode || 500;
       const message = (err as Error)?.message || 'An unexpected error occurred while updating employee details.';
+
+      if (statusCode === 503) {
+        return res.status(503).json({
+          success: false,
+          error: (err as any)?.errorCode || 'Service Unavailable',
+          message
+        });
+      }
 
       if (statusCode === 400 || statusCode === 403 || statusCode === 404 || statusCode === 409) {
         return res.status(statusCode).json({

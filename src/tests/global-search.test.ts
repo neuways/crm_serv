@@ -19,6 +19,7 @@ import mongoose, { Types } from 'mongoose';
 import { Enquiry } from '../models/enquiry.model.js';
 import { User } from '../models/user.model.js';
 import { FollowUpTask } from '../models/follow-up-task.model.js';
+import { EnquiryActivity } from '../models/enquiry-activity.model.js';
 import { enquiryService } from '../services/enquiry.service.js';
 import { AuthUser } from '../types/auth.types.js';
 
@@ -40,10 +41,31 @@ function assert(condition: boolean, testName: string, detail?: string) {
 async function runGlobalSearchTests() {
   (mongoose.connection as any).readyState = 1;
 
-  // Mock FollowUpTask.find
+  // Mock FollowUpTask.find & EnquiryActivity.find (prevent Mongoose buffering timeout in offline unit test)
   (FollowUpTask as any).find = function () {
     const chain: any = {
-      sort: () => Promise.resolve([])
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+    };
+    return chain;
+  };
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+    };
+    return chain;
+  };
+  (FollowUpTask as any).findOne = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => null,
+      then: (res: any, rej: any) => Promise.resolve(null).then(res, rej),
     };
     return chain;
   };

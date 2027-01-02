@@ -61,6 +61,15 @@ async function runManagerDashboardTests() {
 
   // Avoid real notification timeouts in mock unit tests
   (notificationService as any).createNotification = () => Promise.resolve({ success: true });
+  (EnquiryActivity as any).find = function () {
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => [],
+      then: (res: any, rej: any) => Promise.resolve([]).then(res, rej),
+    };
+    return chain;
+  };
 
   // Actors
   const managerVikramId = new Types.ObjectId();

@@ -323,6 +323,21 @@ async function runAllTests() {
   };
 
   FollowUpTask.countDocuments = (async () => 0) as any;
+  (FollowUpTask as any).findOne = (query: any = {}) => {
+    const match =
+      taskStore.find(
+        (t) =>
+          (!query?.enquiryId || t.enquiryId?.toString() === query.enquiryId.toString()) &&
+          (!query?.status || t.status === query.status),
+      ) || null;
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: async () => match,
+      then: (res: any, rej: any) => Promise.resolve(match).then(res, rej),
+    };
+    return chain;
+  };
   (FollowUpTask as any).find = (query: any = {}) => {
     const results = taskStore.filter(
       (t) =>

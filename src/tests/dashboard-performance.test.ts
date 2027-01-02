@@ -43,8 +43,27 @@ async function runDashboardPerformanceTests() {
   // Avoid real notification timeouts in unit tests
   (notificationService as any).createNotification = () =>
     Promise.resolve({ success: true });
+  const activityStore: any[] = [];
   (EnquiryActivity as any).prototype.save = function () {
+    activityStore.push(this);
     return Promise.resolve(this);
+  };
+  (EnquiryActivity as any).find = function (filter: any = {}) {
+    let result = [...activityStore];
+    if (filter.enquiryId?.$in) {
+      const ids = filter.enquiryId.$in.map((i: any) => i.toString());
+      result = result.filter(
+        (a) => a.enquiryId && ids.includes(a.enquiryId.toString()),
+      );
+    }
+    const chain: any = {
+      sort: () => chain,
+      select: () => chain,
+      lean: () => Promise.resolve(result),
+      then: (resolve: any, reject: any) =>
+        Promise.resolve(result).then(resolve, reject),
+    };
+    return chain;
   };
 
   // In-memory data stores
